@@ -86,7 +86,7 @@ func TestKeepalive_RelayClosesADeadLinkAndMarksTheNodeOffline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	openNodeStream(ctx, t, conn, nodeID)
+	openNodeStream(ctx, t, conn)
 	if n, _ := reg.Get(nodeID); !n.Connected {
 		t.Fatal("node not connected before the link died")
 	}

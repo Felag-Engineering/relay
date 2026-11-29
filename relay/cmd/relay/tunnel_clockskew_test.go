@@ -88,7 +88,7 @@ func TestTunnelOpen_HeartbeatFiveMinutesOutRecordsAboutThatSkew(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			stream := openNodeStream(ctx, t, conn, nodeID)
+			stream := openNodeStream(ctx, t, conn)
 
 			sendHeartbeat(t, stream, time.Now().Add(tc.offset).UnixMilli())
 			waitUntil(t, "the heartbeat's skew to be recorded", 5*time.Second, func() bool {
@@ -126,7 +126,7 @@ func TestTunnelOpen_NonPositiveHeartbeatTimestampRecordsSkewNotMeasured(t *testi
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			stream := openNodeStream(ctx, t, conn, nodeID)
+			stream := openNodeStream(ctx, t, conn)
 
 			seeded := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 			if err := reg.RecordHeartbeat(nodeID, seeded, registry.MeasuredClockSkew(5*time.Minute)); err != nil {
@@ -164,7 +164,7 @@ func TestTunnelOpen_NodeYearsOutKeepsItsStreamAndAnswersATask(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			stream := openNodeStream(ctx, t, conn, nodeID)
+			stream := openNodeStream(ctx, t, conn)
 			awaitSignal(t, "the Node to register with the router", sink.registered)
 
 			yearsOut := time.Now().AddDate(tc.years, 0, 0).UnixMilli()
@@ -250,7 +250,7 @@ func TestTunnelOpen_FailedHeartbeatWriteIsLoggedAndTheDeadlineStillResets(t *tes
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream := openNodeStream(ctx, t, conn, nodeID)
+	stream := openNodeStream(ctx, t, conn)
 
 	recvDone := make(chan error, 1)
 	go func() {

@@ -423,16 +423,7 @@ func openThenEnd(t *testing.T, ts *tunnelServer, nodeID string, hello *relayv1.H
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stream := openStream(ctx, t, conn)
-	if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: hello}}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	helloThenPing(t, stream, hello)
 	for _, m := range msgs {
 		if err := stream.Send(m); err != nil {
 			t.Fatalf("send: %v", err)
@@ -583,13 +574,7 @@ func TestTunnelOpen_FailedPolicyRecordKeepsTheStreamUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stream := openStream(ctx, t, conn)
-	if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: policyHello(fpB)}}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-	msg, err := stream.Recv()
-	if err != nil || msg.GetPing() == nil {
-		t.Fatalf("recv ping = %v, %v", msg, err)
-	}
+	helloThenPing(t, stream, policyHello(fpB))
 	// This snapshot's record write fails.
 	if err := stream.Send(policyMsg(true)); err != nil {
 		t.Fatalf("send policy: %v", err)
@@ -742,12 +727,7 @@ func TestTunnelOpen_DisplacedStreamsLateSnapshotWritesNothing(t *testing.T) {
 		conn := dialTunnelAs(t, nodeID, ts)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stream := openStream(ctx, t, conn)
-		if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: hello}}); err != nil {
-			t.Fatalf("hello: %v", err)
-		}
-		if _, err := stream.Recv(); err != nil {
-			t.Fatalf("ping: %v", err)
-		}
+		helloThenPing(t, stream, hello)
 		return stream, cancel
 	}
 	drain := func(s relayv1.Tunnel_OpenClient) {
@@ -819,13 +799,7 @@ func TestTunnelOpen_ReplacementIsReportedOutsideTheClaimsLock(t *testing.T) {
 		conn := dialTunnelAs(t, nodeID, ts)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		t.Cleanup(cancel)
-		stream := openStream(ctx, t, conn)
-		if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}}}); err != nil {
-			t.Fatalf("hello: %v", err)
-		}
-		if _, err := stream.Recv(); err != nil {
-			t.Fatalf("ping: %v", err)
-		}
+		helloThenPing(t, openStream(ctx, t, conn), &relayv1.Hello{})
 	}
 
 	dial()

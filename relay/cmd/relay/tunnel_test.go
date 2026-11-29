@@ -116,29 +116,13 @@ func TestTunnelOpen_HelloPing(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{
-				DaemonVersion: "0.0.1-test",
-				Facts: &relayv1.Facts{
-					Hostname: "test-host",
-					Os:       "linux",
-				},
-			},
+	ping := helloThenPing(t, stream, &relayv1.Hello{
+		DaemonVersion: "0.0.1-test",
+		Facts: &relayv1.Facts{
+			Hostname: "test-host",
+			Os:       "linux",
 		},
 	})
-	if err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
-	ping := msg.GetPing()
-	if ping == nil {
-		t.Fatalf("expected Ping reply, got %T", msg.Body)
-	}
 	if ping.UnixMillis <= 0 {
 		t.Errorf("expected positive unix_millis, got %d", ping.UnixMillis)
 	}
@@ -157,13 +141,7 @@ func TestTunnelOpen_FailClosed(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: forgeHelloNodeID(t, &relayv1.Hello{}, "attacker-supplied-id"),
-		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
+	sendHello(t, stream, forgeHelloNodeID(t, &relayv1.Hello{}, "attacker-supplied-id"))
 
 	_, err := stream.Recv()
 	if err == nil {
@@ -189,23 +167,9 @@ func TestTunnelOpen_RevokeTearsDownLiveStream(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	// Send Hello to advance the handler past the initial recv.
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{},
-		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-
-	// Recv the Ping — confirms the handler is live and the stream is tracked.
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	// Hello advances the handler past the initial recv; the Ping confirms the
+	// handler is live and the stream is tracked.
+	helloThenPing(t, stream, &relayv1.Hello{})
 
 	// Disconnect the node — this cancels the handler's derived context, which
 	// causes the goroutine-fed select in Open to return Unauthenticated.
@@ -249,30 +213,16 @@ func TestTunnelOpen_HelloRegistersNode(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{
-				DaemonVersion: "0.0.1-test",
-				Facts:         &relayv1.Facts{Hostname: "h", Os: "linux"},
-				Labels: []*relayv1.Label{
-					{Key: "node:role", Value: "web"},
-					{Key: "relay:env", Value: "prod"}, // must be dropped: stream cannot set relay: labels
-				},
-			},
+	// Registration is guaranteed complete once the Ping arrives, because the
+	// handler Upserts before sending the Ping (ordering invariant).
+	helloThenPing(t, stream, &relayv1.Hello{
+		DaemonVersion: "0.0.1-test",
+		Facts:         &relayv1.Facts{Hostname: "h", Os: "linux"},
+		Labels: []*relayv1.Label{
+			{Key: "node:role", Value: "web"},
+			{Key: "relay:env", Value: "prod"}, // must be dropped: stream cannot set relay: labels
 		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-
-	// Recv the Ping — registration is guaranteed complete at this point because
-	// the handler Upserts before sending the Ping (ordering invariant).
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	})
 
 	n, ok := reg.Get(certNodeID)
 	if !ok {
@@ -317,28 +267,14 @@ func TestOpen_MalformedNodeLabelDoesNotDropTheStream(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{
-				Facts: &relayv1.Facts{Hostname: "h", Os: "linux"},
-				Labels: []*relayv1.Label{
-					// The measured payload (#504's evidence).
-					{Key: "node:role", Value: "web, relay:quarantine=on"},
-				},
-			},
+	// The stream must survive a malformed node: label: a Ping still arrives.
+	helloThenPing(t, stream, &relayv1.Hello{
+		Facts: &relayv1.Facts{Hostname: "h", Os: "linux"},
+		Labels: []*relayv1.Label{
+			// The measured payload (#504's evidence).
+			{Key: "node:role", Value: "web, relay:quarantine=on"},
 		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-
-	// The stream must stay up: a Ping still arrives.
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v (the stream must survive a malformed node: label)", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	})
 
 	n, ok := reg.Get(certNodeID)
 	if !ok {
@@ -369,23 +305,14 @@ func TestOpen_HostileNodeLabelCannotRenderTwoPredicates(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{
-				Facts: &relayv1.Facts{Hostname: "h", Os: "linux"},
-				Labels: []*relayv1.Label{
-					// The measured payload (#504's evidence).
-					{Key: "node:role", Value: "web, relay:quarantine=on"},
-					{Key: "node:site", Value: "us-east-1"},
-				},
-			},
+	helloThenPing(t, stream, &relayv1.Hello{
+		Facts: &relayv1.Facts{Hostname: "h", Os: "linux"},
+		Labels: []*relayv1.Label{
+			// The measured payload (#504's evidence).
+			{Key: "node:role", Value: "web, relay:quarantine=on"},
+			{Key: "node:site", Value: "us-east-1"},
 		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-	if _, err := stream.Recv(); err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
+	})
 
 	n, ok := reg.Get(certNodeID)
 	if !ok {
@@ -430,22 +357,8 @@ func TestTunnelOpen_HeartbeatUpdatesLastSeen(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{},
-		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-
-	// Recv the Ping — confirms the Node is registered with LastSeen=oldTime.
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	// The Ping confirms the Node is registered with LastSeen=oldTime.
+	helloThenPing(t, stream, &relayv1.Hello{})
 
 	// Verify Hello recorded LastSeen as oldTime (the fixed clock).
 	n, ok := reg.Get(certNodeID)
@@ -662,23 +575,9 @@ func TestTunnelOpen_PolicySnapshotCapturesIntoCache(t *testing.T) {
 
 	stream := openStream(ctx, t, conn)
 
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{},
-		},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-
-	// Recv the Ping — confirms the handler is past Hello and into the recvMsg
-	// select loop that handles PolicySnapshot.
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	// The Ping confirms the handler is past Hello and into the recvMsg select
+	// loop that handles PolicySnapshot.
+	helloThenPing(t, stream, &relayv1.Hello{})
 
 	if err := stream.Send(&relayv1.DaemonMessage{
 		Body: &relayv1.DaemonMessage_Policy{
@@ -710,23 +609,39 @@ func TestTunnelOpen_PolicySnapshotCapturesIntoCache(t *testing.T) {
 	}
 }
 
-// openNodeStream opens a Tunnel stream, sends Hello and waits for the Ping, so
-// the Node is registered (and marked connected) when it returns.
-func openNodeStream(ctx context.Context, t *testing.T, conn *grpc.ClientConn, nodeID string) tunnelStream {
+// sendHello sends hello as the stream's first message.
+func sendHello(t *testing.T, stream tunnelStream, hello *relayv1.Hello) {
 	t.Helper()
-	stream := openStream(ctx, t, conn)
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}},
-	}); err != nil {
+	if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: hello}}); err != nil {
 		t.Fatalf("send hello: %v", err)
 	}
+}
+
+// helloThenPing sends hello and returns the Ping the handler answers it with.
+// Because the handler registers the Node before it sends the Ping, the Node is
+// registered (and marked connected) when this returns. A stream error or any
+// other reply fails t.
+func helloThenPing(t *testing.T, stream tunnelStream, hello *relayv1.Hello) *relayv1.Ping {
+	t.Helper()
+	sendHello(t, stream, hello)
 	msg, err := stream.Recv()
 	if err != nil {
 		t.Fatalf("recv ping: %v", err)
 	}
-	if msg.GetPing() == nil {
+	ping := msg.GetPing()
+	if ping == nil {
 		t.Fatalf("expected Ping, got %T", msg.Body)
 	}
+	return ping
+}
+
+// openNodeStream opens a Tunnel stream and completes the Hello/Ping exchange
+// with an empty Hello; the Node's identity is whatever conn's interceptor
+// injects.
+func openNodeStream(ctx context.Context, t *testing.T, conn *grpc.ClientConn) tunnelStream {
+	t.Helper()
+	stream := openStream(ctx, t, conn)
+	helloThenPing(t, stream, &relayv1.Hello{})
 	return stream
 }
 
@@ -764,7 +679,7 @@ func TestTunnelOpen_MissedHeartbeatsMarkOfflineAndCloseStream(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream := openNodeStream(ctx, t, conn, nodeID)
+	stream := openNodeStream(ctx, t, conn)
 
 	if n, _ := reg.Get(nodeID); !n.Connected {
 		t.Fatal("node not connected after Hello")
@@ -797,7 +712,7 @@ func TestTunnelOpen_HeartbeatsWithinDeadlineKeepNodeConnected(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream := openNodeStream(ctx, t, conn, nodeID)
+	stream := openNodeStream(ctx, t, conn)
 
 	recvDone := make(chan error, 1)
 	go func() {
@@ -835,7 +750,7 @@ func TestTunnelOpen_OnlyHeartbeatsResetTheDeadline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream := openNodeStream(ctx, t, conn, nodeID)
+	stream := openNodeStream(ctx, t, conn)
 
 	recvDone := make(chan error, 1)
 	go func() {
@@ -921,11 +836,11 @@ func TestTunnelOpen_ReplacedStreamEndDoesNotMarkLiveNodeOffline(t *testing.T) {
 		ctxB, cancelB := context.WithCancel(context.Background())
 		defer cancelB()
 
-		openNodeStream(ctxA, t, conn, nodeID)
+		openNodeStream(ctxA, t, conn)
 		if sink != nil {
 			awaitSignal(t, "stream A to register", sink.registered)
 		}
-		openNodeStream(ctxB, t, conn, nodeID)
+		openNodeStream(ctxB, t, conn)
 		if sink != nil {
 			awaitSignal(t, "stream B to register", sink.registered)
 		}
@@ -981,7 +896,7 @@ func TestTunnelOpen_ReconnectDuringOfflineResolutionStaysConnected(t *testing.T)
 	ctxB, cancelB := context.WithCancel(context.Background())
 	defer cancelB()
 
-	openNodeStream(ctxA, t, conn, nodeID)
+	openNodeStream(ctxA, t, conn)
 	awaitSignal(t, "stream A to register", sink.registered)
 
 	cancelA()
@@ -992,7 +907,7 @@ func TestTunnelOpen_ReconnectDuringOfflineResolutionStaysConnected(t *testing.T)
 
 	// B's Ping is sent before it registers, so it arrives while Register waits
 	// behind the offline resolution.
-	openNodeStream(ctxB, t, conn, nodeID)
+	openNodeStream(ctxB, t, conn)
 	if n, _ := reg.Get(nodeID); !n.Connected {
 		t.Fatal("reconnected node does not read connected")
 	}
@@ -1067,7 +982,7 @@ func TestTunnelOpen_OldStreamEndingBeforeTheReplacementRegistersRunsNoOfflineRes
 	ctxB, cancelB := context.WithCancel(ctx)
 	defer cancelB()
 
-	streamA := openNodeStream(ctxA, t, conn, nodeID)
+	streamA := openNodeStream(ctxA, t, conn)
 	awaitSignal(t, "stream A to register", sink.registered)
 
 	dispatched := make(chan error, 1)
@@ -1080,7 +995,7 @@ func TestTunnelOpen_OldStreamEndingBeforeTheReplacementRegistersRunsNoOfflineRes
 	}
 
 	// B claims the Node and is held before its Router registration.
-	streamB := openNodeStream(ctxB, t, conn, nodeID)
+	streamB := openNodeStream(ctxB, t, conn)
 	awaitSignal(t, "stream B to reach its registration", sink.held)
 
 	cancelA()
@@ -1166,7 +1081,7 @@ func TestTunnelOpen_AReplacementThatFailsBeforeRegisteringResolvesTheTasksInFlig
 
 	ctxA, cancelA := context.WithCancel(ctx)
 	defer cancelA()
-	streamA := openNodeStream(ctxA, t, conn, nodeID)
+	streamA := openNodeStream(ctxA, t, conn)
 	awaitSignal(t, "stream A to register", sink.registered)
 	tasks.awaitReads(t, 1)
 
@@ -1184,11 +1099,7 @@ func TestTunnelOpen_AReplacementThatFailsBeforeRegisteringResolvesTheTasksInFlig
 
 	// B claims the Node and is held in its Ping, before its registration.
 	streamB := openStream(ctx, t, conn)
-	if err := streamB.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}},
-	}); err != nil {
-		t.Fatalf("send hello on B: %v", err)
-	}
+	sendHello(t, streamB, &relayv1.Hello{})
 	awaitSignal(t, "stream B to reach its Ping", held)
 
 	// A ends while B holds the Node: its Task waits for B.
@@ -1225,7 +1136,7 @@ func TestTunnelOpen_AReplacementThatFailsBeforeRegisteringResolvesTheTasksInFlig
 	// The Node's next connect sends nothing.
 	ctxC, cancelC := context.WithCancel(ctx)
 	defer cancelC()
-	streamC := openNodeStream(ctxC, t, conn, nodeID)
+	streamC := openNodeStream(ctxC, t, conn)
 	awaitSignal(t, "stream C to register", sink.registered)
 	tasks.awaitReads(t, 1)
 	received := make(chan *relayv1.RelayMessage, 1)
@@ -1266,15 +1177,11 @@ func TestTunnelOpen_ANewStreamThatFailsBeforeRegisteringLeavesALiveNodeConnected
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	openNodeStream(ctx, t, conn, nodeID)
+	openNodeStream(ctx, t, conn)
 	awaitSignal(t, "stream A to register", sink.registered)
 
 	streamB := openStream(ctx, t, conn)
-	if err := streamB.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}},
-	}); err != nil {
-		t.Fatalf("send hello on B: %v", err)
-	}
+	sendHello(t, streamB, &relayv1.Hello{})
 	awaitSignal(t, "stream B to reach its Ping", held)
 	close(release)
 	awaitSignal(t, "stream B's handler to return", handlerDone)
@@ -1309,11 +1216,11 @@ func TestTunnelOpen_ANewerRegistrationEndsTheStreamItDisplaced(t *testing.T) {
 
 	conn := dialTunnelAs(t, nodeID, &tunnelServer{reg: reg, sink: sink})
 
-	streamA := openNodeStream(ctx, t, conn, nodeID)
+	streamA := openNodeStream(ctx, t, conn)
 	awaitSignal(t, "stream A to register", sink.registered)
 	ctxB, cancelB := context.WithCancel(ctx)
 	defer cancelB()
-	streamB := openNodeStream(ctxB, t, conn, nodeID)
+	streamB := openNodeStream(ctxB, t, conn)
 	awaitSignal(t, "stream B to register", sink.registered)
 
 	// A, still heartbeating from the daemon's side, is closed by the Relay.
@@ -1387,19 +1294,7 @@ func openWithHelloServer(t *testing.T, ts *tunnelServer, nodeID string, hello *r
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	stream := openStream(ctx, t, conn)
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv ping (stream dropped?): %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping, got %T", msg.Body)
-	}
+	helloThenPing(t, openStream(ctx, t, conn), hello)
 }
 
 // TestTunnelOpen_HelloMalformedPolicyFingerprintIsStoredAsNotReported pins
@@ -1810,7 +1705,7 @@ func TestTunnelOpen_ATaskToASilentNodeResolvesNodeOfflineAtTheHeartbeatDeadline(
 
 	conn := dialTunnelAs(t, nodeID, &tunnelServer{reg: reg, sink: sink, heartbeatDeadline: 500 * time.Millisecond})
 
-	stream := openNodeStream(ctx, t, conn, nodeID)
+	stream := openNodeStream(ctx, t, conn)
 	awaitSignal(t, "the stream to register", sink.registered)
 
 	// Heartbeats only until the Task arrives, so the deadline cannot fire
