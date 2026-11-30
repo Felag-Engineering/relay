@@ -33,7 +33,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
