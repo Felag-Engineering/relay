@@ -566,14 +566,8 @@ func TestSurfaceE2E_v006Acceptance(t *testing.T) {
 				// refusal below proves the revoke and not exhaustion.
 				"max_uses": 2,
 			})
-		defer mintResp.Body.Close() //nolint:errcheck
-		if mintResp.StatusCode != http.StatusCreated {
-			t.Fatalf("mint status = %d, want %d", mintResp.StatusCode, http.StatusCreated)
-		}
 		var minted mintTokenAPIResponse
-		if err := json.NewDecoder(mintResp.Body).Decode(&minted); err != nil {
-			t.Fatalf("decode mint response: %v", err)
-		}
+		requireJSON(t, mintResp, http.StatusCreated, &minted)
 		if minted.ID == "" || minted.Token == "" || minted.JoinString == "" {
 			t.Fatalf("mint response missing id/token/join_string (id %q)", minted.ID)
 		}

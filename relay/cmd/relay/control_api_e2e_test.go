@@ -205,14 +205,8 @@ func TestControlAPI_EnrollmentTokenLifecycle(t *testing.T) {
 			// refusal below proves the revoke and not exhaustion.
 			"max_uses": 2,
 		})
-	defer mintResp.Body.Close()
-	if mintResp.StatusCode != http.StatusCreated {
-		t.Fatalf("mint status = %d, want %d", mintResp.StatusCode, http.StatusCreated)
-	}
 	var minted mintTokenAPIResponse
-	if err := json.NewDecoder(mintResp.Body).Decode(&minted); err != nil {
-		t.Fatalf("decode mint response: %v", err)
-	}
+	requireJSON(t, mintResp, http.StatusCreated, &minted)
 	if minted.ID == "" || minted.Token == "" {
 		t.Fatalf("mint response missing id/token: %+v", minted)
 	}
@@ -514,19 +508,13 @@ func TestControlAPI_ExecutionRoutesAreWired(t *testing.T) {
 	t.Run("run_operation plan is served", func(t *testing.T) {
 		resp := controlAPIRequest(t, client, http.MethodPost, base+"/api/v1/operations",
 			credential, map[string]any{"selector": e2eFleetSelector, "operation": "system.facts", "plan": true})
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200 (route must be wired through apiSurface.Mount)", resp.StatusCode)
-		}
+		// A 404 here means the route is not wired through apiSurface.Mount.
 		var plan struct {
 			Matched  int    `json:"matched"`
 			Advisory string `json:"advisory"`
 			JobID    string `json:"job_id"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
-			t.Fatalf("decode plan: %v", err)
-		}
+		requireJSON(t, resp, http.StatusOK, &plan)
 		if plan.Advisory == "" {
 			t.Error("plan response carries no advisory; ADR-0011 requires the point-in-time disclaimer")
 		}
@@ -603,36 +591,20 @@ func TestControlAPI_ZeroMatchPreflightReportsWhatDispatchRefuses(t *testing.T) {
 		planBody["plan"] = true
 
 		planResp := controlAPIRequest(t, client, http.MethodPost, base+rt.path, credential, planBody)
-		defer planResp.Body.Close()
-		if planResp.StatusCode != http.StatusOK {
-			t.Fatalf("%s plan:true status = %d, want 200", rt.path, planResp.StatusCode)
-		}
 		var plan struct {
 			WouldBeRejected *struct {
 				Reason string `json:"reason"`
 			} `json:"would_be_rejected"`
 		}
-		if err := json.NewDecoder(planResp.Body).Decode(&plan); err != nil {
-			t.Fatalf("%s: decode plan: %v", rt.path, err)
-		}
+		requireJSON(t, planResp, http.StatusOK, &plan)
 		if plan.WouldBeRejected == nil || plan.WouldBeRejected.Reason != "no_nodes_matched" {
 			t.Fatalf("%s plan:true would_be_rejected = %+v, want {reason: no_nodes_matched}", rt.path, plan.WouldBeRejected)
 		}
 
 		realResp := controlAPIRequest(t, client, http.MethodPost, base+rt.path, credential, rt.body)
-		defer realResp.Body.Close()
-		if realResp.StatusCode != http.StatusUnprocessableEntity {
-			t.Fatalf("%s status = %d, want 422", rt.path, realResp.StatusCode)
-		}
+		p := requireProblem(t, realResp, http.StatusUnprocessableEntity)
 		if ct := realResp.Header.Get("Content-Type"); ct != "application/problem+json" {
 			t.Errorf("%s: Content-Type = %q, want application/problem+json", rt.path, ct)
-		}
-		var p struct {
-			Title  string `json:"title"`
-			Detail string `json:"detail"`
-		}
-		if err := json.NewDecoder(realResp.Body).Decode(&p); err != nil {
-			t.Fatalf("%s: decode problem: %v", rt.path, err)
 		}
 		if p.Title != "no nodes matched" {
 			t.Errorf("%s: title = %q, want %q", rt.path, p.Title, "no nodes matched")
@@ -792,18 +764,12 @@ func TestControlAPI_JobRoutes(t *testing.T) {
 
 	t.Run("a dispatched Job is re-readable by id", func(t *testing.T) {
 		resp := controlAPIRequest(t, client, http.MethodGet, base+"/api/v1/jobs/"+jobID, credential, nil)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
-		}
 		var body struct {
 			JobID     string            `json:"job_id"`
 			JobStatus string            `json:"job_status"`
 			Results   []json.RawMessage `json:"results"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-			t.Fatalf("decode: %v", err)
-		}
+		requireJSON(t, resp, http.StatusOK, &body)
 		if body.JobID != jobID || len(body.Results) != 2 {
 			t.Fatalf("job_id=%q with %d results, want %q with 2", body.JobID, len(body.Results), jobID)
 		}
@@ -882,17 +848,11 @@ func TestControlAPI_JobResultsMatchMCP(t *testing.T) {
 	// API side.
 	resp := controlAPIRequest(t, f.ClientFor(""), http.MethodGet,
 		f.ControlBase+"/api/v1/jobs/"+jobID, f.Credential, nil)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("API status = %d, want 200", resp.StatusCode)
-	}
 	var apiBody struct {
 		JobStatus string              `json:"job_status"`
 		Results   []mcp.PerNodeResult `json:"results"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiBody); err != nil {
-		t.Fatalf("decode API body: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &apiBody)
 
 	// MCP side, same Job, same server.
 	session := relaytest.Connect(t, f.ControlBase, f.Client())
@@ -945,17 +905,11 @@ func TestControlAPI_RefusalRendersIdenticallyOnBothSurfaces(t *testing.T) {
 
 	resp := controlAPIRequest(t, f.ClientFor(""), http.MethodGet,
 		f.ControlBase+"/api/v1/jobs/"+jobID, f.Credential, nil)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("API status = %d, want 200", resp.StatusCode)
-	}
 	var apiBody struct {
 		JobStatus string              `json:"job_status"`
 		Results   []mcp.PerNodeResult `json:"results"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiBody); err != nil {
-		t.Fatalf("decode API body: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &apiBody)
 
 	session := relaytest.Connect(t, f.ControlBase, f.Client())
 	res := relaytest.CallTool(t, session, "get_job", map[string]any{"job_id": jobID})
@@ -1024,17 +978,7 @@ func TestControlAPI_IdempotencyConflictRendersIdenticallyOnBothSurfaces(t *testi
 
 	resp := postDispatch(context.Background(), t, f.ClientFor(""), f.ControlBase+"/api/v1/operations", f.Credential,
 		map[string]any{"selector": e2eFleetSelector, "operation": "system.facts", "timeout_seconds": 5}, "k-parity")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("API status = %d, want 422", resp.StatusCode)
-	}
-	var problem struct {
-		Title  string `json:"title"`
-		Detail string `json:"detail"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
-		t.Fatalf("decode problem: %v", err)
-	}
+	problem := requireProblem(t, resp, http.StatusUnprocessableEntity)
 	if problem.Title != "idempotency key conflict" {
 		t.Errorf("title = %q, want \"idempotency key conflict\"", problem.Title)
 	}
@@ -1098,14 +1042,8 @@ func TestMintEnrollmentToken_JoinStringUsesAdvertisedAddress(t *testing.T) {
 			}))
 			resp := controlAPIRequest(t, f.ClientFor(""), http.MethodPost, f.ControlBase+"/api/v1/enrollment-tokens",
 				f.Credential, map[string]any{"initial_tags": []string{"tag:env=prod"}, "ttl_seconds": 3600, "max_uses": 1})
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusCreated {
-				t.Fatalf("mint status = %d, want %d", resp.StatusCode, http.StatusCreated)
-			}
 			var minted mintTokenAPIResponse
-			if err := json.NewDecoder(resp.Body).Decode(&minted); err != nil {
-				t.Fatalf("decode mint response: %v", err)
-			}
+			requireJSON(t, resp, http.StatusCreated, &minted)
 			js, err := enroll.DecodeJoinString(minted.JoinString)
 			if err != nil {
 				t.Fatalf("join_string does not decode: %v", err)
@@ -1141,23 +1079,13 @@ func TestMintAPIToken_HarnessSetupUsesTheLoopbackBindAndTheRelayCA(t *testing.T)
 
 	resp := controlAPIRequest(t, client, http.MethodPost, f.ControlBase+"/api/v1/accounts",
 		f.Credential, map[string]any{"name": "harness-ci", "kind": "machine", "role": "operator"})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create account status = %d, want %d", resp.StatusCode, http.StatusCreated)
-	}
 	var account struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&account); err != nil {
-		t.Fatalf("decode account: %v", err)
-	}
+	requireJSON(t, resp, http.StatusCreated, &account)
 
 	mintResp := controlAPIRequest(t, client, http.MethodPost, f.ControlBase+"/api/v1/accounts/"+account.ID+"/tokens",
 		f.Credential, map[string]any{"name": "harness", "ttl_seconds": 3600})
-	defer mintResp.Body.Close()
-	if mintResp.StatusCode != http.StatusCreated {
-		t.Fatalf("mint status = %d, want %d", mintResp.StatusCode, http.StatusCreated)
-	}
 	var minted struct {
 		Token        string `json:"token"`
 		HarnessSetup struct {
@@ -1166,9 +1094,7 @@ func TestMintAPIToken_HarnessSetupUsesTheLoopbackBindAndTheRelayCA(t *testing.T)
 			Gleipnir      string `json:"gleipnir"`
 		} `json:"harness_setup"`
 	}
-	if err := json.NewDecoder(mintResp.Body).Decode(&minted); err != nil {
-		t.Fatalf("decode mint response: %v", err)
-	}
+	requireJSON(t, mintResp, http.StatusCreated, &minted)
 
 	parsed, err := url.Parse(minted.HarnessSetup.MCPURL)
 	if err != nil {
@@ -1263,18 +1189,12 @@ func TestControlAPI_HaltRendersIdenticallyOnBothSurfaces(t *testing.T) {
 
 	resp := controlAPIRequest(t, f.ClientFor(""), http.MethodGet,
 		f.ControlBase+"/api/v1/jobs/"+jobID, f.Credential, nil)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("API status = %d, want 200", resp.StatusCode)
-	}
 	var apiBody struct {
 		JobStatus string              `json:"job_status"`
 		Results   []mcp.PerNodeResult `json:"results"`
 		Halt      map[string]any      `json:"halt"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiBody); err != nil {
-		t.Fatalf("decode API body: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &apiBody)
 
 	session := relaytest.Connect(t, f.ControlBase, f.Client())
 	res := relaytest.CallTool(t, session, "get_job", map[string]any{"job_id": jobID})

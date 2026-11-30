@@ -24,7 +24,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -230,15 +229,8 @@ func answerAsResponder(t *testing.T, session *sdkmcp.ClientSession, args map[str
 func fetchApproval(t *testing.T, f *relayFixture, requestID string) approvalBody {
 	t.Helper()
 	resp := controlAPIRequest(t, f.Client(), http.MethodGet, f.ControlBase+"/api/v1/approvals/"+requestID, f.Credential, nil)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("fetchApproval(%s): status = %d; body = %s", requestID, resp.StatusCode, body)
-	}
 	var out approvalBody
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatalf("fetchApproval(%s): decode: %v", requestID, err)
-	}
+	requireJSON(t, resp, http.StatusOK, &out)
 	return out
 }
 
@@ -546,21 +538,14 @@ func TestMCPElicitation_DeclineIsTerminalAndAudited(t *testing.T) {
 	decideResp := controlAPIRequest(t, f.ClientFor(bianca), http.MethodPost,
 		f.ControlBase+"/api/v1/approvals/"+requestID+"/decision", bianca,
 		map[string]any{"approve": true, "plan_hash": planHash})
-	defer decideResp.Body.Close()
-	if decideResp.StatusCode != http.StatusConflict {
-		body, _ := io.ReadAll(decideResp.Body)
-		t.Fatalf("second decision status = %d, want 409; body = %s", decideResp.StatusCode, body)
-	}
-	if ct := decideResp.Header.Get("Content-Type"); ct != "application/problem+json" {
-		t.Errorf("Content-Type = %q, want application/problem+json", ct)
-	}
 	var problem struct {
 		Status int    `json:"status"`
 		Title  string `json:"title"`
 		Detail string `json:"detail"`
 	}
-	if err := json.NewDecoder(decideResp.Body).Decode(&problem); err != nil {
-		t.Fatalf("decode problem: %v", err)
+	requireJSON(t, decideResp, http.StatusConflict, &problem)
+	if ct := decideResp.Header.Get("Content-Type"); ct != "application/problem+json" {
+		t.Errorf("Content-Type = %q, want application/problem+json", ct)
 	}
 	if problem.Title != "approval request is not pending" {
 		t.Errorf("problem title = %q, want %q", problem.Title, "approval request is not pending")
@@ -681,15 +666,8 @@ func TestMCPElicitation_ClientThatCannotBeAskedSeesNoChange(t *testing.T) {
 	decideRespA := controlAPIRequest(t, f.ClientFor(ana), http.MethodPost,
 		f.ControlBase+"/api/v1/approvals/"+requestIDA+"/decision", ana,
 		map[string]any{"approve": true, "plan_hash": planHashA})
-	defer decideRespA.Body.Close()
-	if decideRespA.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideRespA.Body)
-		t.Fatalf("A's decision status = %d, want 200; body = %s", decideRespA.StatusCode, body)
-	}
 	var decidedA approvalBody
-	if err := json.NewDecoder(decideRespA.Body).Decode(&decidedA); err != nil {
-		t.Fatalf("decode A's decision: %v", err)
-	}
+	requireJSON(t, decideRespA, http.StatusOK, &decidedA)
 	if decidedA.State != "approved" {
 		t.Errorf("A's approval state = %q, want approved", decidedA.State)
 	}
@@ -712,15 +690,8 @@ func TestMCPElicitation_ClientThatCannotBeAskedSeesNoChange(t *testing.T) {
 	decideResp := controlAPIRequest(t, f.ClientFor(bianca), http.MethodPost,
 		f.ControlBase+"/api/v1/approvals/"+requestIDB+"/decision", bianca,
 		map[string]any{"approve": true, "plan_hash": planHashB})
-	defer decideResp.Body.Close()
-	if decideResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideResp.Body)
-		t.Fatalf("B's decision status = %d, want 200; body = %s", decideResp.StatusCode, body)
-	}
 	var decidedB approvalBody
-	if err := json.NewDecoder(decideResp.Body).Decode(&decidedB); err != nil {
-		t.Fatalf("decode B's decision: %v", err)
-	}
+	requireJSON(t, decideResp, http.StatusOK, &decidedB)
 	if decidedB.State != "approved" {
 		t.Errorf("B's approval state = %q, want approved", decidedB.State)
 	}

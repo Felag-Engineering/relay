@@ -1172,15 +1172,8 @@ func TestMCPElicitation_StrandedAnswerIsRescuedOnTheControlAPI(t *testing.T) {
 	decideResp := controlAPIRequest(t, f.ClientFor(bianca), http.MethodPost,
 		f.ControlBase+"/api/v1/approvals/"+rid+"/decision", bianca,
 		map[string]any{"approve": true, "plan_hash": ph})
-	defer decideResp.Body.Close()
-	if decideResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideResp.Body)
-		t.Fatalf("decision status = %d, want 200; body = %s", decideResp.StatusCode, body)
-	}
 	var decided approvalBody
-	if err := json.NewDecoder(decideResp.Body).Decode(&decided); err != nil {
-		t.Fatalf("decode decision: %v", err)
-	}
+	requireJSON(t, decideResp, http.StatusOK, &decided)
 	if decided.State != "approved" {
 		t.Errorf("state = %q, want approved", decided.State)
 	}

@@ -131,14 +131,8 @@ func TestControlAPI_InitialTagsAreOrdinaryTags(t *testing.T) {
 
 	mintResp := controlAPIRequest(t, client, http.MethodPost, f.ControlBase+"/api/v1/enrollment-tokens",
 		f.Credential, map[string]any{"initial_tags": []string{"tag:env=prod"}, "ttl_seconds": 3600, "max_uses": 1})
-	defer mintResp.Body.Close()
-	if mintResp.StatusCode != http.StatusCreated {
-		t.Fatalf("mint status = %d, want %d", mintResp.StatusCode, http.StatusCreated)
-	}
 	var minted mintTokenAPIResponse
-	if err := json.NewDecoder(mintResp.Body).Decode(&minted); err != nil {
-		t.Fatalf("decode mint response: %v", err)
-	}
+	requireJSON(t, mintResp, http.StatusCreated, &minted)
 
 	enrollConn := dialTLS(t, f.Bufconn, &tls.Config{RootCAs: relaytest.CertPool(t, f.Deps.ca.Bundle())})
 	csrPEM, _ := relaytest.NewCSR(t, "ignored-cn")

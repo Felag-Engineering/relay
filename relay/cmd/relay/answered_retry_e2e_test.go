@@ -10,7 +10,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"testing"
 
@@ -336,15 +335,8 @@ func TestAnsweredRetry_RefusedStateStaysDecidableByTheRescue(t *testing.T) {
 	decideFirst := controlAPIRequest(t, f.ClientFor(first), http.MethodPost,
 		f.ControlBase+"/api/v1/approvals/"+requestID+"/decision", first,
 		map[string]any{"approve": true, "plan_hash": planHash})
-	defer decideFirst.Body.Close()
-	if decideFirst.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideFirst.Body)
-		t.Fatalf("first decision status = %d; body = %s", decideFirst.StatusCode, body)
-	}
 	var decision1 approvalBody
-	if err := json.NewDecoder(decideFirst.Body).Decode(&decision1); err != nil {
-		t.Fatalf("decode first decision: %v", err)
-	}
+	requireJSON(t, decideFirst, http.StatusOK, &decision1)
 	if decision1.State != "approved" {
 		t.Errorf("state after the rescue = %q, want approved", decision1.State)
 	}

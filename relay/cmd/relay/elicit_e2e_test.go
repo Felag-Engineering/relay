@@ -104,15 +104,8 @@ func TestElicit_AskableParkFromMRTRClientGetsAQuestion(t *testing.T) {
 	// for this approval — read back independently, rather than trusting the
 	// MCP result alone.
 	getResp := controlAPIRequest(t, f.Client(), http.MethodGet, f.ControlBase+"/api/v1/approvals/"+requestID, f.Credential, nil)
-	defer getResp.Body.Close()
-	if getResp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(getResp.Body)
-		t.Fatalf("GET approval status = %d; body = %s", getResp.StatusCode, respBody)
-	}
 	var got approvalBody
-	if err := json.NewDecoder(getResp.Body).Decode(&got); err != nil {
-		t.Fatalf("decode approval: %v", err)
-	}
+	requireJSON(t, getResp, http.StatusOK, &got)
 	if elicit.Message != got.Summary {
 		t.Errorf("Message = %q, want the approval's own summary %q", elicit.Message, got.Summary)
 	}
