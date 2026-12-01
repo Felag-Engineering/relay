@@ -1,52 +1,21 @@
 // Package nodestate derives the `state:` label namespace (ADR-0034,
 // invariant 7) from a single Node's registry record.
 //
-// # Why this is a package and not a rendering helper
+// `state:` has no writer: it is evaluated at read time from the registry and a
+// clock, so no one can forge one. The Console's fleet view and Selector
+// resolution both evaluate it here, so the set an operator is shown is the set
+// they target.
 //
-// `state:` is the one namespace nobody sets. `node:` labels are stamped by the
-// machine's config management, `tag:` by an operator, `relay:` by the Relay at
-// enrollment or by an admin with step-up — but a `state:` label has no writer
-// at all. It is evaluated at read time from the registry and a clock, which is
-// what makes "nobody can forge one" a structural property rather than a
-// permission check: there is no method to call.
+// Every label is computable from one Node's record with no reference to any
+// other Node: a fleet-relative label inverts mid-rollout and implies a desired
+// state (invariant 9). Drift is targeted by fact value, such as
+// `state:policy-fingerprint=4b18…`.
 //
-// That evaluation has two consumers — the Console's fleet view renders it, and
-// capability.Selector resolution matches on it (LabelSet) — and they must
-// agree exactly, or an operator will filter for `state:offline` and target a
-// different set than the one they were shown. One package, one vocabulary,
-// both callers.
+// The vocabulary is closed: Marker and Fact enumerate every term, and a
+// `state:` term outside it is a malformed Selector.
 //
-// # Why this package never imports internal/ca
-//
-// MarkerCertExpiring needs a warning window, and ADR-0034 pins it to a
-// fraction of ca.LeafValidity. capability and api are both guarded by import
-// allowlists that keep internal/ca out — the capability layer must never
-// reach the CA, and admitting this package to their allowlists is only safe
-// because it does not either. So this package holds the fraction's DEFAULT
-// and CertExpiringWindow, a pure `leafValidity * fraction` conversion; the
-// composition root — which already imports ca — multiplies once at startup
-// and hands every surface the resulting time.Duration.
-//
-// # Node-local and objective
-//
-// Every label here is computable from ONE Node's record with no reference to
-// any other Node. That is the load-bearing constraint from
-// docs/design/console/00-foundations.md, and it is not stylistic: the first
-// draft of this vocabulary carried a "behind the fleet's mode" marker, which
-// silently inverts its own meaning halfway through a rollout — the moment the
-// new fingerprint becomes the majority, every Node that already upgraded stops
-// being "behind" and every laggard starts. A fleet-relative label also smuggles
-// a desired state into a system that must never hold one (invariant 9).
-//
-// Drift is therefore NOT a state. It is read off the fingerprint facet as a
-// distribution, and it is targeted by naming the value you want —
-// `state:policy-fingerprint=4b18…` — which is an observation, not a judgement.
-//
-// # The vocabulary is closed
-//
-// A caller may not invent a term. Marker and Fact below enumerate everything
-// that exists, and Labels returns exactly those. A `state:` term outside this
-// set does not match a Node; it is a malformed Selector.
+// This package never imports internal/ca, so the capability and api import
+// allowlists can admit it.
 package nodestate
 
 import (
@@ -61,12 +30,7 @@ import (
 // Namespace is the label prefix every term here carries.
 const Namespace = "state"
 
-// Marker is a boolean `state:` label — present or absent, with no value.
-//
-// The four markers are the four ways a Node can be visibly unable to do what
-// the fleet expects of it, and each one maps to a question in the four
-// questions (00-foundations.md): can I reach it, will it take work, what will
-// it permit.
+// Marker is a boolean `state:` label, present or absent, with no value.
 type Marker string
 
 const (
@@ -80,34 +44,18 @@ const (
 	// registry from the Relay's current config, never persisted.
 	MarkerOutdated Marker = "outdated"
 
-	// MarkerTemplateUnloadable: the Node's local Template Operation set failed
-	// to load, so its template vocabulary is empty and it fails closed
-	// (ADR-0021). The registry stores the literal "unloadable" in the
-	// fingerprint field for this, which is why it is a marker and not a
-	// missing value — "no templates installed" and "templates broken" are
-	// different facts and must not collapse.
+	// MarkerTemplateUnloadable: the local Template Operation set failed to load,
+	// so the template vocabulary is empty and fails closed (ADR-0021). Distinct
+	// from "no templates installed".
 	MarkerTemplateUnloadable Marker = "template-unloadable"
 
-	// MarkerCertExpiring: the Node's identity certificate is inside the
-	// renewal warning window and has not renewed. Ignored, the Node simply
-	// drops off the fleet when it lapses — silently, which is why it is worth
-	// a marker at all.
-	//
-	// The window is CertExpiringWithin on Input, a file-only fraction of
-	// ca.LeafValidity the composition root computes once via
-	// CertExpiringWindow and hands to every surface (invariant 11) — this
-	// package never reads the fraction from anywhere itself, and never
-	// imports internal/ca (see the package doc's import note). An already-
-	// lapsed certificate fires too: it is an alarm that automation failed,
-	// never a countdown a caller can be early for.
+	// MarkerCertExpiring: the identity certificate is inside the warning window
+	// (Input.CertExpiringWithin) and has not renewed, or has already lapsed.
 	MarkerCertExpiring Marker = "cert-expiring"
 )
 
 // Fact is a key=value `state:` label: an observation with a value to target.
-//
-// These exist so that acting on drift means naming the value you want rather
-// than naming a comparison. "The ones that are behind" is not expressible and
-// deliberately so; `state:policy-fingerprint=4b18…c02` is.
+// Drift is targeted by naming the value wanted, never by a comparison.
 type Fact string
 
 const (
@@ -126,9 +74,8 @@ type Label struct {
 	// Value is empty for a marker and set for a fact.
 	Value string
 
-	// Attention is true when this label is a reason an operator cannot act on
-	// the Node right now. It drives the amber treatment in the Console and
-	// nothing else — it is presentation, and no decision is taken from it.
+	// Attention marks a reason an operator cannot act on the Node now. It is
+	// presentation only; no decision is taken from it.
 	Attention bool
 }
 
@@ -142,45 +89,26 @@ func (l Label) String() string {
 	return s
 }
 
-// Input is everything the derivation reads. It is a struct rather than a
-// parameter list because two of the three inputs come from outside the
-// registry record, and a caller that forgets one would otherwise get a
-// plausible wrong answer instead of a compile error.
+// Input is everything the derivation reads; a struct so a caller cannot omit
+// an input and get a plausible wrong answer.
 type Input struct {
-	// Node is the registry record. Node.Outdated is already derived by the
-	// registry against the Relay's configured minimum; this package does not
-	// re-derive it and must not — a second version comparison is a second place
-	// for the dispatch gate and the fleet view to disagree.
-	//
-	// Node.Connected is likewise already derived, by BOTH registry
-	// implementations, from the dispatch router's live Tunnel set — the same
-	// lifecycle fact MCP and the Control API already report. There is
-	// deliberately no separate Connected field on Input: reading it off the
-	// Node record is what makes every marker here provably "a function of one
-	// Node's record" (ADR-0034), rather than a second liveness source a
-	// caller could feed a different answer through.
+	// Node is the registry record. Node.Outdated and Node.Connected are already
+	// derived by the registry and are not re-derived here: a second derivation is
+	// a second place for dispatch and the fleet view to disagree, and every
+	// marker stays a function of one Node's record (ADR-0034).
 	Node registry.Node
 
-	// Now is the instant this evaluation is happening at — needed to compare
-	// against Node.CertNotAfter. A caller passes its own clock (never
-	// time.Now() here) so a whole Selector resolution or a whole rendered page
-	// is evaluated against ONE instant.
+	// Now is the caller's clock, so a whole Selector resolution or page is
+	// evaluated against one instant.
 	Now time.Time
 
-	// CertExpiringWithin is the warning window for MarkerCertExpiring: the
-	// marker fires when less than this much of the certificate's remaining
-	// lifetime is left. File-only configuration (invariant 11) computed once
-	// by the composition root via CertExpiringWindow — this package never
-	// reads it from anywhere itself. Zero means the marker never fires.
+	// CertExpiringWithin is the MarkerCertExpiring window, from
+	// CertExpiringWindow (invariant 11: file-only). Zero disables the marker.
 	CertExpiringWithin time.Duration
 }
 
-// Markers returns the boolean `state:` labels that hold for in, in a stable
-// order (severity, not alphabetical — the order is what an operator's eye
-// scans).
-//
-// A Node with no markers is normal, and most Nodes are normal. The empty slice
-// is the calmest and most common answer.
+// Markers returns the boolean `state:` labels that hold for in, ordered by
+// severity rather than alphabetically.
 func Markers(in Input) []Label {
 	var out []Label
 	if !in.Node.Connected {
@@ -189,17 +117,10 @@ func Markers(in Input) []Label {
 	if in.Node.Outdated {
 		out = append(out, Label{Key: string(MarkerOutdated), Attention: true})
 	}
-	// A zero CertExpiringWithin means the marker never fires (Input's doc
-	// comment) — the composition root always sets it, so the only way this
-	// stays quiet in production is a genuinely healthy certificate. An
-	// unrecorded provenance (CertProvenanceKnown false) must never read as an
-	// expiry in 1970, which is exactly what comparing a zero CertNotAfter
-	// against Now would do.
+	// Without a recorded provenance a zero CertNotAfter would read as a 1970 expiry.
 	if in.CertExpiringWithin > 0 && in.Node.CertProvenanceKnown() &&
 		in.Node.CertNotAfter.Sub(in.Now) < in.CertExpiringWithin {
-		// An already-lapsed certificate (negative remaining) fires too: this is
-		// an alarm that renewal automation failed, never a countdown a caller
-		// can be early for.
+		// An already-lapsed certificate fires too.
 		out = append(out, Label{Key: string(MarkerCertExpiring), Attention: true})
 	}
 	if in.Node.TemplateSetFingerprint == TemplateUnloadable {
@@ -210,43 +131,21 @@ func Markers(in Input) []Label {
 	return out
 }
 
-// DefaultCertExpiringFraction is the built-in warning threshold (RC-39), with no
-// setting: ADR-0034's 25% of ca.LeafValidity remaining (84h at the current
-// 336h lifetime). The daemon renews at a jittered 50-75% of the lifetime
-// (daemon/src/renew.rs), so a Node under a quarter remaining has missed its
-// entire renewal window — MarkerCertExpiring is an alarm that automation
-// failed, not a heads-up.
+// DefaultCertExpiringFraction is the warning threshold, 25% of
+// ca.LeafValidity remaining (ADR-0034). The relay-daemon renews at 50-75% of
+// the lifetime, so a Node past this has missed its renewal window.
 const DefaultCertExpiringFraction = 0.25
 
 // CertExpiringWindow converts a fraction of a certificate's lifetime into the
-// absolute Duration Input.CertExpiringWithin wants.
-//
-// This package does not import internal/ca (see the package doc): it holds
-// the fraction's DEFAULT and this pure conversion, and the composition root —
-// which already imports ca for LeafValidity — multiplies once at startup and
-// hands every surface the same Duration (invariant 11).
+// Duration Input.CertExpiringWithin wants. The composition root calls it once
+// with ca.LeafValidity, so this package never imports internal/ca.
 func CertExpiringWindow(leafValidity time.Duration, fraction float64) time.Duration {
 	return time.Duration(float64(leafValidity) * fraction)
 }
 
-// Facts returns the key=value `state:` labels for in.
-//
-// A fact with no value is omitted rather than emitted empty: a Node that has
-// never reported a Policy fingerprint has no such fact, and rendering
-// `state:policy-fingerprint=` would put a targetable term on screen that
-// matches nothing.
-//
-// A fact whose value fails validFactValue is likewise omitted, never
-// sanitised in place: DaemonVersion, PolicyFingerprint and
-// TemplateSetFingerprint are self-reported by the Node (the Hello ingress
-// admits only the daemon's shapes, protoconv.HelloReportFromProto, and this
-// check stays the render-side closure for a value recorded before that gate or
-// by any other path), and String renders them unescaped into Selector grammar
-// that every surface then advertises as directly targetable. Silently
-// truncating or escaping a hostile value would still let a Node choose what
-// gets rendered; omitting it is what keeps the closed vocabulary closed on the
-// value side, not only the key side (the key side was already closed by
-// KeyKind).
+// Facts returns the key=value `state:` labels for in. A fact that is empty or
+// fails validFactValue is omitted, never sanitised: the values are
+// self-reported, and rewriting one would still let a Node choose what renders.
 func Facts(in Input) []Label {
 	var out []Label
 	if v := in.Node.DaemonVersion; v != "" && validFactValue(v) {
@@ -261,85 +160,22 @@ func Facts(in Input) []Label {
 	return out
 }
 
-// factNamespacePrefixes mirrors the four Selector namespace prefixes
-// (capability.NamespaceNode/Relay/Tag/State) that ParseSelector recognises.
-// nodestate cannot import capability — capability already imports nodestate,
-// and the cycle would go the wrong way — so the four literals are repeated
-// here rather than shared; grep for "node:" if the namespace set ever grows.
+// factNamespacePrefixes mirrors capability's four Selector namespace prefixes;
+// nodestate cannot import capability, which imports it.
 var factNamespacePrefixes = []string{"node:", "relay:", "tag:", "state:"}
 
 // validFactValue reports whether v is safe to render unescaped into Selector
-// grammar (capability.ParseSelector). A Node's self-reported fact values are
-// shape-checked at the Hello ingress (protoconv.HelloReportFromProto), and this
-// is the vocabulary's closure on the VALUE side for a value recorded before
-// that gate or by any other path: a Node sending
-// `Hello.daemon_version = "1.4.2, tag:x=y"` must not be able to inject a
-// second Selector term merely by being rendered as `state:daemon-version=…`.
-//
-// Rejected outright rather than escaped, because ParseSelector has no escape
-// syntax to escape INTO:
-//
-//   - `,` is the term separator ParseSelector splits on — the injection this
-//     finding demonstrates.
-//
-//   - any Unicode `White_Space` rune anywhere in the value — leading,
-//     trailing or embedded — lets a value sit next to a hand-typed comma (a
-//     Console facet href, an AI-agent's copy-pasted selector string) and
-//     still read as two terms once joined. This is GLOSSARY.md's "Canonical
-//     form" whitespace notion: Go's `unicode.IsSpace` agrees with
-//     `unicode.Is(unicode.White_Space, r)` over every rune in Go's Unicode
-//     tables, and Rust's `char::is_whitespace` (ADR-0019's Raw Exec split,
-//     `argv.join(" ").split_whitespace()`) implements the same property — a
-//     fact worth knowing, but not the reason this check exists: that split is
-//     a PARSER widening a deny match over an argv projection, while this is a
-//     RENDERING gate on a string an operator reads and clicks and an
-//     AI-agent copies. The two have no obligation to agree, and this side
-//     being stricter than the daemon's costs nothing here — no Policy
-//     outcome, no argv, no daemon behaviour changes.
-//
-//     ACKNOWLEDGED GAP, NOT CLOSED BY THIS CHECK: `White_Space=No` is not the
-//     same property as "renders with no visible width". This predicate
-//     rejects exactly the Unicode `White_Space` set, and a rune outside that
-//     set can still render as a blank cell next to a comma and reproduce the
-//     same "reads as two terms" hazard — confirmed live: U+2800 BRAILLE
-//     PATTERN BLANK (category `So`) and U+3164 HANGUL FILLER / U+115F
-//     CHOSEONG FILLER (category `Lo`) are all accepted by this check, none of
-//     them is `White_Space` or category `Cf`, and all three render as a
-//     visible blank in most fonts — the same shape as this issue's own
-//     reproduction, with one substituted rune. Zero-width characters (U+200B
-//     ZWSP, U+FEFF, U+180E) are the narrower, genuinely-invisible case of the
-//     same gap, not a separately-reasoned exemption. Closing this needs an
-//     allowlist, not a wider blocklist: all three fields below have a
-//     closed alphabet (semver over `[0-9A-Za-z.+-]`, and `[0-9a-f]{64}` or
-//     `unloadable`), so rejecting anything outside ASCII plus that alphabet
-//     would close this class structurally. That is a follow-up, not this
-//     check. The Hello ingress allowlist closes this class for new Hello
-//     reports; this blocklist alone still admits it.
-//
-//   - a value starting with one of the four namespace prefixes could pose as
-//     a second term the moment it lands beside any comma downstream, even one
-//     this package did not itself introduce.
-//
-// None of these ever appear in a legitimate report: DaemonVersion is semver
-// over `[0-9A-Za-z.+-]` (daemon/src/version.rs `version()`, asserted by that
-// module's tests and by registry/daemon_version_contract_test.go) stamped by
-// scripts/build-version.sh, whose header documents its three fields as
-// whitespace-free by pipeline contract — not a runtime check version()
-// itself performs, so a hand-corrupted build is the same failure class as
-// any other pipeline compromise, not a case this predicate needs to catch.
-// PolicyFingerprint and TemplateSetFingerprint are lowercase SHA-256 hex
-// (daemon/src/policy.rs `policy_fingerprint`, daemon/src/templates.rs
-// `fingerprint_files`) or the literal `unloadable`. So this never rejects a
-// well-behaved daemon's report.
+// grammar (capability.ParseSelector), which has no escape syntax. It rejects a
+// comma, any Unicode White_Space rune, and a namespace prefix, each of which
+// could let a self-reported value read as a second Selector term. It is a
+// render-side backstop: the self-report bounds (registry.DeclineMalformedSelfReport)
+// already hold every fact to semver or SHA-256 hex at ingress and on read-back,
+// so it never rejects a well-behaved relay-daemon's report.
 func validFactValue(v string) bool {
 	if strings.Contains(v, ",") {
 		return false
 	}
-	// strings.TrimSpace trims exactly the runes unicode.IsSpace is true for
-	// (its ASCII fast path agrees with unicode.IsSpace on all 128 ASCII code
-	// points and falls back to unicode.IsSpace itself past ASCII), so "has a
-	// leading or trailing space rune" is a strict subset of "has a space rune
-	// anywhere" — a separate TrimSpace check here would be dead code.
+	// unicode.IsSpace anywhere subsumes leading and trailing whitespace.
 	if strings.ContainsFunc(v, unicode.IsSpace) {
 		return false
 	}
@@ -412,11 +248,9 @@ func FactKeys() []string {
 }
 
 // LabelSet reduces Labels(in) to the key->value map a `state:` Predicate
-// looks up — "" for a marker, the fact's value for a fact. It is built FROM
-// Labels, never independently, so the rendered set (fleet view, list_nodes,
-// describe_node) and the matched set (a Selector) cannot drift apart: an
-// unknown key is simply absent from the map, which is closure by
-// construction, fail closed, exactly like n.NodeLabels/n.RelayLabels.
+// looks up: "" for a marker, the value for a fact. It is built from Labels so
+// the rendered set and the matched set cannot drift; an unknown key is absent,
+// so it fails closed.
 func LabelSet(in Input) map[string]string {
 	labels := Labels(in)
 	out := make(map[string]string, len(labels))
@@ -441,23 +275,12 @@ func Attention(in Input) bool {
 	return false
 }
 
-// Quarantined reports whether the Node carries the `relay:quarantine=on` fence —
-// the first rung of the incident ladder (ADR-0020).
+// Quarantined reports whether the Node carries the `relay:quarantine=on` fence
+// (ADR-0020), delegating to registry.Node.Quarantined so the fleet view and a
+// Selector agree on key and value.
 //
-// It delegates to registry.Node.Quarantined so the reader and the v0.7.0 writer
-// share one definition. It tested only for the KEY until 2026-08-26, which meant
-// `relay:quarantine=off` rendered a Node as fenced while the Selector an
-// operator would target it with (`relay:quarantine=on`, key AND value) matched
-// nothing — the drawn set and the targetable set disagreeing, on the security
-// lane.
-//
-// It lives here beside the derived states because the fleet view renders it in
-// the same column, but it is emphatically NOT a `state:` label: quarantine is
-// DECLARED by an admin with step-up, and the difference between "the Relay
-// observed this" and "a human decided this" is the difference between an
-// observation and an act. Rendering them in one column is a layout choice;
-// deriving them in one function would be a category error, so this returns a
-// bool and never a Label.
+// It is not a `state:` label: quarantine is declared by a human, not observed
+// by the Relay, so this returns a bool and never a Label.
 func Quarantined(n registry.Node) bool { return n.Quarantined() }
 
 // Since renders how long ago t was, in the coarse units an operator reads at a

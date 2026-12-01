@@ -10,28 +10,23 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/logctx"
 )
 
-// BannerKind is a condition about THE CONTROL PLANE ITSELF.
-//
-// Every other surface in the Console answers one of the four questions about a
-// Node. This slot is the only place the Console can speak about the Relay, and
-// it exists because the product's most catastrophic failure modes are invisible
-// on a screen full of Nodes: the fleet freeze, and the certificates everything
-// else depends on.
-//
-// These are operational alarms, not configuration. Nothing here is editable and
-// nothing here is a settings page (invariant 11).
+// BannerKind is a condition about the control plane itself: the only slot
+// where the Console speaks about the Relay rather than a Node, for failures
+// invisible on a screen of Nodes, such as the freeze and the certificates.
+// These are operational alarms, not configuration: nothing here is editable
+// (invariant 11).
 type BannerKind string
 
 const (
-	// BannerFreeze: all new Task dispatch halted. It must state what is STILL
-	// TRUE — in-flight Tasks keep running, Preflights still resolve — because an
+	// BannerFreeze: all new Task dispatch halted. It must state what is still
+	// true (in-flight Tasks keep running, Preflights still resolve), because an
 	// emergency stop that looks like a total outage gets released in a panic.
 	BannerFreeze BannerKind = "freeze"
 
 	// BannerRelayCertExpiring: automatic rotation of the Relay's server
 	// certificate has failed. Both listeners share that certificate, so once it
-	// lapses the Console is unreachable too — this warning is only useful
-	// BEFORE the event and can never be the only alarm.
+	// lapses the Console is unreachable too: this warning is only useful before
+	// the event and can never be the only alarm.
 	BannerRelayCertExpiring BannerKind = "relay-cert-expiring"
 
 	// BannerCAExpiring: the trust root every Node pins is running out, and
@@ -65,18 +60,10 @@ type Page struct {
 	// sign-out (ADR-0045 decision 5).
 	Restricted bool
 
-	// CSRFToken is rendered into the body's hx-headers attribute so every HTMX
-	// request carries it without a line of inline script. An ATTRIBUTE is not
-	// script and the content security policy does not touch it — which is the
-	// entire reason the conventions ban hx-on:, which is.
-	//
-	// This is the SESSION's derived secret, not a cookie value: it is
-	// sessionCSRFToken's read of the ConsoleSession the authentication
-	// boundary already resolved, so a page and the request it later submits
-	// are checked against the same per-session-per-request derivation rather
-	// than against a value a cookie merely carried along. Empty when no
-	// browser session is in context — see page()'s comment for why that
-	// renders rather than fails.
+	// CSRFToken is the session's derived token (sessionCSRFToken), rendered
+	// into the body's hx-headers attribute so every HTMX request carries it
+	// without inline script: an attribute is not script, which is why hx-on:
+	// is banned. Empty when no browser session is in context.
 	CSRFToken string
 
 	// log is the request-correlated logger screens report errors to (nil means
@@ -84,21 +71,11 @@ type Page struct {
 	log *slog.Logger
 
 	// Scripts are external script files this page loads, each an assetURL
-	// value: one plain file under /console/assets/HASH/.
-	//
-	// This is the shell's ONLY script hook, and its shape is the whole
-	// point: a src from this origin, deferred, with an EMPTY element body.
-	// The content security policy admits `script-src 'self'` and nothing
-	// inline, so an inline handler — or an hx-on: attribute, which is
-	// script — produces a page that renders and quietly does not work. The
-	// specification says the same thing from the other direction:
-	// "Behaviour that needs JavaScript lives in an external file served
-	// from the Console's own origin."
-	//
-	// assertNoInlineScript (no_inline_script_test.go) checks every rendered
-	// page against exactly that shape, and a source-level guard in the same
-	// file permits the `<script` byte sequence in this file and nowhere
-	// else in the package.
+	// value: one plain file under /console/assets/HASH/. This is the shell's
+	// only script hook: a same-origin src, deferred, with an empty element
+	// body, since the CSP admits nothing inline. assertNoInlineScript checks
+	// every rendered page, and a source guard in no_inline_script_test.go
+	// permits the `<script` byte sequence in this file and nowhere else.
 	Scripts []string
 
 	// Content is the screen's own markup, produced by the screen's template.
@@ -174,16 +151,8 @@ func page(d Deps, w http.ResponseWriter, r *http.Request, title string) (Page, b
 	if !ok {
 		return Page{}, false
 	}
-	// token is "" when this request has no browser session — a bearer-lane
-	// caller rendering Console HTML, which is how every screen test in this
-	// package authenticates (console_test.go's request helper). Rendering
-	// with an empty token rather than failing the request is safe under two
-	// independent guards, neither of which lives here: sessionCSRFValid
-	// refuses every unsafe method on the session lane before comparing
-	// anything, and consoleauth.CSRFTokensEqual refuses an empty submitted
-	// token outright. See sessionCSRFToken's doc for the rest of the
-	// argument, including why making Console GETs browser-lane-only (which
-	// would remove the need for this fallback) is a separate, larger change.
+	// token is "" for a bearer-lane caller with no browser session; that is
+	// safe to render (see sessionCSRFToken).
 	token, _ := sessionCSRFToken(r)
 	role := accounts.Role(p.Role)
 	pg := Page{

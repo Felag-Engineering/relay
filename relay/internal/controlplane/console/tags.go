@@ -2,17 +2,12 @@ package console
 
 // tags.go is the Console's tag controls: add and remove a tag: label on one
 // Node from Node detail, and on every Node of a filtered Fleet selection through
-// a confirmation page that lists the matched Nodes.
-//
-// Its write seam is the capability layer's TagWriter, which decides who may
-// write a tag (a human Account at operator or above, no step-up), what a tag may
-// be, the per-Node cap and the audit record (invariant 10, ADR-0050). This file
-// decides nothing. It names authz.ErrUnauthorized only to recognise a refusal
-// the capability layer already made, and capability.ParseTagLabel only to
-// refuse a malformed label before a page asks an operator to review a selection.
-//
-// A bulk write sends the Node IDs the confirmation page listed and never the
-// filter that produced them, so the set written is the set confirmed.
+// a confirmation page that lists the matched Nodes. The capability layer's
+// TagWriter decides who may write, what a tag may be, the per-Node cap and the
+// audit record (invariant 10, ADR-0050); this file only recognises its refusals
+// and pre-checks a label before asking an operator to review a selection. A bulk
+// write sends the Node IDs the confirmation page listed, never the filter, so
+// the set written is the set confirmed.
 
 import (
 	"context"
@@ -29,14 +24,9 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 )
 
-// TagWriter is one of the Console's write seams, with JobCanceller (cancel.go),
-// AccountAdministrator (accounts_write.go) and PolicyAliasWriter
-// (policyaliases.go). Like them it lives outside seams.go so that file's "every
-// seam here is read-only" stays true.
-//
-// *capability.TagWriter satisfies it, as it satisfies the Control API's own
-// interface, with no adapter. The floor, the label rules and the audit record
-// are decided there and never here.
+// TagWriter is the Console's tag write seam, kept out of seams.go, which holds
+// read seams only. *capability.TagWriter satisfies it, as it satisfies the
+// Control API's own interface, with no adapter.
 type TagWriter interface {
 	WriteTag(ctx context.Context, p capability.Principal, w capability.TagWrite) (capability.TagWriteResult, error)
 }
@@ -129,7 +119,7 @@ type fleetTagSelection struct {
 // tagWriteTitle is the page title of every tag result and confirmation page.
 const tagWriteTitle = "Tags"
 
-// tagNotChanged ends every refusal heading: what did NOT happen. The fixed
+// tagNotChanged ends every refusal heading: what did not happen. The fixed
 // headings below are named so the copy budget holds each to the heading cap.
 const (
 	tagNotChanged = "Nothing was changed."
@@ -216,7 +206,7 @@ func handleWriteNodeTag(d Deps) http.HandlerFunc {
 			tagWriteFailed(w, pg, err, "node tags", nodePage, "Back to the Node")
 			return
 		}
-		// Post-redirect-get, always to the Node's own page — never to a
+		// Post-redirect-get, always to the Node's own page, never to a
 		// caller-supplied URL (no open redirect). The chip is the result.
 		http.Redirect(w, r, nodePage, http.StatusSeeOther)
 	}

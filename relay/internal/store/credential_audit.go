@@ -16,7 +16,7 @@ type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-// recordWith runs change and appends the audit record it returns in ONE
+// recordWith runs change and appends the audit record it returns in one
 // transaction: on a nil error both landed, on any error neither did. That is
 // the fail-closed property the host credential levers require — a
 // credential change that cannot be recorded is not made.

@@ -5,26 +5,19 @@
 //
 // Escaped: C0 and C1 controls, DEL, zero-width and other invisible
 // characters, bidirectional controls, every Unicode space except the ASCII
-// space, and invalid UTF-8 bytes. Three forms, lowercase hex, fixed width:
+// space, and invalid UTF-8 bytes, as lowercase fixed-width hex:
 //
 //	\u + 4 digits   a hidden rune up to U+FFFF
 //	\U + 8 digits   a hidden rune above U+FFFF
 //	\x + 2 digits   one invalid UTF-8 byte
 //
 // A backslash is written \u005c when the next unit is a backslash, u, U, x,
-// a double quote or any escaped unit, and, in Quote, when it ends the value.
-// So in the output a raw backslash is never followed by a backslash, u, U, x
-// or a double quote, and never precedes Quote's closing quote: it never
-// begins an escape, never escapes a quote, and never sits against an escape
-// where a reader could join the two. Every other backslash is written as
-// itself, so a Policy regex such as ^/usr/bin/systemctl\s+status reads as
-// written.
+// a double quote or any escaped unit, and, in Quote, when it ends the value,
+// so a raw backslash never begins, joins or confuses an escape. Every other
+// backslash is literal: a Policy regex such as `\s+` reads as written.
 //
-// Escape, Block and Quote are injective over every byte string: a
-// left-to-right decoder reads each escape as its own unit and every other
-// character literally, so two different values never render the same. That
-// keeps clustering and diffing exact on rendered text. Prose is not
-// injective and nothing may compare, cluster or hash its output.
+// Escape, Block and Quote are injective, so clustering and diffing rendered
+// text stay exact. Prose is not: nothing may compare, cluster or hash it.
 package visibletext
 
 import (

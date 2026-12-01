@@ -174,42 +174,13 @@ func (r *sqliteAccounts) List(ctx context.Context) ([]accounts.Account, error) {
 	return out, nil
 }
 
-// setRoleGuardSQL is SetRole's single UPDATE: it changes role IFF
-// the stored role is still :from AND doing so does not leave zero enabled
-// admin rows. The WHERE clause is a conjunction of
-//
-//   - role = :from                        — the compare of the compare-and-set: a
-//     caller that decided something from the role it read (the Console's step-up
-//     classification) writes only if that role is still the stored one.
-//
-// and a disjunction of "this change cannot possibly be the one that empties the
-// enabled-admin set":
-//
-//   - :role = 'admin'                     — this is a promotion, never a problem.
-//   - role <> 'admin'                     — the row being changed is not an admin at all.
-//   - enabled = 0                         — the row is a disabled admin; it was never
-//     counted as an enabled admin, so changing its role removes nothing.
-//   - EXISTS (... o.id <> :id)            — another enabled admin exists, so this row
-//     is not the last one.
-//
-// This is the same rule ErrNameTaken's guard already applies in this file
-// (insert, above): "The UNIQUE index on name_normalized is the authority on
-// collisions — a pre-check would race another writer between SELECT and
-// INSERT." The last-admin guard is that argument applied to a second
-// invariant, over a COUNT rather than a UNIQUE index, which is why it has to
-// be expressed as a WHERE clause rather than a constraint.
-//
-// SetMaxOpenConns(1) (store.go:171) serialises STATEMENTS, not the
-// read-then-write SEQUENCE a layer-level check would need: two goroutines can
-// each complete a read and then each issue a write. Putting the guard inside
-// this one statement is what makes it atomic; a check-then-write above the
-// store would not be (TestSQLiteAccounts_LastAdminGuardIsASingleStatement
-// pins this as a source-level fact, since a goroutine race would pass against
-// either shape under a single-connection pool).
-//
-// sql.Named binds :id (and :role) by name rather than position: this
-// statement uses :id twice and :role twice, and a positional rewrite that
-// silently transposed one pair would fail OPEN in at least one direction.
+// setRoleGuardSQL is SetRole's single UPDATE: it changes role only if the
+// stored role is still :from (compare-and-set) and the change cannot empty
+// the enabled-admin set: a promotion, a non-admin row, a disabled admin, or
+// another enabled admin existing. The guard is in one statement because the
+// single connection serialises statements, not a read-then-write sequence
+// (TestSQLiteAccounts_LastAdminGuardIsASingleStatement). Named binds, because
+// :id and :role each appear twice and a transposed pair would fail open.
 const setRoleGuardSQL = `UPDATE accounts SET role = :role
 	WHERE id = :id
 	  AND role = :from
@@ -258,38 +229,13 @@ func (r *sqliteAccounts) update(ctx context.Context, query string, value any, id
 	return rowsAffectedOr(res, accounts.ErrNotFound, "update account rows affected")
 }
 
-// updateGuarded runs a single guarded UPDATE (query, built from extraArgs
-// plus a `:id` binding this function builds ITSELF from id) and, when it
-// affects zero rows, disambiguates WHY: accounts.ErrNotFound if id does not
-// exist, otherwise whatever refused(current) names (ErrLastAdmin, or for
-// SetRole ErrRoleChanged when the stored role is no longer the one expected).
-//
-// The `:id` binding is built here, once, rather than passed in by each
-// caller alongside the OTHER copy of id used for the Get disambiguation
-// below — a caller passing its own sql.Named("id", id) is a second place the
-// same value could be spelled differently by a future edit and silently
-// diverge from the id the disambiguation actually checks. Building it here
-// from the same id parameter both uses makes that divergence impossible
-// rather than merely unlikely.
-//
-// The not-found disambiguation is EXACT, for two reasons specific to this
-// schema: accounts.Repository has no Delete, so a row can never vanish
-// between the UPDATE and the Get below — an id that existed a moment ago
-// still exists now, or it never did. And SQLite counts a no-op UPDATE (new
-// value equals the old one) as one changed row, not zero, so a redundant
-// write can never be mistaken for a refused one.
-//
-// Between a role mismatch and the last-admin guard the explanation is
-// best-effort: a second writer landing between the UPDATE and the Get can
-// change which reason is reported, in either direction (a mismatch that was
-// restored in the gap reads as ErrLastAdmin; a last-admin refusal followed by
-// a role change reads as ErrRoleChanged). Every outcome is still a refusal
-// with nothing written, and n > 0 is the only nil return, so this can never
-// fail open. Mismatch is checked first so a stale caller is told to re-read.
-// There is deliberately no transaction around UPDATE+Get: r.Get uses r.db,
-// and under SetMaxOpenConns(1) a transaction holding the only connection
-// would deadlock against it; an exact message would need a tx-scoped scan, which
-// is churn for a wording-only gain.
+// updateGuarded runs one guarded UPDATE, binding `:id` itself from the same id
+// the disambiguation reads, and on zero rows says why: accounts.ErrNotFound,
+// or whatever refused(current) names. Not-found is exact: there is no Delete,
+// and SQLite counts a no-op UPDATE as a changed row. Mismatch versus last-admin
+// is best-effort under a concurrent writer, but every refusal writes nothing
+// and only n > 0 returns nil, so it never fails open. No transaction wraps
+// UPDATE+Get: r.Get on the single connection would deadlock against it.
 func (r *sqliteAccounts) updateGuarded(ctx context.Context, query string, id string, refused func(current accounts.Account) error, extraArgs ...any) error {
 	args := append(append([]any{}, extraArgs...), sql.Named("id", id))
 	res, err := r.db.ExecContext(ctx, query, args...)

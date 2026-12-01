@@ -16,12 +16,8 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 )
 
-// labelNamespace closes the three stored label namespaces getNode's read-back
-// filter governs. Unexported and local to store: capability.Namespace exists
-// but store must not import capability (a layering inversion the composition
-// root's dependency graph forbids), and internal/metrics must not import
-// store (its package doc pins its dependencies to capability + jobs, see
-// LabelsDeclined below) — so neither existing enum can stand in for this one.
+// labelNamespace names the three stored label namespaces getNode's read-back
+// filter governs. Local to store, which must not import capability.
 type labelNamespace int
 
 const (
@@ -33,13 +29,9 @@ const (
 // nLabelNamespaces is the number of labelNamespace values.
 const nLabelNamespaces = 3
 
-// table returns the SQLite table ns is stored in, so fetchLabels and
-// replaceLabels take no free-floating table-name literals and a
-// namespace/table mismatch becomes a compile error at every new call site
-// instead of a typo a reviewer has to catch by eye.
-//
-// It is a total switch: an unknown namespace panics rather than falling through
-// to node_labels, which only the Node's own report may write.
+// table returns the SQLite table ns is stored in. It panics on an unknown
+// namespace rather than falling through to node_labels, which only the Node's
+// own report may write.
 func (ns labelNamespace) table() string {
 	switch ns {
 	case nsNode:
@@ -80,10 +72,9 @@ func (r *sqliteRegistry) minVersion() string {
 	return r.minDaemonVersion()
 }
 
-// sqliteRegistry implements registry.Repository against the nodes/node_labels/
-// relay_labels/tag_labels tables, mirroring internal/registry.InMemory's
-// semantics exactly (this is the security-relevant part: the label namespaces
-// are never confused, and Upsert's insert-vs-update distinction is preserved).
+// sqliteRegistry implements registry.Repository over the nodes and three
+// label tables with registry.InMemory's semantics: the label namespaces are
+// never confused, and Upsert's insert-vs-update distinction is preserved.
 type sqliteRegistry struct {
 	db               *sql.DB
 	maxNodes         func() int    // 0 = unlimited; nil = unlimited
@@ -96,10 +87,10 @@ type sqliteRegistry struct {
 	connMu    sync.RWMutex
 	connected map[string]struct{}
 
-	// declined counts read-back EVENTS, by labelNamespace: one increment per
+	// declined counts read-back events, by labelNamespace: one increment per
 	// stored pair wellFormedLabels declines to serve, once per Get, once per
 	// Node per List, once per Hello via Upsert's internal read-back.
-	// NOT behind connMu: the read path must not take a lock just to count,
+	// not behind connMu: the read path must not take a lock just to count,
 	// and atomic.Int64 is already internal/metrics' pattern for exactly this
 	// shape of counter. Read out through Store.LabelsDeclined.
 	declined [nLabelNamespaces]atomic.Int64
@@ -278,13 +269,9 @@ func (r *sqliteRegistry) SetRelayLabels(nodeID string, labels map[string]string)
 	return tx.Commit()
 }
 
-// SetRevoked records that nodeID is revoked as of at. Returns
-// registry.ErrNotFound if the Node is not in the registry.
 // RecordEnrollment persists first-enrollment certificate provenance.
-//
-// enrolled_at is written only when NULL: re-enrolling an existing node_id must
-// not rewrite the join date, because a daemon reinstall is not the Node joining
-// the fleet a second time and the provenance chain is the whole point.
+// enrolled_at is written only when NULL: a re-enrollment is not the Node
+// joining the fleet again.
 func (r *sqliteRegistry) RecordEnrollment(nodeID string, cert registry.Certificate, at time.Time) error {
 	ctx := context.Background()
 	res, err := r.db.ExecContext(ctx, `
@@ -301,9 +288,7 @@ func (r *sqliteRegistry) RecordEnrollment(nodeID string, cert registry.Certifica
 
 // RecordRenewal persists a reissued certificate.
 //
-// There is deliberately no enrolled_at in this statement. "Provenance survives
-// renewal" is therefore enforced by the SQL, not by a caller remembering to pass
-// the right flag.
+// No enrolled_at here: provenance survives renewal by the SQL itself.
 func (r *sqliteRegistry) RecordRenewal(nodeID string, cert registry.Certificate, at time.Time) error {
 	ctx := context.Background()
 	res, err := r.db.ExecContext(ctx, `
@@ -319,11 +304,8 @@ func (r *sqliteRegistry) RecordRenewal(nodeID string, cert registry.Certificate,
 	return rowsAffectedOr(res, registry.ErrNotFound, "rows affected")
 }
 
-// SetConnected records a Tunnel opening or closing.
-//
-// In memory, never in SQLite — see registry.Node.Connected. A persisted
-// connected flag surviving a crash would render as a green dot for a Node
-// nothing can reach.
+// SetConnected records a Tunnel opening or closing. It is held in memory,
+// never in SQLite, so a crash cannot leave a Node shown as connected.
 func (r *sqliteRegistry) SetConnected(nodeID string, connected bool) {
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
@@ -343,11 +325,12 @@ func (r *sqliteRegistry) isConnected(nodeID string) bool {
 	return ok
 }
 
-// updateRevokedSQL is the one UPDATE text shared by SetRevoked and
-// SetRevokedAll, so the single-Node and batch paths provably write the same
-// column with the same statement.
+// updateRevokedSQL is shared by SetRevoked and SetRevokedAll so both paths
+// write the same column with the same statement.
 const updateRevokedSQL = `UPDATE nodes SET revoked_at = ? WHERE node_id = ?`
 
+// SetRevoked records that nodeID is revoked as of at. Returns
+// registry.ErrNotFound if the Node is not in the registry.
 func (r *sqliteRegistry) SetRevoked(nodeID string, at time.Time) error {
 	ctx := context.Background()
 	res, err := r.db.ExecContext(ctx, updateRevokedSQL, formatTime(roundTripTime(at)), nodeID)
@@ -357,32 +340,12 @@ func (r *sqliteRegistry) SetRevoked(nodeID string, at time.Time) error {
 	return rowsAffectedOr(res, registry.ErrNotFound, "rows affected")
 }
 
-// SetRevokedAll is SetRevoked's chunked twin: it marks every id in nodeIDs
-// revoked as of at, all inside ONE transaction (see
-// registry.Repository.SetRevokedAll for the all-or-nothing contract). A
-// missing row is not an error: it is appended to missing and does not abort
-// the rest of the batch.
-//
-// One commit for the whole batch instead of one per id — and, under WAL at
-// SQLite's default synchronous, one fsync instead of len(nodeIDs) — which is
-// where a large cascade's wall-clock, and everyone else's queuing behind it,
-// actually goes. In exchange this holds the Store's single connection (Open
-// sets SetMaxOpenConns(1), which serialises STATEMENTS, not transactions —
-// see accounts.go) for the whole batch, where the per-id autocommits it
-// replaces released it between every UPDATE. A concurrent store call
-// arriving mid-batch therefore waits for the batch, not for one statement.
-// Deliberate, and the same trade AppendAll already makes for the cascade's
-// audit records. Keep the batch bounded by
-// revocation.cascadeRecordChunk.
-//
-// On a non-nil error the transaction rolled back and nothing was written;
-// missing rows are returned, never an error, and never abort the batch.
-//
-// Per-id UPDATEs inside one transaction, rather than one
-// "WHERE node_id IN (...)" statement, deliberately: an IN-list can only
-// report a row COUNT, and the cascade's existing per-Node "no registry row"
-// Info log needs the ids. The cost that matters on SQLite is the commit, not
-// the statement count.
+// SetRevokedAll marks every id in nodeIDs revoked as of at in one transaction
+// (registry.Repository.SetRevokedAll). A missing row is appended to missing
+// and never aborts the batch; on error nothing was written. One commit makes a
+// large cascade cheap but holds the Store's single connection for the batch,
+// so keep batches bounded by revocation.cascadeRecordChunk. Per-id UPDATEs, not
+// an IN-list, so the missing ids are known.
 func (r *sqliteRegistry) SetRevokedAll(nodeIDs []string, at time.Time) ([]string, error) {
 	if len(nodeIDs) == 0 {
 		return nil, nil
@@ -444,9 +407,8 @@ func (r *sqliteRegistry) RevokedNodeIDs() ([]string, error) {
 	return ids, rows.Err()
 }
 
-// Count returns the total number of enrolled Nodes and the subset currently
-// revoked, via COUNT(*) rather than a full List() deep-copy (cheap at fleet
-// scale — /metrics scraping must not be O(N)).
+// Count returns the number of enrolled Nodes and of revoked ones, with
+// COUNT(*) so a /metrics scrape stays O(1) in fleet size.
 func (r *sqliteRegistry) Count() (int, int, error) {
 	ctx := context.Background()
 	var total, revoked int
@@ -530,11 +492,8 @@ func (r *sqliteRegistry) ListChecked() ([]registry.Node, error) {
 	return out, nil
 }
 
-// withOutdated computes n.Outdated (ADR-0014) against this registry's
-// configured minDaemonVersion. Outdated is derived on every read, never
-// stored — getNode itself stays free of this computation so it can be
-// reused from within an in-flight Upsert tx before minDaemonVersion is known
-// to matter there.
+// withOutdated derives n.Outdated (ADR-0014) against minDaemonVersion on
+// every read; it is never stored.
 func (r *sqliteRegistry) withOutdated(n registry.Node) registry.Node {
 	n.Outdated = registry.Outdated(n.DaemonVersion, r.minVersion())
 	// Connected is derived on the same read, for the same reason: it is a fact
@@ -582,23 +541,11 @@ func countNodes(ctx context.Context, q queryer) (int, error) {
 	return count, nil
 }
 
-// getNode loads one Node record (nodes row + the three label tables). Returns
-// (Node{}, false, nil) if nodeID does not exist.
-//
-// declined is threaded as an explicit parameter rather than read off a
-// receiver — getNode stays a free function taking its queryer as a
-// parameter, exactly as before this counter existed, because Upsert (below)
-// calls it while holding the transaction that is store.Open's single SQLite
-// connection (SetMaxOpenConns(1)). A method that ever reached for a *Store's
-// own r.db instead of the q it was given would block forever waiting for a
-// connection its own caller is holding open — a hang on every Hello, not a
-// data bug — so the counter travels as a pointer instead of a receiver,
-// making that hazard structurally unreachable rather than merely documented.
-// Asserted by TestUpsert_ReadBackIsNeverRoutedThroughTheSharedHandle, which
-// reads this file's AST rather than probing the hazard — see that test's doc
-// for why a behavioural probe cannot report this particular failure — and by
-// TestUpsert_ReadBackDeclinesAndCountsInsideItsOwnTransaction for the
-// behaviour that CAN be observed.
+// getNode loads one Node record (nodes row + the three label tables), or
+// (Node{}, false, nil) if nodeID does not exist. It is a free function on the
+// queryer it is given because Upsert calls it inside a transaction holding the
+// Store's only connection: reaching any other handle would hang every Hello
+// (TestUpsert_ReadBackIsNeverRoutedThroughTheSharedHandle).
 func getNode(ctx context.Context, q queryer, nodeID string, declined *[nLabelNamespaces]atomic.Int64) (registry.Node, bool, error) {
 	var (
 		certFingerprint, hostname, osName, kernel, arch string
@@ -726,86 +673,13 @@ func getNode(ctx context.Context, q queryer, nodeID string, declined *[nLabelNam
 	}, true, nil
 }
 
-// wellFormedLabels returns a copy of labels containing only the pairs
-// registry.WellFormedLabel accepts (for node:, registry.WellFormedNodeLabel,
-// which adds the length bounds). It governs all three stored namespaces:
-//
-//   - node_labels: rows written BEFORE the ingress gate existed
-//     (protoconv.ParseNodeLabel) can carry a value that was never validated,
-//     or one longer than the Label length bounds.
-//   - relay_labels: rows stamped by an enrollment that ran BEFORE the
-//     ingress gate existed (enroll.validateScope) can carry a value that was
-//     never validated either. The ingress fix alone leaves these rows serving
-//     forever — the Console renders every relay_labels entry as a `relay:`
-//     chip (console/fleet.go's declaredChips), lock glyph and security hue,
-//     for a label this Relay's own ingress gate would now refuse.
-//   - tag_labels: no tag row can predate its gate, because the only writer
-//     validates before it writes, so here the filter is defence in depth
-//     against a row written around the gate.
-//
-// WHAT IT DROPS IS WIDER THAN WHAT IS UNMATCHABLE, and that difference is a
-// residual, not a rounding error. WellFormedLabel is deliberately narrower
-// than capability.ParseSelector: the parser needs only a non-empty key and
-// cuts on the first `=`, so `relay:tier=pci/1`, `relay:owner=team@sec` and
-// `relay:dc=dc1:rack2` each parse to exactly ONE predicate and match a Node
-// today. The allowlist refuses them anyway, because the hazard it exists for
-// is RENDERING (a term concatenated back together by a Console href or an
-// AI-agent), not parsing. So on upgrade this filter removes some labels that
-// were genuinely matchable, permanently and with no self-heal — relay-space
-// has no equivalent of the Node's next Hello. The direction is always
-// UNDER-inclusion (a filter can only remove matches; the Selector grammar has
-// no negation) and a quarantine specifically cannot be lost, per the note
-// below — but a security-lane Selector CAN come to resolve to fewer Nodes
-// than it did before the upgrade, silently. That is an accepted residual
-// (threat model R13), not a claim that nothing was lost, and it is why
-// docs/operations/enrollment.md tells operators to re-mint before upgrading.
-//
-// A bounded signal sits at this seam, for every namespace, as two
-// separate things: declined below counts read-back EVENTS, not distinct
-// Labels — one increment per declined pair, per Get, per Node per List, per
-// Hello via Upsert's own read-back — so it is live but says nothing about
-// WHICH Nodes are affected. The authoritative "which Nodes" answer is the
-// one-shot startup scan (labelscan.go), which deliberately does NOT call
-// this function or go through getNode: reusing this filter at boot would
-// inflate the same read-back counter and destroy the distinction between the
-// two signals the design deliberately keeps separate.
-//
-// getNode is the single load path behind both Get and List, so this one
-// function, called once per namespace, covers every reader — the Control
-// API, MCP, and the Console all read a stored label through here, never
-// around it.
-//
-// This does NOT delete or rewrite the stored row: node-space storage is the
-// Node's own self-description, and relay-space storage is the Relay's own
-// stamp (both invariant 7, ADR-0006) — the Relay declining
-// to SERVE a value is not the same act as the Relay MODIFYING one. For
-// node_labels the legitimate way for the row to heal is the Node's own next
-// Hello, which replaces the whole set via replaceLabels. For relay_labels
-// there is no equivalent self-heal: the only production writer is
-// SetRelayLabels, whose only caller is enrollment, which builds its map from
-// the Node's ID and never from a read — Upsert's internal getNode (line 358)
-// is read-only, so there is no read-modify-write path that could turn this
-// filter into a delete. STANDING OBLIGATION: a future admin relay-label
-// writer (ADR-0020's incident ladder) must preserve that — it must never
-// read-modify-write over this filtered view, or "decline to serve" silently
-// becomes "delete". The tag writer keeps the obligation by re-checking its
-// Before value against the RAW row inside the transaction: a declined row
-// yields registry.ErrTagChanged and is never deleted. "Never write, decline to serve" keeps this fix
-// unambiguously clear of the Relay-immutability half of invariant 7. A Node
-// whose relay_labels predate this gate, and that never gets a fresh
-// enrollment, keeps serving a filtered view forever — accepted for the same
-// reason as node-space: the Relay is not in the business of rewriting a
-// stored label out from under whichever side owns it.
-//
-// The filter can never lift a quarantine: registry.QuarantineKey/
-// QuarantineOn are "quarantine"/"on", both inside the allowlist.
-//
-// declined is threaded as an explicit parameter for the same reason getNode's
-// is: this stays a free function so no future call site can reach a
-// receiver's r.db and deadlock inside an in-flight transaction (see getNode's
-// doc). Every reject increments declined[ns] by one — per PAIR declined, not
-// per Node and not per call — which is what makes the counter's HELP text
-// honest about counting events rather than distinct Labels.
+// wellFormedLabels returns a copy of labels with only the pairs
+// registry.WellFormedLabel accepts (WellFormedNodeLabel for node:). A stored
+// row is declined at read-back, never deleted or rewritten (selectors-and-labels,
+// "Labels the store declines to serve"; threat model R13), so no writer may
+// read-modify-write over this filtered view. QuarantineKey/QuarantineOn are
+// inside the allowlist. Each declined pair increments declined[ns]; it is a
+// free function for the reason getNode gives.
 func wellFormedLabels(ns labelNamespace, labels map[string]string, declined *[nLabelNamespaces]atomic.Int64) map[string]string {
 	wellFormed := ns.wellFormed()
 	out := make(map[string]string, len(labels))
@@ -897,10 +771,8 @@ func decodeIPAddresses(s sql.NullString) ([]string, error) {
 const timeLayout = time.RFC3339Nano
 
 // roundTripTime strips monotonic-clock state and normalizes t to UTC via a
-// format/parse round trip, so the value returned to a caller is byte-identical
-// (via reflect.DeepEqual) to the value that will be read back after a store
-// reopen. Calling this once, and reusing the result for both the write and
-// the in-memory return value, is what makes that guarantee hold.
+// format/parse round trip, so the value returned to a caller is DeepEqual to
+// the value read back after a reopen; use the result for both.
 func roundTripTime(t time.Time) time.Time {
 	if t.IsZero() {
 		return time.Time{}

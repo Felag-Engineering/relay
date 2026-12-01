@@ -9,7 +9,7 @@ import (
 
 // NavGroup is one of the navigation's two headings. The grouping is
 // load-bearing rather than decorative: it makes the model legible (observe,
-// then administer) and it makes the ABSENCE of a settings section, and of any
+// then administer) and it makes the absence of a settings section, and of any
 // execution surface, visible (00-foundations.md "Navigation"). Invariant 11
 // depends on nobody quietly adding a settings section.
 type NavGroup string
@@ -62,24 +62,11 @@ func (s NavSection) Slug() string { return strings.ToLower(string(s.Group)) }
 
 // Nav projects the mounted route table into the navigation a principal with
 // role should see, marking the destination currentPath is, or was reached from
-// (NavEntry.Under).
-//
-// It is a PROJECTION, and that is the whole design. Both of the properties the
-// specification cares about fall out of it rather than being maintained by
-// hand:
-//
-//   - No route in the table executes, so no Run item can be projected
-//     (ADR-0052).
-//   - A viewer's navigation is structurally smaller, because a route whose
-//     MinRole they do not meet is not projected.
-//
-// Nav draws no role comparison of its own: it consumes [routesFor], the same
-// projection Register's mount-time gate applies to every request. A drawn
-// link and a reachable route are one fact, computed once, not two
-// implementations that happen to agree today. Nav still decides nothing by
-// itself — the capability layer's RoleGate is what a request meets when it
-// arrives, for this surface exactly as for MCP and the Control API — but a
-// link that is not drawn is now also a route that is not there to visit.
+// (NavEntry.Under). It projects [routesFor], the same projection Register's
+// mount-time gate applies, so a drawn link and a reachable route are one fact. No route
+// executes, so no Run item can be projected (ADR-0052), and a route whose
+// MinRole the viewer does not meet is not drawn. Nav decides nothing: a request
+// still meets the capability layer's RoleGate.
 func Nav(d Deps, role accounts.Role, currentPath string) []NavSection {
 	byGroup := map[NavGroup][]Route{}
 	for _, r := range routesFor(d, role) {

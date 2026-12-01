@@ -33,20 +33,9 @@ const insertAuditSQL = `
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 // auditInsertArgs builds the ordered argument list for insertAuditSQL from r.
-//
-// ts is written through formatAuditTime, not the store-wide formatTime: the
-// audit table's ts is fixed-width so that ORDER BY on it is chronological
-// (migration 0024). Record.Timestamp is unaffected by that choice — the
-// driver re-renders the column on read and parseTime accepts either width —
-// so nothing above the store sees a representation change. The roundTripTime
-// call this replaced was doing nothing: an RFC3339Nano format/parse round
-// trip is lossless at nanosecond precision, and its stated purpose
-// ("byte-identical to what will be read back") is now the formatter's.
-//
-// Stdout/Stderr are stored raw, exactly as delivered — no redaction or
-// scrubbing (secrets in command output are retained by design; Policy is the
-// place to prevent secret-emitting commands, ADR-0002). This mirrors how
-// tasks.go persists Task output.
+// ts goes through formatAuditTime, the fixed-width form that keeps ORDER BY ts
+// chronological (migration 0024). Stdout/Stderr are stored raw, as delivered:
+// Policy is where secret-emitting commands are prevented (ADR-0002).
 func auditInsertArgs(r audit.Record) ([]any, error) {
 	argsJSON, err := encodeStringMap(r.Args)
 	if err != nil {
@@ -74,19 +63,11 @@ func auditInsertArgs(r audit.Record) ([]any, error) {
 	}, nil
 }
 
-// auditOrderAsc is the ONE ascending order every Repository reader uses:
-// Timestamp, ties broken by ID.
-//
-// Both halves matter. Without ", audit_id" two rows sharing a ts come back
-// in whatever order the index yields — and a dispatch fan-out guarantees
-// rows share a ts, since every per-Node Record copies one clock reading.
-// Without migration 0024's fixed-width ts, "ORDER BY ts" on a TEXT column
-// puts a whole-second row AFTER the .5 row in the same second, because
-// RFC3339Nano trims trailing zeros.
-//
-// auditquery.go's read lane holds the mirror of this, auditOrderDesc.
-// TestAuditSQL_EveryOrderByTsCarriesTheTieBreak is what keeps a clause added
-// later from spelling either one differently.
+// auditOrderAsc is the one ascending order every Repository reader uses:
+// Timestamp, ties broken by ID. A fan-out's rows share one ts, so the tie
+// break is needed; migration 0024's fixed-width ts makes TEXT order
+// chronological. auditOrderDesc mirrors it, and
+// TestAuditSQL_EveryOrderByTsCarriesTheTieBreak holds both.
 const auditOrderAsc = `ORDER BY ts, audit_id`
 
 // Append persists a new Record, chained onto the trail's head in its own
@@ -101,16 +82,10 @@ func (a *sqliteAudit) Append(ctx context.Context, r audit.Record) error {
 	})
 }
 
-// AppendAll persists every Record in rs in one transaction: on a nil error
-// all of them were written, on a non-nil error none were (see
-// audit.Repository.AppendAll).
-//
-// Every record is prepared up front, before BeginTx, so an encode error
-// returns before anything touches the store. A context that is done before or
-// during the call makes database/sql roll the transaction back and return a
-// non-nil error, writing nothing — which is what lets the cascade count the
-// whole chunk as unrecorded. A Commit error that races a commit which
-// actually landed can only OVER-report the shortfall, never under-report it.
+// AppendAll persists every Record in rs in one transaction: all or none
+// (audit.Repository.AppendAll). Every record is encoded before BeginTx, and a
+// done context rolls back writing nothing. A Commit error racing a commit
+// that landed can only over-report the shortfall.
 func (a *sqliteAudit) AppendAll(ctx context.Context, rs []audit.Record) error {
 	if len(rs) == 0 {
 		return nil
@@ -204,23 +179,17 @@ func (a *sqliteAudit) ByGrant(ctx context.Context, grantID string) ([]audit.Reco
 }
 
 // ByOnBehalfOf returns all Records with an exact asserted OnBehalfOf value,
-// ordered by Timestamp, ties broken by ID. Exact match, never a prefix or
-// LIKE: the value is caller-controlled, and a pattern match over untrusted strings invites both
-// accidental over-matching and a query the caller can shape.
+// ordered by Timestamp, ties broken by ID. Exact match, never a pattern: the
+// value is caller-controlled.
 func (a *sqliteAudit) ByOnBehalfOf(ctx context.Context, onBehalfOf string) ([]audit.Record, error) {
 	return a.query(ctx, `WHERE asserted_on_behalf_of = ?`, onBehalfOf)
 }
 
 // query runs one by-key read: the caller supplies only its WHERE (empty for
-// List), and query appends auditOrderAsc itself, so the seven readers cannot
-// spell the order seven ways.
-//
-// What it covers, exactly, and no more: every reader ON THIS PATH. A caller
-// that passed its own ORDER BY would get a RUNTIME SQL syntax error, not a
-// compile error, and a new reader that called a.db.QueryContext directly
-// bypasses this function entirely — visible to
+// List) and query appends auditOrderAsc, so no reader spells the order
+// itself. A reader that bypasses it is caught by
 // TestAuditSQL_EveryOrderByTsCarriesTheTieBreak only if its clause is a
-// string literal in a non-test file of this package.
+// string literal in this package.
 func (a *sqliteAudit) query(ctx context.Context, whereClause string, args ...any) ([]audit.Record, error) {
 	//nolint:gosec // G202: every caller passes a constant WHERE clause with ? placeholders
 	rows, err := a.db.QueryContext(ctx, `SELECT `+auditRecordColumns+` FROM audit `+whereClause+` `+auditOrderAsc, args...)
@@ -264,7 +233,7 @@ const auditRecordColumnsV1 = `audit_id, ts, kind, principal, selector, job_id, n
 	       approval_id, grant_id, approval_answer, decision_channel, plan_hash`
 
 // scanAuditRecord decodes one row selected with auditRecordColumns. lead are
-// extra scan destinations for columns the caller selected BEFORE the record
+// extra scan destinations for columns the caller selected before the record
 // columns. A row that scanned but did not decode still returns its ID, so the
 // caller can name it.
 func scanAuditRecord(sc interface{ Scan(...any) error }, lead ...any) (audit.Record, error) {

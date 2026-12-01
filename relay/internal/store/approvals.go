@@ -55,7 +55,7 @@ func (a *sqliteApprovals) Create(ctx context.Context, r approval.Request) error 
 }
 
 // approvalSelect's column order and scanApproval's scan order must stay in
-// LOCKSTEP: they are two halves of one row layout, and a column added to one
+// lockstep: they are two halves of one row layout, and a column added to one
 // without the other silently reads the wrong field into the wrong variable.
 const approvalSelect = `
 	SELECT request_id, job_id, plan_hash, requested_by_id, requested_by,
@@ -136,7 +136,7 @@ func scanApproval(scan func(dest ...any) error) (approval.Request, error) {
 
 	r.JobID = jobID.String
 	r.MatchedRules = splitList(matched)
-	// An unrecognized stored name reads back as the UNSPECIFIED value rather
+	// An unrecognized stored name reads back as the unspecified value rather
 	// than erroring, and that is the fail-closed direction here: authz denies
 	// an unspecified Action kind for every role, so a row this build cannot
 	// interpret becomes undecidable instead of decidable by the weakest floor.
@@ -237,18 +237,11 @@ func (a *sqliteApprovals) listWith(ctx context.Context, q querier, query string,
 	return out, nil
 }
 
-// RecordDecision appends d and persists the resulting transition atomically.
-//
-// The whole read-modify-write runs in one transaction. Without it, two
-// deciders answering one Request at the same moment could each read "pending"
-// and each append, and a decision row could be recorded without its state
-// change.
-//
-// On a domain refusal (ErrNotPending, ErrPlanChanged, ErrMachineSelfDecision)
-// the returned Request is cur — the one read inside this transaction,
-// unchanged, with nothing persisted — so a caller never needs a second lookup
-// that could race the refusal it was judged against. On ErrNotFound or a store
-// failure it is the zero value.
+// RecordDecision appends d and persists the resulting transition in one
+// transaction, so two concurrent deciders cannot both act on "pending". On a
+// domain refusal (ErrNotPending, ErrPlanChanged, ErrMachineSelfDecision) it
+// returns cur, read in this transaction, with nothing persisted; on
+// ErrNotFound or a store failure, the zero value.
 func (a *sqliteApprovals) RecordDecision(ctx context.Context, id string, d approval.Decision, now time.Time) (approval.Request, error) {
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -261,13 +254,8 @@ func (a *sqliteApprovals) RecordDecision(ctx context.Context, id string, d appro
 		return approval.Request{}, err
 	}
 
-	// The domain type owns every eligibility rule; the store only persists the
-	// result. Duplicating the checks here would be a second implementation of
-	// the security-relevant logic, which is exactly how the two drift.
-	//
-	// On refusal, return cur rather than updated: it makes explicit that
-	// nothing changed, and it is the state the refusal was judged against,
-	// read in this transaction.
+	// The domain type owns every eligibility rule; a second copy here would
+	// drift. On refusal return cur, the state judged against, unchanged.
 	updated, err := cur.Decide(d, now)
 	if err != nil {
 		return cur, err
@@ -296,17 +284,10 @@ func (a *sqliteApprovals) RecordDecision(ctx context.Context, id string, d appro
 }
 
 // BindJob is the release claim (AP-77): it binds jobID to the Request only if
-// the Request is Satisfied at now AND has no Job already bound, atomically.
-//
-// The conditional "job_id IS NULL" in the UPDATE below is the store-level half
-// of AP-77 and is never relaxed. There is deliberately no un-bind path. An
-// approval, once claimed, stays spent.
-//
-// The whole read-check-write runs in one transaction, the same basis
-// RecordDecision stands on, plus store.Open's
-// SetMaxOpenConns(1): of two concurrent claims, exactly one commits before the
-// other's transaction can even begin, so RowsAffected == 0 below is
-// belt-and-braces rather than the load-bearing check.
+// the Request is Satisfied at now and has no Job bound, atomically. The
+// "job_id IS NULL" condition is never relaxed and there is no un-bind path:
+// a claimed approval stays spent. One transaction on the single connection
+// serialises two claims; the RowsAffected check is belt-and-braces.
 func (a *sqliteApprovals) BindJob(ctx context.Context, id, jobID string, now time.Time) (approval.Request, error) {
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -343,7 +324,7 @@ func (a *sqliteApprovals) BindJob(ctx context.Context, id, jobID string, now tim
 		// ErrAlreadyReleased above, never reaching this UPDATE. Kept as a
 		// fail-closed backstop against a future connection-pool change — and
 		// re-read the row rather than return cur as-is, because cur is the
-		// STALE pre-race read and its JobID is still empty: a caller
+		// stale pre-race read and its JobID is still empty: a caller
 		// re-attaching to cur.JobID would re-attach to nothing.
 		latest, rerr := a.getWith(ctx, tx, approvalSelect+` WHERE request_id = ?`, id)
 		if rerr != nil {

@@ -1,15 +1,10 @@
 package console
 
 // screen.go is the plumbing every screen shares: rendering a screen's own
-// template into the shell, and the template functions they all need.
-//
-// It exists so that no handler in this package ever concatenates HTML. Every
-// screen parses a template once at init and executes it into a buffer; the
-// buffer becomes Page.Content, which the layout emits as template.HTML. The
-// consequence is that Node names, label values, Policy rule text and daemon
-// output — all of which a compromised Node controls entirely — are escaped by
-// html/template on the way out, in one place, rather than by each screen
-// remembering to.
+// template into the shell, and the template functions they all need. No
+// handler concatenates HTML: every screen executes an html/template into a
+// buffer, so Node names, label values, Policy rule text and daemon output, all
+// of which a compromised Node controls, are escaped in one place.
 
 import (
 	"bytes"
@@ -49,7 +44,7 @@ var screenFuncs = template.FuncMap{
 	// trust builds a Trust chip inline, so a template can render an identity
 	// without the handler pre-building a struct for every row. The two
 	// arguments are deliberately positional and unmissable: the text, and
-	// whether the RELAY established it. A template that passes `true` for an
+	// whether the Relay established it. A template that passes `true` for an
 	// asserted name has told the operator the Relay checked something it did
 	// not, which is the one confusion the attribution model exists to prevent.
 	"trust":   func(text string, verified bool) Trust { return Trust{Text: text, Verified: verified} },
@@ -78,22 +73,13 @@ var screenFuncs = template.FuncMap{
 	// join renders a string slice for display.
 	"join": func(sep string, xs []string) string { return strings.Join(xs, sep) },
 
-	// cancelControl builds a JobCancel for a per-row template: a
-	// screen that draws a row per Job — Activity — cannot
-	// pre-build one JobCancel per row in the handler without duplicating
-	// cancelJobAction's escaping there too, so the template does it here
-	// instead, at the one place both screens already call
-	// {{template "job-cancel" ...}}.
+	// cancelControl builds a JobCancel for a per-row template, so a screen
+	// that draws a row per Job does not duplicate cancelJobAction's escaping.
 	"cancelControl": func(action, token string) JobCancel { return JobCancel{Action: action, CSRFToken: token} },
 
-	// plural picks a suffix and NOTHING ELSE — the number is supplied by the
-	// template right beside it ({{.Count}} {{plural .Count "Node" "Nodes"}}).
-	// Fleet screens count things constantly and "1 Nodes" reads as a bug in
-	// the product.
-	//
-	// Its Go-side counterpart is countOf (fleet.go), which returns the number
-	// AND the word. See countOf's comment for what the two of them sharing a
-	// name once cost.
+	// plural picks a suffix and nothing else; the number is supplied by the
+	// template beside it ({{.Count}} {{plural .Count "Node" "Nodes"}}). Its
+	// Go-side counterpart, countOf (humanize.go), returns the number and word.
 	"plural": func(n int, one, many string) string {
 		if n == 1 {
 			return one
@@ -132,10 +118,10 @@ func newScreen(name, body string) *template.Template {
 func renderScreen(w http.ResponseWriter, p Page, tmpl *template.Template, data any) {
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
-		// Template exec errors carry the template name and the SOURCE TEXT of the
-		// failing action (e.g. <.BoundaryExplanation>), never rendered values — so
-		// a template-reachable method must keep its error messages value-free, or
-		// whatever it interpolates is logged here. See Deny.BoundaryExplanation.
+		// Template exec errors carry the template name and the source text of
+		// the failing action, never rendered values, so a template-reachable
+		// method must keep its error messages value-free or they are logged
+		// here. See Deny.BoundaryExplanation.
 		p.logger().Error("console screen render failed", "screen", tmpl.Name(), "error", err)
 		http.Error(w, "the Console could not render this page", http.StatusInternalServerError)
 		return
@@ -145,15 +131,10 @@ func renderScreen(w http.ResponseWriter, p Page, tmpl *template.Template, data a
 }
 
 // notFoundTmpl is the styled 404, mounted on every unmatched /console/ path
-// and reused by every refusal that would otherwise fall through to net/http's plain
-// "404 page not found" (see console.go's gated and methodMismatch).
-//
-// It echoes NOTHING caller-supplied — no request path, no query, no header —
-// so a refused, in-role route and a path that was never mounted at all render
-// the SAME bytes. That byte-identity is the property ADR-0009's
-// absent-beats-forbidden depends on: a viewer must not be able to tell "this
-// route exists but I lack the role" from "this route does not exist" by
-// diffing two 404 pages.
+// and reused by every refusal that would otherwise fall through to net/http's
+// plain 404. It echoes nothing caller-supplied, so a refused in-role route and
+// a never-mounted path render the same bytes: ADR-0009's absent-beats-forbidden
+// depends on a viewer not being able to tell the two apart.
 var notFoundTmpl = newScreen("notfound", `
 <div class="placeholder">
   <p>Nothing in the Console lives at this address.</p>
@@ -162,28 +143,12 @@ var notFoundTmpl = newScreen("notfound", `
 `)
 
 // renderNotFound renders the styled Console 404: not net/http's plain-text
-// one, and not the request path echoed back.
-//
-// This handler is also the catch-all Register mounts on the bare "/console/"
-// pattern, and that pattern is reachable WITHOUT a Principal: login.go's
-// Unauthenticated list admits LoginPath and AssetsPrefix before
-// Authenticator.Middleware ever authenticates, so a public-path request whose
-// method or trailing slash the route table does not claim (an unauthenticated
-// OPTIONS /console/login, say) reaches this function with no Principal in
-// context. That is an ordinary, reachable case here — not a defensive
-// impossibility — so the `!ok` branch renders net/http's plain 404 directly
-// and returns, without calling [principal], whose own 500 write would double
-// up with the one below it.
-//
-// Content-Type is set BEFORE WriteHeader, unconditionally: Render (via
-// renderScreen) sets it too, but by then the status line is already written
-// and a header set after WriteHeader is silently dropped on a real
-// connection. Setting it here first is what makes the response text/html
-// rather than whatever the ResponseWriter's zero value would otherwise send.
-//
-// banner() is deliberately not called: it reads Freeze state, which the gated
-// and unmounted paths that share this handler must render identically
-// regardless of.
+// one, and not the request path echoed back. It is also Register's catch-all,
+// reachable without a Principal on a public path the route table does not
+// claim (an unauthenticated OPTIONS /console/login), which gets the plain 404.
+// Content-Type is set before WriteHeader, since Render's own set comes too
+// late. banner() is not called: the gated and unmounted paths sharing this
+// handler must render identically whatever the Freeze state.
 func renderNotFound(d Deps, w http.ResponseWriter, r *http.Request) {
 	pr, ok := controlplane.PrincipalFromContext(r.Context())
 	if !ok {
@@ -196,9 +161,8 @@ func renderNotFound(d Deps, w http.ResponseWriter, r *http.Request) {
 		Title:   "Not found",
 		Account: pr.Account,
 		Role:    role,
-		// currentPath "" rather than r.URL.Path: a refused in-role nav route
-		// (say /console/accounts refused by methodMismatch) must not highlight
-		// that nav item while an unmounted path renders the identical page.
+		// currentPath "": a refused nav route must not highlight its item
+		// while an unmounted path renders the identical page.
 		Nav:       Nav(d, role, ""),
 		CSRFToken: token,
 		log:       d.logger().With(logctx.Attrs(r.Context())...),
@@ -226,14 +190,8 @@ const (
 )
 
 // unavailable renders a screen whose backing seam the composition root did not
-// wire.
-//
-// This is a 500 with an explanation rather than an empty screen, because the
-// two possible causes — a deliberately unwired dependency and a composition-root
-// bug — are indistinguishable to the operator and both are worth saying out
-// loud. An empty fleet view means "you have no Nodes", and a Console that
-// renders that when it simply cannot see the registry has told a lie about the
-// fleet.
+// wire: a 500 with an explanation, because an empty fleet view would say "you
+// have no Nodes" when the Console simply cannot see the registry.
 func unavailable(w http.ResponseWriter, what string) {
 	http.Error(w,
 		"the Console cannot render this screen: "+what+" was not wired into this Relay. "+
@@ -260,15 +218,9 @@ func parseSubmittedForm(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// unreadable renders a screen whose backing seam IS wired and FAILED.
-//
-// It is a separate sentence from unavailable's on purpose. The two are
-// indistinguishable on screen if they share one message, and they send an
-// operator to opposite places: a wiring fault is a build or configuration
-// problem to be fixed at the composition root, and a query error is a runtime
-// failure of a store that is running right now — which is to say, an incident,
-// usually at the moment someone is trying to read a page in order to
-// understand a different one.
+// unreadable renders a screen whose backing seam is wired and failed: a
+// runtime failure of a running store, which sends the operator somewhere other
+// than a wiring fault does, so it is a separate sentence.
 func unreadable(w http.ResponseWriter, what string) {
 	http.Error(w,
 		"the Console cannot render this screen: "+what+" could not be read from this Relay. "+
@@ -277,21 +229,11 @@ func unreadable(w http.ResponseWriter, what string) {
 		http.StatusInternalServerError)
 }
 
-// unaudited renders a screen REFUSED because the read it needed could not be
+// unaudited renders a screen refused because the read it needed could not be
 // written to the audit trail (ADR-0025 decision 4, capability's
-// ErrReadUnaudited).
-//
-// A third sentence beside unavailable's and unreadable's, for the same reason
-// there are two of those: the three send an operator to three different
-// places. A wiring fault is a composition-root problem; a query failure is the
-// store this Relay is running on; and this one is the AUDIT TRAIL, which is
-// the component an operator is least likely to guess at from a generic 500 and
-// the one whose failure is most worth knowing about on its own.
-//
-// It also says the thing the operator most needs to hear, which no generic
-// error page can: nothing was disclosed. The refusal happened BEFORE the read,
-// because the record is written first (capability's read lane) — so this page
-// is the whole event, not the visible half of a read that already happened.
+// ErrReadUnaudited). It names the audit trail as the component to check, and
+// says nothing was disclosed: the record is written before the read, so the
+// refusal is the whole event.
 func unaudited(w http.ResponseWriter, what string) {
 	http.Error(w,
 		"the Console did not serve this screen: "+what+" could not be recorded on the audit trail, "+
@@ -302,11 +244,8 @@ func unaudited(w http.ResponseWriter, what string) {
 }
 
 // readFailed renders whichever of the two runtime refusals err actually is.
-//
-// Every screen on the capability read lane calls this rather than unreadable
-// directly, so "an unauditable read says so" is one decision in one place
-// instead of a sentence each screen has to remember. what names the read in
-// the operator's terms and is used by both branches.
+// Every screen on the capability read lane calls it, so "an unauditable read
+// says so" is decided in one place.
 func readFailed(w http.ResponseWriter, err error, what string) {
 	if errors.Is(err, capability.ErrReadUnaudited) {
 		unaudited(w, what)
@@ -315,30 +254,13 @@ func readFailed(w http.ResponseWriter, err error, what string) {
 	unreadable(w, what)
 }
 
-// auditLatch wraps a [QueryReader] and remembers whether ANY read through it
+// auditLatch wraps a [QueryReader] and remembers whether any read through it
 // was refused because it could not be audited (capability.ErrReadUnaudited,
-// ADR-0025 decision 4).
-//
-// # Why a latch and not an error return
-//
-// The rule is one rule with no per-screen exception: a Console page whose read
-// cannot be audited refuses to render. Several screens cannot express that
-// through their return values, and deliberately so — a screen can
-// render "the trail could not be read" beside content it CAN render. That
-// graceful degradation is right for a store that failed and wrong for a trail
-// that cannot record: the first is a partial page, the second is a page the
-// Relay was not willing to serve at all.
-//
-// Threading a distinguishable error out of every one of those builders would
-// restructure four screens to state one property. The latch asks the question
-// at the seam every one of those reads already goes through, which is both
-// smaller and stricter: a NEW read added to any of those screens is latched
-// without its author doing anything.
-//
-// The latch never changes what a read returns. It observes and re-raises
-// nothing — the refusal already happened, in the capability layer, BEFORE the
-// data was read, which is why a latched page can honestly say nothing was
-// disclosed.
+// ADR-0025 decision 4). A page whose read cannot be audited refuses to render,
+// with no per-screen exception, while a store failure may still degrade to a
+// partial page; the latch tells the two apart at the seam, so a new read on any
+// screen is covered without its author doing anything. It never changes what a
+// read returns.
 type auditLatch struct {
 	QueryReader
 	unaudited bool
@@ -386,26 +308,17 @@ func (l *auditLatch) PolicyAliases(ctx context.Context, p capability.Principal) 
 	return aliases, l.latch(err)
 }
 
-// RecordEventSubscription is here for the same reason every other method on
-// this type is: an un-overridden QueryReader method would bypass the latch
-// silently, which is precisely the hole this type's doc comment claims not
-// to have. It is NOT exercised by the events route — handleEvents calls
-// d.Queries.RecordEventSubscription directly, never through latched(d),
-// because it must see the error itself and refuse before writing the 200
-// rather than deferring to a page-render-time latch check. Added for
-// totality, not because this route uses it.
+// RecordEventSubscription is overridden so no QueryReader method bypasses the
+// latch. handleEvents calls d.Queries.RecordEventSubscription directly, not
+// through latched(d), because it must refuse before writing its 200.
 func (l *auditLatch) RecordEventSubscription(ctx context.Context, p capability.Principal, kinds []string, resumed bool) ([]string, error) {
 	names, err := l.QueryReader.RecordEventSubscription(ctx, p, kinds, resumed)
 	return names, l.latch(err)
 }
 
 // latched returns d with its read lane wrapped for one request, and the latch
-// to consult before rendering.
-//
-// A nil lane is left nil: an unwired seam must keep reading as unwired
-// (Deps.Queries's contract, and several screens branch on it), and wrapping
-// nothing in a non-nil wrapper would turn "not configured" into "configured
-// and empty" — the exact lie seams.go says an empty page must never tell.
+// to consult before rendering. A nil lane is left nil, so an unwired seam
+// still reads as unwired rather than as configured and empty.
 func latched(d Deps) (Deps, *auditLatch) {
 	if d.Queries == nil {
 		return d, &auditLatch{}

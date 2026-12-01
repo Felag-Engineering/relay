@@ -162,7 +162,7 @@ func (l *Limiter) Allow(ip string) bool {
 	ipb := l.ipBucket(ip, now)
 	refill(ipb, now, l.ipRate, l.ipBurst)
 
-	// Allow only when BOTH gates hold a token. Consume from neither on denial so
+	// Allow only when both gates hold a token. Consume from neither on denial so
 	// a per-IP rejection does not spend global budget (and vice versa).
 	if ipb.tokens < 1 {
 		return false
@@ -172,18 +172,11 @@ func (l *Limiter) Allow(ip string) bool {
 	return true
 }
 
-// ipBucket returns (and if necessary creates) the per-IP bucket for ip.
-// Must be called with l.mu held.
-//
-// When the map is at maxTracked capacity, the method first performs an
-// O(MaxTrackedIPs) scan to evict fully-refilled (idle) buckets — safe because
-// a fully-refilled bucket is indistinguishable from a freshly created one.
-// Because Allow calls ipBucket only after the global gate passes, this scan
-// runs at most once per globally-allowed token, so its frequency is capped at
-// the global allow rate rather than the raw connection arrival rate.
-// If every tracked IP is still actively rate-limited after the scan, a transient
-// throwaway bucket is returned (not stored), keeping the map hard-bounded while
-// the global gate continues to cap aggregate throughput.
+// ipBucket returns (and if necessary creates) the per-IP bucket for ip, with
+// l.mu held. At maxTracked it first evicts fully-refilled buckets, which are
+// indistinguishable from fresh ones; the scan runs only after the global gate
+// passes, so its rate is capped by the global allow rate. If none can be
+// evicted it returns an unstored throwaway bucket, keeping the map bounded.
 func (l *Limiter) ipBucket(ip string, now time.Time) *bucket {
 	if b, ok := l.perIP[ip]; ok {
 		return b

@@ -1,31 +1,15 @@
 // Package registrytest holds the shared conformance suite for
 // registry.Repository, run against both the registry package's own InMemory
-// implementation and internal/store's sqliteRegistry.
+// implementation and internal/store's sqliteRegistry, so the fake every other
+// package tests against cannot drift from what the Relay runs.
 //
-// It exists because the two are written by hand to the same contract — the
-// store's doc says it mirrors InMemory "exactly" — and every package that
-// tests against the in-memory fake is trusting that claim on the production
-// store's behalf. A case added here is proven against both at once, so the
-// fake cannot quietly drift from what the Relay actually runs.
+// It is a regular package, not a _test.go file, because sqliteRegistry is
+// reachable only through store.Open; each caller supplies a fresh Repository.
 //
-// It is a regular package, not a _test.go file, on the accountstest
-// precedent: sqliteRegistry is unexported and reachable only through
-// store.Open, so the harness has to live where both test packages can import
-// it, taking a fresh registry.Repository from each caller rather than
-// constructing one itself.
-//
-// Out of scope here, deliberately: how either implementation behaves when its
-// backing store FAILS. That is the store's own concern and is tested there.
-// Every case below drives the Repository only through its interface.
-//
-// Also not here: any case that needs a Report CARRYING node-space labels.
-// Being a regular package, this file is inside the tree that
-// protoconv.TestReportNodeLabelsHasTwoWriters walks, and that guard pins
-// exactly two non-test callers of Report.WithNodeLabels. This package
-// does not become a third, and does not route around the guard either: the
-// node-label cases run against both implementations from
-// store.TestRegistryNodeLabelConformance, a _test.go file, which is where the
-// guard expects test-only writers to be.
+// Out of scope: behaviour when a backing store fails (tested in store), and
+// any case whose Report carries node-space labels. This package is inside the
+// tree protoconv.TestReportNodeLabelsHasTwoWriters walks, so those cases run
+// from store.TestRegistryNodeLabelConformance, a _test.go file.
 package registrytest
 
 import (
@@ -650,7 +634,7 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 		}
 	})
 
-	// Cases that need a Node to REPORT node-space labels are not here: they
+	// Cases that need a Node to report node-space labels are not here: they
 	// live in the store package's test file (see the package doc).
 
 	t.Run("LabelAuthority_RelaySetLeavesNodeRootedFieldsAlone", func(t *testing.T) {

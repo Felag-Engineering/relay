@@ -11,18 +11,10 @@ import (
 
 // This file is the boot answer to "which Nodes carry a stored self-reported
 // field this Relay will no longer serve". getNode declines such a field on
-// every read through registry.DeclineMalformedSelfReport, silently, for the
-// reason labelscan.go gives for Labels: a per-read log line would re-log every
-// listing forever. This scan logs each (Node, field) once per process.
-//
-// It is exact for the same reason the Label scan is: Hello and Enroll are the
-// only writers of these columns, and both apply the same bound before they
-// write, so every row it finds was stored before that bound existed. It heals
-// on the Node's next Hello, which rewrites every column.
-//
-// It reads only, from the raw nodes table, and never repairs a row. It runs at
-// boot and nowhere else, for the single-connection reason ScanDeclinedLabels
-// documents; it is O(Nodes), bounded by the Node cap.
+// every read, silently, for the reason labelscan.go gives; this scan logs each
+// (Node, field) once per process. It is exact because Hello and Enroll bound
+// every column before writing, and heals on the Node's next Hello. It reads
+// only, at boot only, for the reason ScanDeclinedLabels gives.
 
 // DeclinedSelfReport is one reported finding: a stored self-reported field the
 // read-back declines to serve. The value is deliberately absent, as it is from

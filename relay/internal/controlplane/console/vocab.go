@@ -1,35 +1,12 @@
 package console
 
-// vocab.go is the ONE place this package infers an Operation's risk class from
-// an audit record, and the one place it decides which Operations are Native
-// reads.
-//
-// # Why an inference is needed at all
-//
-// Every Operation declares a risk class (ADR-0012, invariant 13) and the class
-// chooses the blast cap — but audit.Record does not carry it. It carries the
-// Operation NAME, the ActionKind, and the kind of record. So a screen that wants
-// to say "this was a read" has to work it out, and the first build of the AI-agent
-// stream worked it out wrongly in both directions at once: `file.read` rendered
-// as `mutate`, and a parked `raw_exec` rendered as `read`.
-//
-// Both errors are worse than they look. The risk chip is how an operator reads
-// the blast radius of what an AI-agent just did, and a Raw Exec — which ALWAYS
-// takes the mutate cap, without exception (ADR-0012) — displayed as a read is
-// the single most misleading thing this Console could say.
-//
-// # Why the fix is here and not at each call site
-//
-// Two consumers ask this question: the Activity trail lane (the risk chip, the
-// CSV risk_class column, and the Console-read filter in callfeed.go) and node
-// detail's deny explanation. (Job detail reads the DECLARED class carried
-// by capability.TaskRow/JobFilter, so it infers nothing and is not listed
-// here.)
-// Two answers is two chances to drift, and the drift would be invisible: each
-// screen would look right in isolation. So the inference lives in one function
-// with its limits written down, and the real fix — putting the declared class
-// on the audit record — replaces this file rather than hunting for the places
-// that guessed.
+// vocab.go is the one place this package infers an Operation's risk class from
+// an audit record, and decides which Operations are Native reads. audit.Record
+// carries the Operation name and ActionKind but not the declared class
+// (invariant 13), and a risk chip that understates it misleads an operator
+// about blast radius; Raw Exec always takes the mutate cap (ADR-0012). The
+// Activity lane and node detail's deny explanation share this one inference so
+// it cannot drift; Job detail reads the declared class and infers nothing.
 
 import (
 	"sort"
@@ -43,41 +20,28 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/visibletext"
 )
 
-// trailFacts is ONE recorded event, in the fields the Console's display copy
-// reads.
+// trailFacts is one recorded event, in the fields the Console's display copy
+// reads. The trail reaches this package as both audit.Record (node detail's
+// Recent Tasks and its node_revoke lookup) and capability.AuditRow (every other
+// screen), and the copy functions below must not fork along that seam.
 //
-// It exists because the trail reaches this package as TWO types: audit.Record,
-// for what has not migrated onto the read lane — node detail's Recent Tasks
-// panel and its node_revoke lookup, and nothing else — and
-// capability.AuditRow, for every screen that has (Activity, Access, and the
-// Accounts last-call read). The copy functions below — what an Operation is
-// called, what it was asked to do, who asked — must not fork along that seam. A
-// second spelling of "enumerated list_nodes" is exactly how two screens come
-// to name one audit record two different ways, which is the drift
-// readTargetOf was extracted to end in the first place.
-//
-// It carries NO Stdout, Stderr or Truncated field, at any age (ADR-0025).
-// That is why denyExplanation below still takes an audit.Record: it reads
-// rec.Stderr, which is precisely what this type must not have, and node
-// detail's Recent Tasks is the one caller left.
+// It carries no Stdout, Stderr or Truncated field, at any age (ADR-0025),
+// which is why denyExplanation still takes an audit.Record.
 type trailFacts struct {
 	Kind      string
 	Principal string
 
 	VerifiedAccountName string
 	VerifiedAccountID   string
-	// Role is the authority the Account held AT THAT MOMENT, VERIFIED lane
+	// Role is the authority the Account held at that moment, verified lane
 	// only (GLOSSARY.md's Attribution). Empty means the Relay authenticated no
-	// role for this record, and nothing may substitute one: the asserted
-	// lane's "account:role" principal string is a claim the caller made, not an
-	// authority the Relay authenticated, so it must never fill this field.
+	// role, and nothing may substitute one: the asserted "account:role"
+	// principal string is a claim, not an authority.
 	Role       string
 	OnBehalfOf string
 	// Source is the peer address the Relay recorded for this identity, or the
-	// host-local command's name for a host-terminal act, VERIFIED lane only (audit.Verified.Source / capability.VerifiedIdentity.
-	// Source). Access renders it on sign-in rows only (spec 20's Row kinds
-	// table lists a source address for `sign-in` and not for the other
-	// families).
+	// host-local command's name for a host-terminal act, verified lane only.
+	// Access renders it on sign-in rows only (spec 20's Row kinds table).
 	Source string
 
 	Selector      string
@@ -90,10 +54,9 @@ type trailFacts struct {
 	GrantID       string
 
 	// ApprovalAnswer, DecisionChannel, and PlanHash are the structured
-	// counterpart to a decision's prose Reason. Empty on every record
-	// that is not a KindApprovalDecided decision, and empty on a decision
-	// recorded without a structured answer or on a grant revocation — see approvalStateChip
-	// for why empty is never read as "denied".
+	// counterpart to a decision's prose Reason, empty on every other record
+	// and on a decision recorded without one. Empty is never read as
+	// "denied" (approvalStateChip).
 	ApprovalAnswer  string
 	DecisionChannel string
 	PlanHash        string
@@ -178,11 +141,9 @@ func argsText(f trailFacts) string { return argsSummary(f.Args, f.RawExecArgv) }
 
 // principalText prefers the verified Account name.
 //
-// Record.Principal is the "name:role" string kept because it is what an
-// operator reads at a glance, but the structured Attribution is authoritative
-// — see audit's own doc. Reading the structured lane first is what keeps the
-// trust chip honest: a name that came from the verified lane is filled, and
-// one that did not is dashed.
+// Record.Principal is the "name:role" string kept for reading at a glance, but
+// the structured Attribution is authoritative: a name from the verified lane
+// draws a filled trust chip, and any other a dashed one.
 func principalText(f trailFacts) string {
 	if f.VerifiedAccountName != "" {
 		return f.VerifiedAccountName
@@ -193,7 +154,7 @@ func principalText(f trailFacts) string {
 	return "unattributed"
 }
 
-// describeNodeTool is the read-lane tool that reads ONE named Node. It must
+// describeNodeTool is the read-lane tool that reads one named Node. It must
 // match the capability package's tool name for describe_node.
 const describeNodeTool = "describe_node"
 
@@ -218,31 +179,17 @@ func readVerbOf(f trailFacts) string {
 	return "enumerated"
 }
 
-// readTargetOf names WHAT was read, in the terms an operator would search for.
-//
-// The naming itself lives in readTargetName, below, which iterates
-// audit.TargetArgKeys so that this package and the store's reach aggregate
-// agree on what counts as one target — see that function for the precedence
-// order and the one residual divergence. This wrapper exists so that both
-// families of record reach that core through the same projection.
+// readTargetOf names what was read, in the terms an operator would search
+// for, through readTargetName, so both record families share one projection.
 func readTargetOf(f trailFacts) string {
 	return readTargetName(f.OperationName, f.ActionKind, f.Args)
 }
 
-// readTargetName names WHAT was read, in the terms an operator would search
-// for. It is the shared core that readTargetOf, above, reaches.
-//
-// It iterates audit.TargetArgKeys rather than a local list, because the store
-// builds the COALESCE behind its reach aggregate from that same slice
-// (internal/store/auditquery.go's reachTargetExpr): the trail lane and the
-// store agree on what one target is only while both read one slice.
-//
-// ONE RESIDUAL DIVERGENCE, deliberately kept: the store's COALESCE stops at
-// the first key PRESENT and this stops at the first key present and NON-EMPTY,
-// so a Record carrying an explicitly empty `path` alongside a `unit` would key
-// differently on the two sides. The non-empty rule is what Activity renders
-// today, and no catalog Operation carries two of these keys, so the case is
-// not reachable — but it is the kind of thing that becomes reachable quietly.
+// readTargetName names what was read, in the terms an operator would search
+// for. It iterates audit.TargetArgKeys because the store's reach aggregate
+// builds its COALESCE from the same slice (store/auditquery.go). One residual
+// divergence: the store stops at the first key present, this at the first key
+// present and non-empty; no catalog Operation carries two such keys.
 func readTargetName(operationName, actionKind string, args map[string]string) string {
 	if operationName == "" {
 		if actionKind != "" {
@@ -261,52 +208,18 @@ func readTargetName(operationName, actionKind string, args map[string]string) st
 	return visibletext.Escape(operationName)
 }
 
-// readOutcomeAudited is the outcome word for a metadata-only read record.
-//
-// A read record has no per-Node verdict to render: nothing was dispatched and
-// no daemon decided anything, so audit.Record.Outcome is the zero value and an
-// outcome chip built from it falls to "unspecified" — "we don't know" about the
-// one family of record whose disposition is completely known.
-//
-// The word is "audited", and the three alternatives were each rejected for a
-// reason worth keeping:
-//
-//   - "read" restates the Kind. The row already names the tool through
-//     readTargetOf in the cell beside the chip, so a chip that says "read"
-//     spends the operator's attention repeating what they just read.
-//   - "succeeded" is a claim the record cannot support. The access record is
-//     written BEFORE the query runs, and fails closed so an unauditable read
-//     never happens (capability's read lane, mcp/readaudit.go). A read that
-//     failed downstream is therefore recorded exactly like one that returned,
-//     and no result ever comes back to amend the record.
-//   - "recorded" says the same thing as "audited" with none of the ADR-0025
-//     weight, and does not pair with the sentence the row already renders.
-//
-// "audited" names the one property the record does carry — and the only one it
-// is written to guarantee: the access is on the trail whatever the result was,
-// and the result itself is never retained (ADR-0025). It is the chip form of
-// the note the row already carries beneath it, "The call is audited; the
-// result is not retained."
-//
-// It lives here, beside readTargetOf, for the reason this file exists: a second
-// screen naming these records is a second chance to name them differently.
+// readOutcomeAudited is the outcome word for a metadata-only read record, which
+// has no per-Node verdict. Not "succeeded": the access record is written before
+// the query runs, so a read that failed downstream is recorded like one that
+// returned. "audited" names the one property the record guarantees: the access
+// is on the trail and the result is never retained (ADR-0025).
 const readOutcomeAudited = "audited"
 
-// approvalStateChip names the outcome of a KindApprovalDecided record in
-// the four-value `.chip.state` vocabulary ("approved"/"denied"), the ONE
-// naming function, so no screen can spell the answer two different ways.
-//
-// Three-way, in this order:
-//
-//   - f.GrantID != "" -> "" (a historical grant revocation, not a Decision;
-//     no current path writes one (approval.md AP-84), and the caller renders
-//     its own "revoked").
-//   - f.ApprovalAnswer set -> "approved" or "denied", verbatim (the
-//     structured answer, byte-identical to audit.ApprovalAnswer*).
-//   - otherwise -> "" (a decision recorded with no structured answer). Empty
-//     is NEVER "denied" here: conflating "no value" with "a value that means
-//     no" is the worst way an audit surface can be wrong. The caller keeps
-//     its own "decided" fallback for this case.
+// approvalStateChip names the outcome of a KindApprovalDecided record in the
+// `.chip.state` vocabulary, the one naming function for it. A record with a
+// GrantID is a historical grant revocation (approval.md AP-84) and gets "";
+// a structured answer is returned verbatim; anything else gets "", because an
+// empty answer is never "denied".
 func approvalStateChip(f trailFacts) string {
 	if f.GrantID != "" {
 		return ""
@@ -319,100 +232,58 @@ func approvalStateChip(f trailFacts) string {
 	}
 }
 
-// callOutcome is the ONE result-line vocabulary for a call row, used by
-// Activity: the outcome chip word, and for a decision's structured
-// answer the `.chip.state` word instead. It returns "", "" for an event that
-// is not a call (a Freeze, a token, a Node revoke, an expiry, a protocol
-// violation): "unspecified" on a Freeze would claim ignorance about something
-// fully known, so such a row draws no chip.
-//
-// A record with no per-Node outcome renders the zero value as "unspecified",
-// which reads as "we don't know" for an event whose disposition is perfectly
-// well known. Name what actually happened. Two families arrive here, not one.
-// Most never reached a Node at all (a park, a refusal, a metadata-only read).
-// A cancel is the other: it does reach Nodes, but it is not a per-NODE act —
-// it targets a Job by ID, so there is no verdict to render however far it
-// travelled.
+// callOutcome is the one result-line vocabulary for a call row, used by
+// Activity: the outcome chip word, or for a decision's structured answer the
+// `.chip.state` word instead. It returns "", "" for an event that is not a
+// call (a Freeze, a token, a Node revoke), which draws no chip. A record with
+// no per-Node verdict, a park, refusal, read or cancel, names what happened
+// rather than rendering "unspecified".
 func callOutcome(f trailFacts) (outcome, state string) {
 	switch f.Kind {
 	case audit.KindDispatch:
 		return jobs.OutcomeName(f.Outcome), ""
 	case audit.KindRead:
-		// A metadata-only read is the case this switch was written for and did
-		// not cover: no Node was asked anything, so the chip rendered
-		// "unspecified" over a record whose whole content is known. The
-		// word is chosen and justified at readOutcomeAudited.
+		// No Node was asked anything; see readOutcomeAudited.
 		return readOutcomeAudited, ""
 	case audit.KindRefusal:
 		return "refused", ""
 	case audit.KindApprovalRequested:
 		return "parked", ""
 	case audit.KindApprovalGrantRequested:
-		// Not "parked". A park suspends one Plan; this asks for a
-		// window that will release many, and the two chips must differ.
+		// Not "parked": a grant asks for a window that releases many
+		// Plans, and the two chips must differ.
 		return "grant requested", ""
 	case audit.KindApprovalPendingObserved:
 		return "already parked", ""
 	case audit.KindApprovalDecided:
-		// A decided record carrying a GrantID is a historical grant
-		// revocation, written by no current path (approval.md AP-84) and
-		// still rendered. DecideApproval never sets one, so this is a
-		// STRUCTURAL discriminator, not a guess. A revocation is
-		// not a Decision at all in the glossary's sense — nobody answered a
-		// parked Job — so "decided" over it is a category error the record
-		// itself disproves.
+		// A GrantID marks a historical grant revocation (approval.md
+		// AP-84); DecideApproval never sets one, so this is structural.
 		if f.GrantID != "" {
 			return "revoked", ""
 		}
-		// The structured answer, returned as state (the `.chip.state`
-		// group) rather than outcome, so it is never mistaken for one of
-		// this switch's other outcome words.
+		// Returned as state, so it is never mistaken for an outcome word.
 		if s := approvalStateChip(f); s != "" {
 			return "", s
 		}
 		return "decided", "" // no structured answer recorded
 	case audit.KindJobCancel:
-		// A cancel has no per-Node verdict either: RecordCancel records who
-		// asked and which Job, and the per-Task truth is on the Job's own
-		// Tasks (OutcomeCancelled, ADR-0013) — which this row already links
-		// to, so the chip does not have to carry it.
-		//
-		// The word is "requested", and the obvious alternative is the trap.
-		// "cancelled" is a TASK outcome word (jobs.OutcomeName) and, on a row that
-		// names a Job, it claims that Job's fate. Cancellation is best-effort
-		// and honest: a Task that already finished reports its real outcome
-		// and is never retroactively cancelled (ADR-0013, GLOSSARY.md), so a
-		// mostly-finished Job would render as cancelled on the one screen
-		// billed as what the AI-agent actually asked for. "stopped", "aborted"
-		// and "killed" are GLOSSARY.md's rejected synonyms for Cancellation and
-		// are not available at any price.
-		//
-		// "requested" says the one thing the record does carry, and carries
-		// honestly: the stop was asked for. It is not a hedge — CancelJob
-		// writes this row only AFTER the cancel itself succeeded, and records
-		// nothing at all when it fails (capability/pipeline.go) — so an ask
-		// that reached the trail is an ask that landed. What each Task then
-		// did is one click away.
+		// "requested", not "cancelled": cancellation is best-effort, a
+		// finished Task keeps its real outcome (ADR-0013), and "cancelled"
+		// on a Job row would claim the Job's fate. CancelJob writes this
+		// row only after the cancel succeeded, so the ask landed; each
+		// Task's outcome is on the Job.
 		return "requested", ""
 	case audit.KindPlan:
-		// Preflight records (audit kind `plan`) are agent calls
-		// (isAgentCallKind) and reach this arm.
+		// Preflight records (audit kind `plan`) are AI-agent calls.
 		return "preflight", ""
 	}
 	return "", ""
 }
 
 // nativeReadOperations is every Native Operation name the frozen vocabulary
-// declares read. It is built once, at var-init, so isNativeRead stays a single
-// map lookup rather than a scan of opvocab.Operations() on every rendered
-// trail row.
-//
-// The set comes from opvocab, which is golden-checked against the daemon
-// schema. A Template's class is per-Node and is not on the audit record
-// (ADR-0042), so a name never proves read: a name that matches a shipped read
-// Template could be a Node-local mutate Template, and invariant 13 makes the
-// class contract that nothing may under-state. So any non-Native Operation is
-// drawn mutate.
+// declares read, from opvocab, which is golden-checked against the daemon
+// schema. A Template's class is per-Node and not on the record (ADR-0042), so
+// a name never proves read, and any non-Native Operation is drawn mutate.
 var nativeReadOperations = func() map[string]bool {
 	set := make(map[string]bool)
 	for _, d := range opvocab.Operations() {
@@ -425,17 +296,10 @@ var nativeReadOperations = func() map[string]bool {
 
 func isNativeRead(name string) bool { return nativeReadOperations[name] }
 
-// riskOf infers the risk class a recorded event describes.
-//
-// The order of the cases is the whole function. Raw Exec is checked FIRST and
-// unconditionally: it always takes the mutate cap regardless of what it runs
-// (ADR-0012), so no later case may soften it.
-//
-// It takes trailFacts rather than an audit.Record because both lanes need it
-// and neither may get its own answer — see the type's doc comment. Where the
-// DECLARED class is available (the Job lane's tasks.risk_class), that is used
-// instead and this function is not called at all: an inference is what a
-// screen falls back to, never what it prefers.
+// riskOf infers the risk class a recorded event describes. Raw Exec is checked
+// first and unconditionally, so no later case may soften it (ADR-0012). Where
+// the declared class is available (tasks.risk_class), screens use that and
+// never call this.
 func riskOf(f trailFacts) jobs.RiskClass {
 	// Raw Exec, however it is recorded — as argv on a dispatch, or as an
 	// ActionKind on a park where no argv survived.
@@ -458,7 +322,7 @@ func riskOf(f trailFacts) jobs.RiskClass {
 // rawExecActionKind is how the audit trail spells Raw Exec in ActionKind.
 const rawExecActionKind = "raw_exec"
 
-// denyExplanation renders what the Console can honestly say about WHY an
+// denyExplanation renders what the Console can honestly say about why an
 // audited Task was denied. The Task lane calls denyText below directly.
 func denyExplanation(rec audit.Record) string {
 	return visibletext.Block(denyText(rec.Stderr, rec.Reason, denyClassOf(factsOfRecord(rec))))
@@ -491,33 +355,13 @@ func denyClassOf(f trailFacts) denyClass {
 	return denyClassUnknown
 }
 
-// denyText is the one explanation both lanes share — the audit trail's
-// records (denyExplanation above) and the Task query lane's rows (job.go).
-//
-// The four answers are genuinely different and must not collapse:
-//
-//   - The daemon's verdict, verbatim, when it was retained.
-//   - The recorded reason, when the trail has one and no verdict text. The
-//     Task lane never has one (jobs.TaskSummary carries no Reason field), so
-//     there the rule comes from the daemon's stderr or from nothing.
-//   - "Not recorded in the trail" for a READ-class Task. The audit trail never
-//     retains read output (ADR-0025) and the daemon's explanation arrives in
-//     that output — so the rule is absent from the trail by design, not missing
-//     by accident. Saying "the daemon did not report the deciding rule" here
-//     blames the daemon for the Relay correctly declining to record something.
-//     Note the scope: the TRAIL never kept it. The Task row may still hold it
-//     until the Job is collected, which is why this sentence names the trail
-//     rather than claiming the bytes do not exist anywhere.
-//   - "The daemon did not report it" for a mutate-class Task, which is the only
-//     case where that sentence is true.
-//   - "Not in the trail: either the daemon did not report it, or it reported
-//     it in a read-class Task's output" when the class is unknown, as for a
-//     Template with no declared class. Neither of the two sentences above may
-//     be claimed there.
-//
-// It exists as its own function because a second call site re-spelling the
-// last three answers is how the same refusal comes to be explained two
-// different ways on two screens.
+// denyText is the one explanation both lanes share: the daemon's verdict
+// verbatim when retained; else the recorded reason; else, by class, that a
+// read-class Task's rule is not in the trail by design (ADR-0025: the daemon
+// explains a refusal in the output the trail never keeps, though the Task row
+// may hold it until collection), that a mutate-class daemon did not report it,
+// or, for an unknown class, that it could be either. None may claim another's
+// sentence.
 func denyText(stderr []byte, reason string, class denyClass) string {
 	if r := trimmed(stderr); r != "" {
 		return r
@@ -543,8 +387,7 @@ func denyText(stderr []byte, reason string, class denyClass) string {
 // argsSummary renders what was asked for: Raw Exec's argv, or an Operation's
 // arguments in a stable key order.
 //
-// Sorted, never map order: two renders of the same dispatch that disagree
-// about the order of `unit=nginx path=/etc` read as two different dispatches.
+// Sorted, never map order, so two renders of one dispatch agree.
 //
 // Every element, key and value is escaped, so a hidden character is never
 // drawn raw (the rule in audit-and-read-lane.md).

@@ -74,7 +74,7 @@ func upsertPasswordExec(ctx context.Context, ex execer, accountID string, h acco
 // GetPassword returns accountID's stored password, or accounts.ErrNoPassword.
 //
 // A stored value that will not parse is returned as
-// accounts.ErrPasswordHashMalformed, NOT as ErrNoPassword. The distinction is
+// accounts.ErrPasswordHashMalformed, not as ErrNoPassword. The distinction is
 // the whole point of parsing here: "no credential" and "a damaged credential"
 // must not be the same answer, or corrupting a row would be an authentication
 // bypass rather than an outage. An unparseable temporary_until is the same

@@ -8,7 +8,8 @@ import (
 // Human-readable counts and durations for Console prose. Every function here is
 // pure, so the Console's wording of time stays testable without a Deps.
 
-// countOf renders "1 one" or "N many".
+// countOf renders "1 one" or "N many". Unlike the template funcMap's plural,
+// which returns only the word, it includes the number.
 func countOf(n int, one, many string) string {
 	if n == 1 {
 		return "1 " + one
@@ -73,7 +74,7 @@ func renderedAgo(age time.Duration) (text string, stale bool) {
 	return text, stale
 }
 
-// verifiedKind returns kind only for an actor drawn in the VERIFIED lane, and
+// verifiedKind returns kind only for an actor drawn in the verified lane, and
 // "" otherwise. A kind label qualifies the Account the Relay authenticated
 // (00-foundations.md, "Kind label"); beside a dashed chip it would read as a
 // fact about an identity nothing checked. Every place that draws a kind label

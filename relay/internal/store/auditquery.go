@@ -12,41 +12,29 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// auditquery.go is *sqliteAudit's other interface: audit.QueryRepository, the
-// trail's filtered/paginated/aggregating read lane. audit.go's
-// Repository (Append + the by-key readers) is unchanged; this file adds
-// nothing to it and nothing here can Append.
+// This file is *sqliteAudit's audit.QueryRepository, the trail's filtered,
+// paginated and aggregating read lane. Nothing here can Append.
 
 var _ audit.QueryRepository = (*sqliteAudit)(nil)
 
-// auditQueryColumns is every column audit.Row carries, in scan order. It is
-// audit.go's SELECT list (audit.go:96-99) MINUS stdout, stderr, truncated —
-// the read lane never selects those, which is what makes D2's acceptance
-// criterion ("the seam has no field for it") true of the SQL, not just the
-// Go struct, and what keeps paginating the trail cheap: no BLOB ever crosses
-// this path.
+// auditQueryColumns is every column audit.Row carries, in scan order: the
+// Record columns minus stdout, stderr and truncated. The read lane never
+// selects output, so no BLOB crosses this path.
 const auditQueryColumns = `audit_id, ts, kind, principal, selector, job_id, node_id, action_kind, operation_name, args, raw_exec_argv, outcome, reason,
 	account_id, account_name, account_role, token_id, auth_method, verified_source,
 	asserted_on_behalf_of, asserted_traceparent, asserted_session_ref, asserted_change_ref,
 	approval_id, grant_id, approval_answer, decision_channel, plan_hash,
 	policy_pass, policy_rule_section, policy_rule_index, policy_rule_line`
 
-// auditOrderDesc is the read lane's newest-first order, and the exact mirror
-// of audit.go's auditOrderAsc.
-//
-// The ", audit_id DESC" half is not decoration: Query's keyset predicate
-// below is "ts < ? OR (ts = ? AND audit_id < ?)", which presumes the rows
-// arrive in descending audit_id within a timestamp. Spelling this clause any
-// other way — a bare "ORDER BY ts", or the mixed "ORDER BY ts DESC, audit_id"
-// — makes the paged walk skip or repeat every row that shares a timestamp
-// with a page boundary. TestAuditSQL_EveryOrderByTsCarriesTheTieBreak
-// requires this exact text, or auditOrderAsc's, and nothing else.
+// auditOrderDesc is the read lane's newest-first order, mirroring
+// auditOrderAsc. Query's keyset predicate presumes descending audit_id within
+// a ts; any other spelling skips or repeats rows at a page boundary
+// (TestAuditSQL_EveryOrderByTsCarriesTheTieBreak).
 const auditOrderDesc = `ORDER BY ts DESC, audit_id DESC`
 
 // auditArgKeyPattern bounds Query.ArgKey before it reaches
-// json_extract(args, '$.' || ?): defense in depth alongside
-// capability.AuditFilter.validate — this store package trusts no
-// caller, including one inside the same binary.
+// json_extract(args, '$.' || ?), in depth behind capability.AuditFilter: this
+// package trusts no caller.
 var auditArgKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // clampPageSize applies audit.DefaultPageSize/MaxPageSize: n <= 0
@@ -63,10 +51,8 @@ func clampPageSize(n int) int {
 	}
 }
 
-// checkBucketCount is CountsByPrincipal's bucket-count guard, factored
-// out so it is testable against a
-// synthetic groupCount without materialising audit.MaxCountBuckets+1 rows in
-// a real SQLite database. groupCount exceeding the limit is
+// checkBucketCount is CountsByPrincipal's bucket-count guard, separate so it
+// is testable without materialising rows: over audit.MaxCountBuckets is
 // audit.ErrInvalidFilter, never a silent truncation.
 func checkBucketCount(groupCount int64) error {
 	if groupCount > audit.MaxCountBuckets {
@@ -76,25 +62,12 @@ func checkBucketCount(groupCount int64) error {
 	return nil
 }
 
-// Query implements audit.QueryRepository: one page of Rows matching q,
-// newest first.
-//
-// Pagination is keyset, not OFFSET: the cursor is the opaque encoding of the
-// last row's (ts, audit_id), and the next page's WHERE adds
-// "ts < ? OR (ts = ? AND audit_id < ?)" — the same order the ORDER BY uses,
-// which is what makes it stable under concurrent appends (a row inserted
-// after a cursor was issued sorts newer, so it appears on an EARLIER page the
-// caller already turned, never inside the one they are about to fetch).
-//
-// The "ts < ?" and "ts = ?" comparisons are TEXT comparisons, and they are
-// exact only because every stored ts is the same fixed width (migration
-// 0024). decodeAuditCursor's normalisation is what extends that exactness to
-// a cursor issued by an older binary, whose ts came back from the driver in
-// the trimmed rendering.
-//
-// LIMIT is requested as limit+1 so Next can be computed from this one round
-// trip: a limit+1'th row means there is a next page, and its cursor is drawn
-// from the limit'th (the last row actually returned), not the extra one.
+// Query implements audit.QueryRepository: one page of Rows matching q, newest
+// first. Pagination is keyset on (ts, audit_id) in ORDER BY's order, so a row
+// appended after a cursor was issued lands on an earlier page, never the next.
+// The ts comparisons are TEXT and exact because stored ts is fixed-width
+// (migration 0024). LIMIT is limit+1 so one round trip says whether a next
+// page exists; its cursor is drawn from the limit'th row.
 func (a *sqliteAudit) Query(ctx context.Context, q audit.Query, limit int, cursor string) (audit.Page, error) {
 	limit = clampPageSize(limit)
 
@@ -144,15 +117,9 @@ func (a *sqliteAudit) Query(ctx context.Context, q audit.Query, limit int, curso
 	page.Rows = make([]audit.Row, len(fetched))
 	copy(page.Rows, fetched)
 	if hasMore && len(fetched) > 0 {
-		// The cursor carries the STORED rendering of the last row's ts,
-		// re-derived from its parsed Timestamp — never the string that came
-		// back from the scan. modernc.org/sqlite reads the ts column's
-		// TIMESTAMP decltype and parses the text into a time.Time, and
-		// database/sql then renders that into a Go string as trimmed
-		// RFC3339Nano. So a scanned ts of a 30-character stored row is 20
-		// characters, and a cursor built from it compares unequal to the
-		// column it is compared against — which would return the same row
-		// forever.
+		// The cursor carries the stored rendering of ts, re-derived from Timestamp:
+		// the scanned string is the driver's trimmed RFC3339Nano, which compares
+		// unequal to the column and would return the same row forever.
 		last := fetched[len(fetched)-1]
 		page.Next = encodeAuditCursor(last.Timestamp.UTC().Format(auditTimeLayout), last.ID)
 	}
@@ -176,15 +143,9 @@ func (a *sqliteAudit) CountsByPrincipal(ctx context.Context, q audit.Query, buck
 		whereClause = ` WHERE ` + strings.Join(conds, " AND ")
 	}
 
-	// Bucket-count guard: count the
-	// (account, bucket) groups BEFORE materialising a Bucket struct per
-	// group, and ERROR rather than silently truncate. This runs even when a
-	// caller's window/bucket combination is otherwise legal — it is the
-	// store's own defense-in-depth (audit.MaxCountBuckets' doc comment),
-	// independent of capability.MaxAggregateWindow/MinAuditBucket. The
-	// counting query itself is cheap regardless of table size: SQLite
-	// aggregates COUNT(*) over the grouped subquery in its own engine
-	// without handing a row back to Go per group.
+	// Count the (account, bucket) groups before materialising any, and error
+	// rather than truncate: the store's own guard (audit.MaxCountBuckets),
+	// independent of the capability layer's window limits.
 	countStmt := `SELECT COUNT(*) FROM (SELECT 1 FROM audit` + whereClause +
 		` GROUP BY account_id, (CAST(strftime('%s', ts) AS INTEGER) / ?))`
 	countArgs := append(append([]any{}, args...), bucketSeconds)
@@ -196,16 +157,9 @@ func (a *sqliteAudit) CountsByPrincipal(ctx context.Context, q audit.Query, buck
 		return nil, err
 	}
 
-	// strftime('%s', ts) parses ts back into a Unix timestamp regardless of
-	// how many fractional digits it carries — pinned by
-	// TestAuditQuery_CountsByPrincipal_ParsesFractionalTimestamps against a
-	// 9-fractional-digit value, since a driver that could not parse RFC3339Nano
-	// text here would mis-bucket silently rather than fail loudly.
-	//
-	// GROUP BY/ORDER BY reference the bucket_start alias rather than
-	// repeating the expression: SQLite resolves an alias against the SELECT
-	// list in both clauses, so the bucket width is bound as a parameter
-	// exactly once.
+	// strftime('%s', ts) parses any fractional width
+	// (TestAuditQuery_CountsByPrincipal_ParsesFractionalTimestamps). GROUP BY
+	// and ORDER BY use the bucket_start alias so the width is bound once.
 	stmt := `SELECT account_id, account_name, (CAST(strftime('%s', ts) AS INTEGER) / ?) * ? AS bucket_start, COUNT(*)
 		FROM audit` + whereClause + `
 		GROUP BY account_id, account_name, bucket_start
@@ -237,18 +191,10 @@ func (a *sqliteAudit) CountsByPrincipal(ctx context.Context, q audit.Query, buck
 	return out, rows.Err()
 }
 
-// reachTargetExpr builds the COALESCE chain that names WHAT a Record's
-// Args touched, in audit.TargetArgKeys' precedence order. Built FROM
-// TargetArgKeys, rather than hand-written and separately pinned, so the SQL
-// cannot drift from the one Go definition.
-//
-// audit.TargetArgKeys is a package-level `var`, not a const — it is the ONE
-// value interpolated directly into SQL by fmt.Sprintf below rather than
-// bound as a parameter. Nothing assigns
-// to it today, so this is not attacker-reachable, but each key is validated
-// against auditArgKeyPattern before it reaches the query string, exactly as
-// Query.ArgKey is re-validated above — defense in depth so a future
-// assignment to the var cannot become the lane's one var-to-SQL string path.
+// reachTargetExpr builds the COALESCE chain naming what a Record's Args
+// touched, from audit.TargetArgKeys in precedence order. Those keys are the
+// one value interpolated into SQL rather than bound, so each is validated
+// against auditArgKeyPattern first.
 func reachTargetExpr() (string, error) {
 	parts := make([]string, len(audit.TargetArgKeys))
 	for i, key := range audit.TargetArgKeys {
@@ -261,18 +207,10 @@ func reachTargetExpr() (string, error) {
 }
 
 // ReachCounts implements audit.QueryRepository: q's call count, distinct
-// targets, and distinct Nodes: how far its matching Records reached.
-// NULL/empty node_id is excluded from the distinct-Node count via the CASE,
-// matching COUNT(DISTINCT ...)'s own NULL-skipping so an unset Node never
-// counts as one.
-//
-// Residual: this evaluates a 4-way
-// json_extract COALESCE per row with no index and no LIMIT, so even a filter
-// that looks narrow to the caller is a full scan of the largest table.
-// capability.AuditFilter's required, bounded Since/Until window on this
-// path (F1's validateWindow) is what bounds the scan; indexing JSON is out
-// of scope here (SQLite refuses date functions in indexed expressions, and
-// this migration is additive-index-only).
+// targets, and distinct Nodes, where an empty node_id never counts as a Node.
+// It is an unindexed full scan per row of a JSON COALESCE; the bounded
+// Since/Until window capability.AuditFilter requires on this path is what
+// bounds it.
 func (a *sqliteAudit) ReachCounts(ctx context.Context, q audit.Query) (audit.Reach, error) {
 	conds, args, err := buildAuditWhere(q)
 	if err != nil {
@@ -300,11 +238,9 @@ func (a *sqliteAudit) ReachCounts(ctx context.Context, q audit.Query) (audit.Rea
 	return reach, nil
 }
 
-// buildAuditWhere translates an audit.Query into parameterised SQL
-// conditions (ANDed by the caller) and their bound arguments, in the same
-// order as the returned slice — never string-interpolated, including
-// ArgKey (re-validated here even though capability.AuditFilter.validate
-// already checked it: this package trusts no caller).
+// buildAuditWhere translates an audit.Query into parameterised SQL conditions
+// (ANDed by the caller) and their arguments, never string-interpolated. ArgKey
+// is re-validated: this package trusts no caller.
 func buildAuditWhere(q audit.Query) (conds []string, args []any, err error) {
 	if len(q.Kinds) > 0 {
 		placeholders := make([]string, len(q.Kinds))
@@ -357,9 +293,8 @@ func buildAuditWhere(q audit.Query) (conds []string, args []any, err error) {
 		args = append(args, secondPrefix(q.Since))
 	}
 	if !q.Until.IsZero() {
-		// Widening (D4): the exclusive bound is the START OF THE SECOND AFTER
-		// Until, so Until's own second is included whole even though ts text
-		// only orders correctly at second granularity — see secondPrefix.
+		// Widening (D4): the exclusive bound is the start of the second after
+		// Until, so Until's own second is included whole.
 		conds = append(conds, "ts < ?")
 		args = append(args, secondPrefix(q.Until.Add(time.Second)))
 	}
@@ -373,18 +308,10 @@ func buildAuditWhere(q audit.Query) (conds []string, args []any, err error) {
 	return conds, args, nil
 }
 
-// secondPrefix formats t, floored to the whole second, and returns its
-// 19-character date/time prefix ("2006-01-02T15:04:05").
-//
-// It is NOT a workaround for the text format: the whole stored string
-// orders correctly as TEXT, because migration 0024 made every ts
-// fixed-width.
-//
-// It stays because the WIDENING it produces on Until is a deliberate filter
-// semantic (D4): buildAuditWhere passes secondPrefix(Until + 1s) as an
-// exclusive bound, so Until's own second is included whole. Narrowing that to
-// nanosecond precision would change results for every caller of the read
-// lane, which is a different decision from this one.
+// secondPrefix formats t, floored to the whole second, as its 19-character
+// date/time prefix ("2006-01-02T15:04:05"). Stored ts already orders as TEXT
+// (migration 0024); this exists for the deliberate D4 widening that includes
+// Until's own second whole.
 func secondPrefix(t time.Time) string {
 	s := t.UTC().Truncate(time.Second).Format(timeLayout)
 	if len(s) > 19 {
@@ -410,24 +337,17 @@ func escapeLikePrefix(s string) string {
 }
 
 // encodeAuditCursor is the opaque cursor Query returns as Page.Next: the
-// (ts, audit_id) of the last row emitted, with ts in the STORED rendering
-// (auditTimeLayout) so it compares byte-exactly against the column — see
-// querycursor.go and Query's comment at the call site.
+// (ts, audit_id) of the last row emitted, ts in the stored rendering
+// (auditTimeLayout) so it compares byte-exactly against the column.
 func encodeAuditCursor(ts, id string) string {
 	return encodeCursor2(ts, id)
 }
 
-// decodeAuditCursor is encodeAuditCursor's inverse. Strict: a cursor that
-// does not decode to base64, does not split into exactly two non-empty parts,
-// or whose ts part is not RFC3339, is audit.ErrInvalidCursor — never a silent
-// reset to page one, which would loop a paging client forever.
-//
-// The ts part is NORMALISED to the stored rendering. A cursor issued
-// before migration 0024 and one issued after are byte-identical — both are
-// the driver's trimmed RFC3339Nano re-rendering of the column — so "reject
-// stale cursors" is not implementable: there is nothing to detect. Normalising
-// is what makes both map to exactly the text the migrated row holds, so a
-// pre-0024 cursor neither skips a row nor repeats one.
+// decodeAuditCursor is encodeAuditCursor's inverse. Strict: a cursor that is
+// not base64, not exactly two non-empty parts, or whose ts is not RFC3339 is
+// audit.ErrInvalidCursor, never a silent reset to page one, which would loop
+// a paging client. The ts is normalised to the stored rendering, so a cursor
+// from before migration 0024 neither skips nor repeats a row.
 func decodeAuditCursor(cursor string) (ts, id string, err error) {
 	ts, id, err = decodeCursor2(cursor, audit.ErrInvalidCursor)
 	if err != nil {
@@ -440,13 +360,9 @@ func decodeAuditCursor(cursor string) (ts, id string, err error) {
 	return stored, id, nil
 }
 
-// scanAuditQueryRow scans one row of auditQueryColumns into an audit.Row.
-//
-// It does not hand back a "raw stored ts text" for the cursor: there is no
-// such thing on this path. The driver parses the TIMESTAMP-declared column
-// into a time.Time and database/sql re-renders it as trimmed RFC3339Nano, so
-// the scanned string is not the stored bytes and never was. Query
-// builds the cursor from Timestamp instead.
+// scanAuditQueryRow scans one row of auditQueryColumns into an audit.Row. The
+// scanned ts is the driver's re-rendering, not the stored bytes, so Query
+// builds the cursor from Timestamp.
 func scanAuditQueryRow(row rowScanner) (audit.Row, error) {
 	var (
 		id, ts, kind, principal, selector, jobID, actionKind string

@@ -7,13 +7,10 @@ import (
 
 // visiblePolicy returns a display copy of a Node-reported Policy snapshot with
 // every string a Node chose passed through visibletext.Escape, so a hidden or
-// bidirectional character in a pattern, an Operation name or an argument is
-// drawn as a visible escape (the rule in audit-and-read-lane.md).
-//
-// It transforms a copy for presentation only: the policyview cache is never
-// touched, and nothing here evaluates or writes Policy (invariants 2 and 12).
-// The escaping is injective, so comparing two escaped snapshots, as Compare
-// does, is exactly as precise as comparing the raw ones.
+// bidirectional character is drawn as a visible escape (audit-and-read-lane.md).
+// It transforms a copy only and evaluates or writes nothing (invariants 2 and
+// 12). The escaping is injective, so comparing escaped snapshots, as Compare
+// does, is as precise as comparing raw ones.
 func visiblePolicy(s policyview.Snapshot) policyview.Snapshot {
 	out := s
 	out.RawAllowPatterns = escapeAll(s.RawAllowPatterns)

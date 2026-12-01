@@ -1,40 +1,12 @@
 package console
 
-// stepup.go is the one step-up idiom for every Console write that takes one.
-// consoleauth owns the window, the throttle, the audit and the rotation; this
-// file only maps their answers onto a page (invariant 10: decide nothing).
-//
-// # Two modes, and which acts use which
-//
-//   - stepUpWindowed: the four privilege-granting Account acts. An empty
-//     password proceeds only while consoleauth says this session's step-up
-//     stamp is fresh (owner decision 2026-10-05: one password per
-//     window).
-//   - stepUpPerAct: used by the Enrollment Token mint (addnodes.go; owner
-//     decision 2026-10-29: a password on every mint, never the window), and
-//     the mode any future mutate apply would take under invariant 10
-//     (ADR-0026 decision 3, ADR-0052). A password is always required and
-//     verified in that request, and the window is never consulted. Moving
-//     that apply to stepUpWindowed first needs ADR-0026 decision 3 and
-//     threat-model R11 amended by a human, not a code edit.
-//
-// Known and deliberate: a successful step-up in EITHER mode stamps the
-// session, so a per-act password also opens the window for the Account
-// acts. The stamp is the proof of a recent credential, whoever asked for it.
-//
-// Every successful step-up, in either mode, rotates the session identifier (a
-// step-up is a privilege change). The response carries the new cookie, and
-// the page's CSRF token is re-derived from the new id.
-//
-// Known and accepted: two submits racing on one session (a double-click, or
-// two tabs posting at once). Both resolve the old id at the boundary. The
-// first step-up rotates it, and the second's StepUp sees ErrNoSession and
-// renders "Your session has ended", although the session lives on under the
-// new id. This fails closed: nothing is done on the second request, and the
-// browser already holds the new cookie from the first response. A request
-// that arrives AFTER the rotation carrying the old cookie never reaches this
-// file; the boundary sends it to sign-in. A stale CSRF token from another
-// open tab is refused at Secure with the existing reload copy.
+// stepup.go is the one step-up idiom for every Console write that takes one. consoleauth
+// owns the window, throttle, audit and rotation; this file maps their answers onto a page
+// (invariant 10). stepUpWindowed serves the privilege-granting Account acts: an empty
+// password proceeds while the session's stamp is fresh. stepUpPerAct (the Enrollment Token
+// mint, and any mutate apply under ADR-0026 decision 3) always verifies a password. A
+// success in either mode stamps the session and rotates its identifier. Two racing submits
+// fail closed: the second sees the old id ended and does nothing.
 
 import (
 	"errors"
@@ -80,24 +52,17 @@ func (a stepUpAsk) refuseSessionEnded(w http.ResponseWriter, pg Page) {
 	a.render(w, pg, http.StatusUnauthorized, "Your session has ended. "+a.undone, LoginPath, "Sign in again.")
 }
 
-// requireStepUp reports whether the CALLER MAY PROCEED. It has already
-// written the response on every false return, so `if !requireStepUp(...) {
-// return }` is the only correct use, and no capability call may come before
-// it.
-//
-// pg is taken by pointer so a successful step-up can swap in the rotated
-// session's CSRF token: any page rendered afterwards, a refusal included,
-// must carry a token that still validates.
-//
-// A submitted password is ALWAYS verified, even inside the window: a
-// credential is never discarded unchecked, and a wrong one still costs a
-// throttle strike. Neither the password nor the new identifier is logged.
+// requireStepUp reports whether the caller may proceed. It has already written
+// the response on every false return, so `if !requireStepUp(...) { return }` is
+// the only correct use, and no capability call may come before it. pg is a
+// pointer so a success can swap in the rotated session's CSRF token. A
+// submitted password is always verified, even inside the window, and a wrong
+// one costs a throttle strike. Neither the password nor the new id is logged.
 func requireStepUp(d Deps, w http.ResponseWriter, r *http.Request, pg *Page, ask stepUpAsk) bool {
 	cs, ok := controlplane.ConsoleSessionFromContext(r.Context())
 	if !ok {
-		// FAIL CLOSED: an authenticated request reached a gated /console/
-		// route with no resolved browser session, which the cookie lane
-		// cannot produce. There is no session to step up.
+		// Fail closed: a gated /console/ route with no resolved browser
+		// session has no session to step up.
 		d.logger().ErrorContext(r.Context(), "console step-up reached without a resolved browser session",
 			"act", ask.act, "path", r.URL.Path)
 		http.Error(w, "the Relay could not identify the session to step up", http.StatusInternalServerError)

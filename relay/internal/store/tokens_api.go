@@ -75,7 +75,7 @@ func (r *sqliteAPITokens) TokensByAccount(ctx context.Context, accountID string)
 
 // RevokeToken marks a token revoked. Revoking an already-revoked token is a
 // no-op: revocation asserts an end state, and an operator racing themselves
-// mid-incident should not see a failure. An unknown id IS an error — that is a
+// mid-incident should not see a failure. An unknown id is an error — that is a
 // typo the operator needs to hear about while they still believe they revoked
 // something.
 func (r *sqliteAPITokens) RevokeToken(ctx context.Context, id string, at time.Time) error {

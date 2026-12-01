@@ -11,33 +11,25 @@ import (
 )
 
 const (
-	// defaultMaxEvents and defaultMaxAge are the retention bounds every
-	// production Bus uses: a per-publisher ring holds at most 1,000
-	// events or 10 minutes of them, whichever comes first. WithRetention
-	// overrides both, for tests only — per invariant 11 there is deliberately
-	// no flag, RELAY_* env var or route for either bound.
+	// defaultMaxEvents and defaultMaxAge bound every production Bus: a
+	// per-publisher ring holds at most 1,000 events or 10 minutes of them. No
+	// flag, env var or route sets either (invariant 11).
 	defaultMaxEvents = 1000
 	defaultMaxAge    = 10 * time.Minute
 
-	// subscriberBuffer is the fixed per-Subscription channel capacity. One
-	// Subscription serves one Console session — the Console's SSE route
-	// creates exactly one per session and Closes it when the request ends.
+	// subscriberBuffer is the fixed per-Subscription channel capacity; one
+	// Subscription serves one Console session.
 	subscriberBuffer = 256
 )
 
 // publisherKinds is the fixed set of kinds that own a ring buffer. KindGap
-// is deliberately absent: it has no publisher and no ring — see the Kind
-// doc comment.
+// has no publisher and no ring.
 var publisherKinds = []Kind{KindRegistry, KindJob, KindToolCall, KindEnrollment}
 
-// Bus is the Relay's one in-process event seam. Construct it with NewBus;
-// the composition root (cmd/relay/main.go) owns the single instance every
-// producer and every Console session's Subscription shares.
-//
-// Every publish and every Subscribe/Close takes the same mutex, which is
-// what makes "no event can slip between replay and live" (Subscribe) and
-// "a publish after Close never panics" (Close) true by construction rather
-// than by care at each call site.
+// Bus is the Relay's one in-process event seam, built once by the
+// composition root and shared by every producer and Console Subscription.
+// Every publish, Subscribe and Close takes the same mutex, which is what keeps
+// replay and live contiguous and a publish after Close safe.
 type Bus struct {
 	epoch string
 	seq   uint64
@@ -54,16 +46,12 @@ type Bus struct {
 // Option configures a Bus built by NewBus.
 type Option func(*Bus)
 
-// WithClock overrides the Bus's clock (production default: time.Now, UTC).
-// Mirrors mcp.WithClock — a test seam for age
-// eviction, never a production knob.
+// WithClock overrides the Bus's clock (default time.Now, UTC), for tests.
 func WithClock(now func() time.Time) Option {
 	return func(b *Bus) { b.now = now }
 }
 
-// WithRetention overrides the default retention bounds (1,000 events / 10
-// minutes). Test-only: see the no-RELAY_*-env-var note on
-// defaultMaxEvents/defaultMaxAge above.
+// WithRetention overrides the default retention bounds, for tests only.
 func WithRetention(max int, age time.Duration) Option {
 	return func(b *Bus) {
 		b.maxEvents = max
@@ -71,12 +59,9 @@ func WithRetention(max int, age time.Duration) Option {
 	}
 }
 
-// NewBus builds a Bus with a fresh, random per-process epoch: 8 bytes,
-// hex-encoded. The epoch is folded into every Event ID (epoch + "-" + seq)
-// so a client resuming with a Last-Event-ID from BEFORE a Relay restart is
-// told GapEpochChanged rather than silently fed a stream that only looks
-// continuous — IDs restart at 1 on every restart, and a foreign epoch is
-// how Subscribe tells the two apart.
+// NewBus builds a Bus with a fresh random per-process epoch folded into every
+// Event ID (epoch + "-" + seq). IDs restart at 1 on every restart, so a
+// Last-Event-ID from a foreign epoch is told GapEpochChanged.
 func NewBus(opts ...Option) *Bus {
 	b := &Bus{
 		rings:     make(map[Kind]*ring, len(publisherKinds)),
@@ -91,9 +76,7 @@ func NewBus(opts ...Option) *Bus {
 
 	epochBytes := make([]byte, 8)
 	if _, err := rand.Read(epochBytes); err != nil {
-		// Only fails if the OS entropy source is broken, which is
-		// unrecoverable; same treatment as enroll.randomNodeID and
-		// capability.defaultID, but NewBus has no error to return.
+		// Only a broken OS entropy source fails, which is unrecoverable.
 		panic("events: mint epoch: " + err.Error())
 	}
 	b.epoch = hex.EncodeToString(epochBytes)
@@ -104,11 +87,8 @@ func NewBus(opts ...Option) *Bus {
 	return b
 }
 
-// ring is one publisher's bounded event history: "1,000 events or 10
-// minutes, whichever first" (the acceptance criterion, verbatim).
-// evictedThrough is the high-water mark of the last Seq this ring ever
-// evicted — Subscribe's gap decision (GapEvicted) is "does the caller's
-// Last-Event-ID name a Seq at or below this".
+// ring is one publisher's bounded event history. evictedThrough is the
+// highest Seq it ever evicted, which decides GapEvicted.
 type ring struct {
 	events         []Event
 	evictedThrough uint64
@@ -166,15 +146,10 @@ func (b *Bus) PublishEnrollment(e EnrollmentEvent) {
 	b.publish(KindEnrollment, Event{Enrollment: &e})
 }
 
-// publish assigns kind's ring the next monotonic ID, appends, and
-// non-blockingly fans out to every subscriber whose kind set contains kind.
-//
-// Non-blocking is load-bearing, not an optimization: these four publishers
-// sit on the tunnel-connect, enrollment, and dispatch paths, so a slow
-// Console must never be able to block a Node connecting or a Job
-// dispatching. A subscriber whose channel is full is told the truth (gap)
-// on its next chance to receive, rather than served a spliced stream — see
-// Subscription.trySend.
+// publish assigns kind's ring the next monotonic ID, appends, and fans out
+// without blocking: publishers sit on the tunnel-connect, enrollment and
+// dispatch paths, so a slow Console must never block them. A full subscriber
+// is told of the gap rather than served a spliced stream (trySend).
 func (b *Bus) publish(kind Kind, ev Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -198,41 +173,13 @@ func (b *Bus) publish(kind Kind, ev Event) {
 	}
 }
 
-// Subscribe registers a new Subscription for kinds, replaying from
-// lastEventID under the SAME lock acquisition that decides whether a replay
-// is even possible — so no event can slip between the replay snapshot and
-// going live.
-//
-// Gap decision, in order (see the package doc and GapReason):
-//
-//  1. lastEventID == "": a fresh session. No replay, no gap — it goes live
-//     only.
-//  2. lastEventID doesn't parse as "epoch-seq", or its epoch isn't this
-//     Bus's: GapEpochChanged. This is what makes a Relay restart honest.
-//  3. Any subscribed ring's evictedThrough exceeds the requested Seq:
-//     GapEvicted.
-//  4. The retained backlog (every event with Seq > the requested one,
-//     across the subscribed rings) is larger than subscriberBuffer:
-//     GapReplayOverflow. Nothing was evicted — the events are all still
-//     there — but they cannot all fit through one bounded channel at
-//     Subscribe time, so this is reported exactly like every other gap
-//     rather than attempted and left to fail silently partway through.
-//  5. Otherwise: replay every retained event across the subscribed rings
-//     with Seq > the requested one, merged in ascending Seq order — one
-//     process-global sequence multiplexing all kinds (spec 11: one
-//     connection per Console session), even though the ring buffers
-//     themselves are per-publisher.
-//
-// When gapped, the single KindGap event is the only thing delivered — no
-// replay follows it. This holds unconditionally, including when the
-// backlog a valid resume point would replay is itself larger than a single
-// Subscription's channel: see resumePlan's GapReplayOverflow case. A
-// doomed partial delivery — the first subscriberBuffer events landing in
-// the channel, looking perfectly ordered and gap-free, with the rest (and
-// the gap notice that should follow them) silently dropped because the
-// channel is a freshly-created, unread one — would strand the caller in
-// silence forever, since nothing but a later LIVE publish ever flushes a
-// pendingGap, and no such publish is guaranteed to happen.
+// Subscribe registers a Subscription for kinds, deciding and replaying from
+// lastEventID under one lock so no event slips between replay and live. In
+// order: an empty ID goes live only; an unparsable or foreign-epoch ID is
+// GapEpochChanged; a Seq below a ring's eviction mark is GapEvicted; a backlog
+// over subscriberBuffer is GapReplayOverflow; otherwise every retained event
+// past it replays in ascending Seq order. A gap event is delivered alone,
+// with no replay after it (resumePlan).
 func (b *Bus) Subscribe(kinds []Kind, lastEventID string) *Subscription {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -287,20 +234,9 @@ func (b *Bus) replayBacklog(kinds map[Kind]bool, seq uint64) []Event {
 }
 
 // Recent returns the last n retained events across kinds, oldest first, after
-// pruning each requested ring against the age bound.
-//
-// It exists because Subscribe with an empty Last-Event-ID is live-only. A
-// screen that only subscribed would render an empty list for everything that
-// happened before the page was opened — a day-one watch loaded thirty seconds
-// after a failed playbook would show nothing, and "nothing tried" is the one
-// conclusion an operator must not draw from a screen that cannot see the
-// difference. A reader bootstraps from Recent, then resumes the stream from the
-// newest ID it was handed, so nothing is shown twice and nothing falls between
-// the two.
-//
-// Recent never synthesises a gap: the caller is asking for whatever history
-// survives, not for a continuous stream, and it is told nothing about what
-// aged out. n <= 0 returns nil.
+// pruning against the age bound. Subscribe with no Last-Event-ID is live-only,
+// so a screen bootstraps from Recent and resumes the stream from the newest ID
+// it was handed. Recent never synthesises a gap. n <= 0 returns nil.
 func (b *Bus) Recent(kinds []Kind, n int) []Event {
 	if n <= 0 {
 		return nil
@@ -311,12 +247,8 @@ func (b *Bus) Recent(kinds []Kind, n int) []Event {
 
 	kindSet := b.pruneKinds(kinds, b.now())
 
-	// One kind is the common case — a screen subscribes to what it renders —
-	// and a single ring is already ascending by Seq, so take its tail
-	// directly. This matters because every publisher takes b.mu, including
-	// enrollment and dispatch: the merge-and-sort path below is O(n log n)
-	// over up to maxEvents entries, and running it under this lock for the
-	// one-kind case would put a page refresh in front of a Node enrolling.
+	// One kind is the common case and its ring is already ascending, so take the
+	// tail directly rather than merge-sort under the lock every publisher takes.
 	if len(kindSet) == 1 {
 		r, ok := b.rings[kinds[0]]
 		if !ok {
@@ -338,17 +270,9 @@ func (b *Bus) Recent(kinds []Kind, n int) []Event {
 	return events
 }
 
-// RetentionWindow is the age half of this Bus's retention bound: nothing it
-// holds is older than this, whatever the count bound allowed.
-//
-// A method rather than an exported constant, because a screen that watches
-// this seam STATES the window it can see — day one says "no enrollment
-// attempts in the last N minutes" and that sentence has to be true of the bus
-// it is actually reading, not of the default a differently-constructed one
-// might not have. A constant would be right until the first WithRetention.
-//
-// Not configuration: there is no flag and no RELAY_* env var for it (see
-// defaultMaxAge), and nothing can set it through any surface.
+// RetentionWindow is the age half of this Bus's retention bound. A screen
+// states the window it can see from this, so the sentence is true of the bus
+// it reads, not of the default. It is never configuration (invariant 11).
 func (b *Bus) RetentionWindow() time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -356,17 +280,10 @@ func (b *Bus) RetentionWindow() time.Duration {
 }
 
 // resumePlan implements Subscribe's gap decision and returns what a new
-// Subscription is handed before it goes live, which is exactly one of:
-//
-//   - nothing: lastEventID == "", a fresh session; live only.
-//   - one gap event, stamped now: lastEventID names a foreign epoch, an
-//     evicted point, or a backlog larger than subscriberBuffer. Nothing is
-//     replayed after it.
-//   - the replay: every retained event with Seq above lastEventID's, in
-//     ascending Seq order, which fits through the fresh channel by
-//     construction.
-//
-// Called with b.mu already held.
+// Subscription is handed before it goes live: nothing for a fresh session,
+// one gap event stamped now with no replay after it, or the replay in
+// ascending Seq order, which fits the fresh channel by construction. Called
+// with b.mu held.
 func (b *Bus) resumePlan(kinds map[Kind]bool, lastEventID string, now time.Time) []Event {
 	if lastEventID == "" {
 		return nil
@@ -383,20 +300,15 @@ func (b *Bus) resumePlan(kinds map[Kind]bool, lastEventID string, now time.Time)
 		return gap(GapEpochChanged)
 	}
 
-	// Replay covers events with Seq > seq — the ring already retaining
-	// exactly Seq is fine; only a Seq strictly below the ring's eviction
-	// mark is a real gap.
+	// Only a Seq strictly below a ring's eviction mark is a gap.
 	for k := range kinds {
 		if r, exists := b.rings[k]; exists && r.evictedThrough > seq {
 			return gap(GapEvicted)
 		}
 	}
 
-	// The backlog is fully retained — nothing was evicted — but it cannot fit
-	// through one bounded channel at Subscribe time. A trySend loop would
-	// silently truncate at subscriberBuffer and leave the rest, and any gap
-	// notice, stuck behind a full, unread channel, so this is a gap like the
-	// others.
+	// A retained backlog larger than the fresh channel is a gap too: a partial
+	// replay would strand the rest and the gap notice behind an unread channel.
 	events := b.replayBacklog(kinds, seq)
 	if len(events) > subscriberBuffer {
 		return gap(GapReplayOverflow)
@@ -404,10 +316,8 @@ func (b *Bus) resumePlan(kinds map[Kind]bool, lastEventID string, now time.Time)
 	return events
 }
 
-// gapEvent builds a KindGap Event. Unexported and reachable only from
-// resumePlan and from Subscription.trySend's slow-consumer branch —
-// there is no exported constructor and no Publish method for it (see the
-// Kind doc comment and TestExactlyFourPublishMethods).
+// gapEvent builds a KindGap Event. It has no exported constructor or Publish
+// method (TestExactlyFourPublishMethods).
 func gapEvent(reason GapReason, requestedID string) Event {
 	return Event{Kind: KindGap, Gap: &GapEvent{Reason: reason, RequestedID: requestedID}}
 }
@@ -419,10 +329,9 @@ type Subscription struct {
 	kinds map[Kind]bool
 	ch    chan Event
 
-	// pendingGap is set when trySend could not deliver — the channel was
-	// full. Once set, delivery is paused: no further real event is pushed
-	// to ch until the gap notice itself gets through, so the stream never
-	// looks continuous across the hole it just told the truth about.
+	// pendingGap is set when trySend found the channel full. Until the gap
+	// notice gets through, no real event is sent, so the stream never looks
+	// continuous across the hole.
 	pendingGap *GapReason
 }
 
@@ -431,10 +340,8 @@ func (s *Subscription) C() <-chan Event {
 	return s.ch
 }
 
-// Close deregisters s and closes its channel. Idempotent: a second Close,
-// or a publish racing a Close, is safe — both take the Bus's single mutex,
-// so a publish can never send on a channel Close is in the middle of
-// closing.
+// Close deregisters s and closes its channel. Idempotent, and safe against a
+// racing publish: both take the Bus's mutex.
 func (s *Subscription) Close() {
 	s.bus.mu.Lock()
 	defer s.bus.mu.Unlock()
@@ -445,14 +352,9 @@ func (s *Subscription) Close() {
 	close(s.ch)
 }
 
-// trySend delivers ev to s without ever blocking. If s has a pending gap
-// notice, delivering THAT is attempted first (and, on success, clears the
-// pending state) before ev itself is even tried — a subscriber that fell
-// behind receives its gap notice before anything published after the hole,
-// never interleaved with it. Either send that would block instead marks (or
-// re-marks) the subscription gapped and returns without blocking the
-// caller — this is what makes Bus.publish and Bus.Subscribe's replay loop
-// both non-blocking regardless of how slow or absent the reader is.
+// trySend delivers ev to s without ever blocking. A pending gap notice is
+// sent first, so a subscriber that fell behind sees the gap before anything
+// published after the hole; a send that would block marks s gapped instead.
 func (s *Subscription) trySend(ev Event) {
 	if s.pendingGap != nil {
 		select {

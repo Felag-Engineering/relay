@@ -1,92 +1,13 @@
 package console
 
-// job.go is the record of one dispatch (spec 13).
+// job.go is the record of one dispatch (spec 13), legible at 3 Nodes and at 10,000. It is
+// bounded by construction: the counts come from one aggregate row, so the outcome bar is exact
+// at any fan-out, and rows come from at most one small page per outcome, so nothing in the URL
+// makes it load 10,000 rows. Groups are ordered by interest, success last.
 //
-// # The whole design problem
-//
-// It must be legible at 3 Nodes and at 10,000. Those are not the same screen
-// rendered at two sizes — at 3 Nodes an operator wants every row, and at 10,000
-// a list of rows is an insult. Two things resolve it:
-//
-//   - the SEGMENTED OUTCOME BAR, which carries a floor width for minority
-//     segments, because 14 denies out of 10,000 is 0.14% of the bar and is the
-//     entire reason anyone opened the page;
-//   - ORDERING BY INTEREST rather than alphabetically: denied first, then the
-//     failures, then the three different kinds of never-ran, then success LAST.
-//     Success is the mode, and the mode is the least informative thing here.
-//
-// # Bounded by construction, not capped after the fact
-//
-// The counts come from ONE aggregate row — capability.QueryJobs filtered to
-// this Job — so the bar is EXACT at any fan-out without a single Task being
-// materialised. Rows come from at most one small page per outcome, and the
-// success group fetches nothing at all unless the Job is small or the operator
-// asked for it. A ten-thousand-Node Job therefore costs the same page as a
-// three-Node one, and the screen can never be made to load 10,000 rows by
-// anything a caller types in the URL.
-//
-// The counts being exact is what makes the elision honest: every group states
-// how many of its Nodes it listed, and clustering below a sampled group says
-// what it clustered over. A page that prints a number it did not compute has
-// nothing to offer an operator reading it during an incident.
-//
-// # The denied group is the showpiece
-//
-// It renders the Policy rule that fired, verbatim, in mono, with a link to that
-// Node's effective Policy. Slate, never red. A deny is the product working
-// correctly, and if it ever renders as a failure the product is arguing against
-// itself. Denies are clustered BY RULE: when they all fired the same one the
-// page says so and shows it once, and when they differ each rule is shown with
-// the count that fired it.
-//
-// # Read-class Jobs carry no output, at any age
-//
-// ADR-0025: reading is exfiltration, and the AUDIT TRAIL never retains read
-// output. This page shows a read Job's outcomes and timings and does not
-// promise a detail view that will show the output later, because there will not
-// be one here.
-//
-// It says that precisely, because the stronger sentence is not true: the Task
-// row still holds what the daemon sent until the Job is collected (store/
-// tasks.go persists it unconditionally) and the Control API and MCP both hand
-// it back. Telling an incident responder the bytes do not exist, when a
-// GET /api/v1/jobs/{job_id} away they do, is a claim this code cannot back.
-//
-// The gate is the DECLARED risk class on the Task (tasks.risk_class, carried
-// through capability.TaskRow), not a name this package recognises. The read
-// lane has already stripped output for every Task whose class is not mutate;
-// this page then declines to render it a second time, so a wrong guess about
-// an Operation's class cannot turn into retained output on screen.
-//
-// # The page's one control (v0.7.0)
-//
-// Cancel is offered to operator and above while any Task is unresolved, and
-// it is the capability layer's decision, not this page's — cancelOffered
-// (cancel.go) only narrows what is drawn to what routesFor would let this
-// session reach. The result block below the header reads the job_cancel
-// audit record (cancelRecord), never a query-string flash, so a crafted link
-// cannot make this page claim a Task "was asked to stop" that never was.
-// That read is CONDITIONAL — only when something is cancelled or still in
-// flight — so a complete Job with nothing cancelled pays exactly what it did
-// before this issue (TestJob_TenThousandNodesRendersNoList's
-// auditCalls == 1 guard).
-//
-// # Attribution
-//
-// The approval half of the header is rendered from the ONE d.Approvals.Approval
-// read buildJobView already made for the plan hash — no new read, no new audit
-// record. Each approver's lane follows Decision.AccountID exactly as the
-// requester's own chip follows RequesterAccountID above: an approval carrying a
-// name but no AccountID renders dashed, never hard-coded verified. The
-// approver's own on-behalf-of assertion (ADR-0029) stays in that same dashed
-// lane, beside the decider's chip rather than merged into it. A Job released
-// by a historical approval grant (approval.md AP-84) never shows a plan hash in
-// the Job's slot: the grant Request's PlanHash is a hash over the grant's Scope,
-// not over this Job's Plan, and showing it there would train an operator to
-// compare the wrong two hashes. The approval's own
-// requester is shown, with its own trust chip, only when it differs from the
-// Job's — release happens on the plan hash alone, so the Account that parked
-// the approval need not be the Account that dispatched.
+// A read-class Job's output never renders here (ADR-0025). The gate is the declared risk class
+// on the Task, and the read lane has already stripped it; this page withholds it a second time.
+// The Task row still holds it until the Job is collected, so the page does not claim otherwise.
 
 import (
 	"cmp"
@@ -107,11 +28,9 @@ import (
 
 // outcomeInterest orders the result groups. Lower sorts first.
 //
-// This is the spec's ordering made executable, and it is worth stating why each
-// position is where it is: a deny means Policy made a decision and someone
-// should read it; a failure means something ran and broke; the three never-rans
-// are diagnostics about the fleet rather than about the command; a cancel is a
-// human's own act; success is what was supposed to happen.
+// A deny means Policy decided and someone should read it; a failure means
+// something ran and broke; the never-rans are about the fleet, not the command;
+// a cancel is a human's own act; success is what was supposed to happen.
 var outcomeInterest = map[jobs.Outcome]int{
 	jobs.OutcomeDeniedByPolicy: 0,
 	jobs.OutcomeFailure:        1,
@@ -129,17 +48,13 @@ const (
 	// rows a group has stopped being read and started being scrolled past.
 	jobGroupRows = 25
 
-	// jobGroupExpanded is the ceiling when an operator explicitly expands one
-	// group with ?show=. "Show all" on a 9,797-Node group is still not a list
-	// of 9,797 — the request is honoured up to a bound the page states, which
-	// is the difference between a disclosure ladder and a denial-of-service
-	// an operator inflicts on themselves.
+	// jobGroupExpanded is the ceiling when an operator expands one group with
+	// ?show=: "show all" is honoured up to a bound the page states.
 	jobGroupExpanded = 100
 
-	// legibleJob is the Task count at or below which EVERY group lists
-	// everything, success included. Mirrors fleet.go's legibleGroup: "a list
-	// is a bug" is a claim about ten thousand Nodes, not about three, and a
-	// three-Node Job whose successes are collapsed has hidden the whole Job.
+	// legibleJob is the Task count at or below which every group lists
+	// everything, success included: a three-Node Job whose successes are
+	// collapsed has hidden the whole Job.
 	legibleJob = 50
 
 	// maxOutputBytes bounds how much of one Task's captured output is
@@ -164,45 +79,30 @@ type taskRow struct {
 	NodeID   string
 	NodeHref string
 
-	// ExitCode is rendered only when ShowExit. Three producers put a sentinel
-	// here, never a real process result. The daemon uses -1 for "no exit
-	// status": denied before spawn, spawn failure, signal kill, timeout kill.
-	// A Relay-synthesized outcome (unreachable, version_refused) carries a
-	// zero that means nothing at all. And the Relay itself writes
-	// -1 on a failure row whose daemon report the wire boundary refused as a
-	// protocol violation — the Task may well have executed; what happened
-	// there is unknown.
-	//
-	// The Control API omits the field for the same reason (execution.go makes
-	// it a pointer). Rendering "exit -1" beside a deny invites an operator to
-	// read "did not run" as a real process result, and "exit 0" beside
-	// `unreachable` is worse: it says the thing succeeded.
+	// ExitCode is rendered only when ShowExit. The daemon writes -1 for "no
+	// exit status" (denied, spawn failure, killed); a Relay-synthesized
+	// outcome carries a meaningless zero; and the Relay writes -1 on a failure
+	// whose report the wire boundary refused, where the Task may have run.
+	// Rendering any of these reads as a real process result.
 	ExitCode int32
 
 	// ShowExit is true only when the code says something the outcome does not
-	// already imply. `success` implies zero, so "exit 0" beside a success chip
-	// is noise — and worse than noise here, because .exit is painted in the
-	// failure colour, and the budget reserves muted red for failure and timeout
-	// and nothing else, ever. A green row with a red "exit 0" on it spends the
-	// one alarming colour in the product on the least alarming event in it.
+	// already imply. "exit 0" beside a success is noise in the one colour the
+	// palette reserves for failure and timeout.
 	ShowExit bool
 	Output   string
 
-	// Clipped is set when Output was cut to maxOutputBytes. It says only what
-	// this page can stand behind — how much of what the Relay stored is on
-	// screen. Whether the DAEMON truncated the Task's output at its own 1 MiB
-	// cap is not readable from the Task lane (jobs.TaskSummary carries no
-	// Truncated field and the tasks table has no column for it), so the page
+	// Clipped is set when Output was cut to maxOutputBytes. Whether the daemon
+	// truncated at its own cap is not readable from the Task lane, so the page
 	// does not claim either way.
 	Clipped bool
 
 	Deny *Deny
 
-	// RuleKnown says the Deny's rule is the DAEMON'S VERDICT rather than
-	// denyText's explanation of why there is none. It is what the deny
-	// group's clustering keys on being true: the explanation is identical on
-	// every Node, so clustering on it would report agreement between Nodes
-	// that this Relay never observed.
+	// RuleKnown says the Deny's rule is the daemon's verdict rather than
+	// denyText's explanation of why there is none. The deny group clusters on
+	// it only when true: the explanation is the same on every Node, so
+	// clustering on it would report agreement this Relay never observed.
 	RuleKnown bool
 
 	// Sent is true when this Task's DispatchedAt is non-zero. It is
@@ -218,17 +118,15 @@ type outcomeGroup struct {
 	Outcome jobs.Outcome
 	Label   string
 
-	// Count is EXACT at any fan-out — it comes from the Job aggregate, not
-	// from counting the rows below it. Listed is how many of those Nodes this
-	// render actually fetched, and Elided is the rest.
+	// Count is exact at any fan-out: it comes from the Job aggregate, not
+	// from the rows. Listed is how many rows this render fetched, Elided the
+	// rest.
 	Count  int
 	Listed int
 	Elided int
 
-	// Sampled reports that the rows below are a page of the group rather than
-	// the group. Everything computed FROM the rows — the clusters — then says
-	// so, because "9,797 identical" over 25 sampled rows is a number the page
-	// did not compute.
+	// Sampled reports that the rows are a page of the group, so the clusters
+	// computed from them say so.
 	Sampled bool
 
 	// ShowAllHref is the one-more-click expansion, capped at ShowAllCount.
@@ -240,16 +138,12 @@ type outcomeGroup struct {
 	// a failed row fetch costs the operator the detail and never the page.
 	RowsError bool
 
-	// Clusters group identical output within the group — or, in the denied
-	// group, identical RULES. "9,797 identical (view one) · 3 differ" is the
-	// pre-aggregation stand-in for the v0.9.0 histogram primitive, laid out so
-	// that primitive slots into the same component: it replaces what computes
-	// the counts and nothing about the shape of the answer.
+	// Clusters group identical output, or identical rules in the denied
+	// group: "9,797 identical (view one) · 3 differ".
 	Clusters []outputCluster
 
 	// SharedRule is set when every deny the page listed fired the same rule
-	// AND the page listed all of them. Then the rule is shown once and the
-	// page says so, instead of printing one identical block per Node.
+	// and the page listed all of them, so the rule is shown once.
 	SharedRule string
 
 	// Open is whether the group renders expanded. Anything interesting is open;
@@ -289,11 +183,8 @@ type outputCluster struct {
 type jobView struct {
 	ID string
 
-	// Created is the dispatch time. There is deliberately no FINISHED
-	// timestamp: jobs.JobSummary carries no completion time, and the only way
-	// to compute one is MAX(resolved_at) over every Task — which is the
-	// full-table read this screen exists to not do. State says running or
-	// complete, which is the question the header is actually asked.
+	// Created is the dispatch time. There is no finished time: computing one
+	// is MAX(resolved_at) over every Task, the full read this screen avoids.
 	Created time.Time
 	State   string
 
@@ -316,26 +207,17 @@ type jobView struct {
 	Verified   bool
 	OnBehalfOf string
 
-	// RequesterKind is the requester's kind as the Job row recorded it when
-	// the Job was created (capability.JobSummary.RequesterKind): "human",
-	// "machine", or empty for a Job that recorded none. It is read from
-	// nothing else — not the dispatch record (which carries no kind), and
-	// never the Account registry, which would report the Account's kind
-	// today and relabel history once an Account is converted
-	// (04-activity.md, "Kind is never read from the registry").
-	// A Job whose Principal fell back to the dispatch record has no recorded
-	// requester on its row, so this is empty for it too.
+	// RequesterKind is the kind the Job row recorded at creation: "human",
+	// "machine", or empty. It is never read from the Account registry, which
+	// would relabel history once an Account is converted (04-activity.md).
 	RequesterKind string
 
 	ApprovalID string
 	GrantID    string
 
-	// Approval carries who gated this dispatch, under which rule, and what the
-	// Relay-authored Summary told them — rendered from the same Approval()
-	// read that already resolved the plan hash below, so the auditor never has
-	// to open a second screen. Nil when the dispatch was never gated, or when
-	// the approval record itself could not be resolved (see ApprovalError and
-	// ApprovalReaderMissing).
+	// Approval is who gated this dispatch, under which rule, and the
+	// Relay-authored Summary they saw, from the same Approval() read that
+	// resolved the plan hash. Nil when ungated or unreadable.
 	Approval *jobApproval
 
 	// ApprovalError is set when v.ApprovalID names a record that could not be
@@ -345,17 +227,14 @@ type jobView struct {
 	ApprovalError         bool
 	ApprovalReaderMissing bool
 
-	// DispatchFound mirrors dispatchRecord's own ok return. It is false for a
-	// normal in-flight Job — the Job engine writes the dispatch record only
-	// after the dispatch returns — and the Plan note below must not claim
-	// such a Job "was not gated by an approval", which is a fact it cannot
-	// know yet.
+	// DispatchFound mirrors dispatchRecord's ok. It is false for an in-flight
+	// Job, whose dispatch record is written only after the dispatch returns,
+	// so the Plan note must not claim it was ungated.
 	DispatchFound bool
 
-	// Plan is the Plan this Job was DISPATCHED against, rendered by the shared
-	// renderer. It carries no verdicts (a dispatched Job has outcomes, not
-	// predictions) and no cap: the Console is never told a blast cap and must
-	// not grow a path to one (invariant 11).
+	// Plan is the Plan this Job was dispatched against. It carries no
+	// verdicts and no cap: the Console is never told a blast cap (invariant
+	// 11).
 	Plan Plan
 
 	// PlanHashKnown is false for an ungated dispatch. Nothing in the Relay
@@ -373,18 +252,13 @@ type jobView struct {
 	// what is missing from it.
 	TrailError bool
 
-	// Cancel is the rendered control, set only when v.InFlight is
-	// above zero AND cancelOffered(d, caller's role) is true. Nil omits the
-	// control entirely rather than rendering a disabled one — the same
-	// mount-time-absence posture every gated route in this package takes.
+	// Cancel is the rendered control, set only when Tasks are in flight and
+	// cancelOffered allows it. Nil omits it rather than rendering it disabled.
 	Cancel *JobCancel
 
 	// CancelRequest is set when a job_cancel audit record exists for this
-	// Job (cancelRecord) — the non-forgeable source for "a cancel was asked
-	// for, by whom, when". Nil when no cancel was ever requested, which
-	// includes a Job whose Tasks read cancelled because IT was halted some
-	// other way (a future incident-ladder action): the page must not
-	// attribute that to a cancel request it cannot prove happened.
+	// Job, the non-forgeable source for who asked and when. A Job whose Tasks
+	// were cancelled some other way has none, and the page must not invent one.
 	CancelRequest *cancelRequest
 
 	// CancelledCount mirrors sum.Counts[jobs.OutcomeCancelled] — the exact
@@ -411,19 +285,14 @@ type cancelRequest struct {
 // jobDecider is one approving Decision, projected onto the same verified/
 // asserted grammar as the requester chip above it.
 type jobDecider struct {
-	// Account and Verified are the decider's own identity — the VERIFIED lane
-	// only when the decision itself carried an Account ID, exactly the rule
-	// the page already applies to the requester (Verified = AccountID != "").
-	// An unattributed decision must never render as though the Relay
-	// authenticated it.
+	// Account and Verified are the decider's own identity, verified only
+	// when the decision carried an Account ID. An unattributed decision
+	// never renders as though the Relay authenticated it.
 	Account  string
 	Verified bool
 
-	// Kind is deciderKind(Decision.DeciderHuman): "human" or "machine", read
-	// from the decision's own record and never from the Account registry.
-	// Both render as the kind label beside the chip, so a machine-
-	// issued approval never reads like a person's and a person's is not the
-	// unmarked case.
+	// Kind is deciderKind(Decision.DeciderHuman), read from the decision's
+	// own record and never from the Account registry.
 	Kind string
 
 	// OnBehalfOf is the decider's own asserted human (ADR-0029) — the caller
@@ -453,32 +322,23 @@ type jobApproval struct {
 	// stored at park time and never re-rendered from today's fleet.
 	Summary string
 
-	// Deciders holds only the APPROVING Decisions, in stored order. A
-	// released Job's Request carries no terminal deny (one is terminal), so
-	// this is every decision that mattered.
+	// Deciders holds only the approving Decisions, in stored order.
 	Deciders []jobDecider
 
-	// ViaGrant is true when this Job was released by an approval grant, which
-	// only a historical record shows (approval.md AP-84), rather than by its
-	// own Plan being approved directly. The approvers below approved a window,
-	// not this plan.
+	// ViaGrant is true when an approval grant released this Job (approval.md
+	// AP-84): the approvers below approved a window, not this plan.
 	ViaGrant bool
 
-	// ParkedBy/ParkedByVerified are who asked for the approval itself, and
-	// ParkedByDiffers is true only when that Account is not the Job's own
-	// requester — release happens on the plan hash alone (capability.
-	// checkApproval), so the two need not match, and the page shows the
-	// approval's own requester only in that uncommon case.
+	// ParkedByDiffers is true only when the approval's requester is not the
+	// Job's own: release happens on the plan hash alone, so they may differ.
 	ParkedBy         string
 	ParkedByVerified bool
 	ParkedByDiffers  bool
 }
 
 // deciderKind renders a Decision's recorded DeciderHuman as the kind label's
-// word. The record is false-by-default — an unknown or unset kind is stored as
-// not human (approval.Decision) — so "machine" here means "not recorded as
-// human", which is the restrictive reading and the one the record itself
-// makes. It reads nothing but the bool it is handed.
+// word. An unset kind is stored as not human, so "machine" means "not recorded
+// as human", the restrictive reading.
 func deciderKind(human bool) string {
 	if human {
 		return "human"
@@ -521,10 +381,8 @@ func newJobApproval(req approval.Request, viaGrant bool, jobRequesterID, jobRequ
 	}
 
 	for _, dec := range req.Decisions {
-		// One denial is terminal (approval.Decision), so a released Job's
-		// record carries no terminal deny — but a fixture or a future replay
-		// could still hand this function one, and rendering it as though it
-		// released the Job would be the wrong story.
+		// One denial is terminal, so a released Job carries no deny; one
+		// handed in anyway must not render as though it released the Job.
 		if !dec.Approve {
 			continue
 		}
@@ -542,10 +400,8 @@ func newJobApproval(req approval.Request, viaGrant bool, jobRequesterID, jobRequ
 
 	a.ParkedBy = cmp.Or(req.RequestedBy, "unattributed")
 	a.ParkedByVerified = req.RequestedByID != ""
-	// Compare by Account ID whenever either side has one; only when BOTH are
-	// unverified does the comparison fall back to the name, so two different
-	// unattributed requesters are never read as the same Account merely
-	// because neither carries an ID.
+	// Compare by Account ID whenever either side has one, so two
+	// unattributed requesters are never read as the same Account.
 	if req.RequestedByID != "" || jobRequesterID != "" {
 		a.ParkedByDiffers = req.RequestedByID != jobRequesterID
 	} else {
@@ -558,9 +414,7 @@ func handleJob(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		jobID := r.PathValue("job_id")
 
-		// The read lane takes a capability.Principal, so this screen reads the
-		// one the Authenticator injected as well as the Page the shell needs.
-		// Both are context reads; page() resolves the same principal itself.
+		// The read lane takes a capability.Principal as well as the Page.
 		caller, ok := principal(w, r)
 		if !ok {
 			return
@@ -576,17 +430,15 @@ func handleJob(d Deps) http.HandlerFunc {
 			return
 		}
 		d, lane := latched(d)
-		// Refused before it reaches the read lane rather than after: the value
-		// is caller-controlled and the lane records it in the append-only
-		// trail as the read's own selector.
+		// Refused before the read lane: the value is caller-controlled and the
+		// lane records it in the append-only trail.
 		if len(jobID) > maxJobIDBytes {
 			renderMissingJob(w, pg, jobID)
 			return
 		}
 
 		ctx := r.Context()
-		// ONE aggregate row: the Job's identity, its fan-out, and its exact
-		// per-outcome tally, with no Task materialised at any fan-out.
+		// One aggregate row: identity, fan-out and exact per-outcome tally.
 		found, err := d.Queries.QueryJobs(ctx, caller,
 			capability.JobFilter{JobID: jobID}, capability.PageRequest{Limit: 1})
 		if err != nil {
@@ -621,9 +473,8 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 
 		OutcomeUnrecorded: sum.OutcomeUnrecorded(),
 		OutcomePartial:    sum.Recording == jobs.JobRecordingOutcomePartial,
-		// The DECLARED class, from tasks.risk_class — not this package's
-		// name-list inference. A Template Operation the Console has never
-		// heard of is still classified by the catalog that dispatched it.
+		// The declared class, from tasks.risk_class, so a Template Operation
+		// this package does not know is still classified.
 		RiskClass:      sum.RiskClass,
 		Risk:           jobs.RiskClassName(sum.RiskClass),
 		ReadClass:      sum.RiskClass == jobs.RiskClassRead,
@@ -647,11 +498,8 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 	if sum.Unresolved > 0 && cancelOffered(d, role) {
 		v.Cancel = &JobCancel{Action: cancelJobAction(sum.JobID), CSRFToken: csrfToken}
 	}
-	// Conditional on purpose: the read exists to explain a cancel, and
-	// a Job with nothing cancelled and nothing in flight has nothing a
-	// cancel could explain. This is what keeps
-	// TestJob_TenThousandNodesRendersNoList's auditCalls==1 guard true —
-	// see the file header.
+	// Only when something is cancelled or in flight: otherwise there is
+	// nothing to explain (TestJob_TenThousandNodesRendersNoList).
 	if v.CancelledCount > 0 || sum.Unresolved > 0 {
 		if row, ok, err := cancelRecord(ctx, d, caller, sum.JobID); err != nil {
 			v.CancelTrailError = true
@@ -660,12 +508,9 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 		}
 	}
 
-	// The dispatch record, as ONE bounded row rather than the Job's whole
-	// trail. Everything below comes from the dispatch that created the Job;
-	// within one Job every per-Node dispatch row is written from the same base
-	// record, so any of them answers these questions identically. (Reading the
-	// Operation off a LATER record would silently follow a re-drive, which is
-	// why this asks the trail for dispatch rows and nothing else.)
+	// The dispatch record, as one bounded row. Every per-Node dispatch row
+	// in a Job comes from the same base record; asking for dispatch rows only
+	// keeps a later re-drive from changing the Operation shown.
 	var dispatchPrincipal string
 	if row, ok, err := dispatchRecord(ctx, d, caller, sum.JobID); err != nil {
 		v.TrailError = true
@@ -677,17 +522,13 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 		v.ApprovalID = row.ApprovalID
 		v.GrantID = row.GrantID
 		if v.Operation == "" {
-			// Not Raw Exec here: that would already have filled v.Operation.
-			// A Job whose summary is unspecified but whose dispatch record is
-			// really Raw Exec reads "dispatch" with no chip, as it was blank before.
+			// Not Raw Exec: that would already have filled v.Operation.
 			fb := sum
 			fb.OperationName = row.OperationName
 			v.Operation, v.RawExecTier = jobRowName(fb)
 		}
-		// JobSummary.Requester is the VERIFIED lane only. A principal with no
-		// Account renders blank rather than "unattributed" unless the trail's
-		// own principal string is used as the fallback, exactly as
-		// principalText does on every other screen.
+		// JobSummary.Requester is the verified lane only; fall back to the
+		// trail's principal, as principalText does elsewhere.
 		v.Principal = cmp.Or(v.Principal, row.Principal, "unattributed")
 	} else {
 		v.Principal = cmp.Or(v.Principal, "unattributed")
@@ -701,32 +542,24 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 	}
 	v.Plan = Plan{
 		Selector: sum.Selector,
-		// The Selector is not readable while the Job runs — it lives in the
-		// dispatch audit record, which is written after the dispatch returns.
-		// The slot holds this until then, so the block resolves rather than
-		// growing a line (foundations rule 6).
+		// The Selector lives in the dispatch audit record, written after the
+		// dispatch returns, so the slot holds a note until then.
 		SelectorNote: selectorNote,
 		// Fixed at dispatch: every Task is created before the first one runs,
 		// so the fan-out does not move while the Job does.
 		Matched:   sum.Total,
 		RiskClass: sum.RiskClass,
-		// Cap is deliberately absent. The Console is never told a blast cap
-		// and has no path to one (invariant 11); on a dispatched Job the cap
-		// has already been applied, on the Relay, before anything ran.
+		// No Cap: the Console is never told a blast cap (invariant 11).
 	}
 	if v.ApprovalID != "" {
 		if d.Approvals == nil {
-			// A distinct state from a failed read (finding 9): this Console
-			// was never wired with an approval seam at all, which is a
-			// deployment fact, not a store outage.
+			// Distinct from a failed read: no approval seam was wired.
 			v.ApprovalReaderMissing = true
 		} else if req, err := d.Approvals.Approval(ctx, v.ApprovalID); err != nil {
 			v.ApprovalError = true
 		} else {
-			// A historical grant Request's PlanHash hashes the grant's Scope,
-			// never this Job's Plan (approval.md AP-84). Showing it in the Job's
-			// plan-hash slot would be a different hash presented as the one
-			// an operator is trained to compare.
+			// A grant Request's PlanHash hashes the grant's Scope, not this
+			// Job's Plan (approval.md AP-84), so it never fills the slot.
 			if v.GrantID == "" && req.PlanHash != "" {
 				v.Plan.Hash = req.PlanHash
 				v.PlanHashKnown = true
@@ -739,29 +572,19 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 	return v
 }
 
-// dispatchRecord reads the Job's dispatch record — one row, filtered by the
-// trail's own indexes, in place of every record the Job ever produced.
-//
-// The screen this replaced loaded ALL of them, each carrying that Node's
-// captured stdout and stderr: at 10,000 Nodes and the daemon's 1 MiB output
-// cap, a single page view could ask the store for gigabytes.
+// dispatchRecord reads the Job's dispatch record: one row, filtered by the
+// trail's own indexes, never every record the Job produced with its output.
 func dispatchRecord(ctx context.Context, d Deps, caller capability.Principal, jobID string) (capability.AuditRow, bool, error) {
-	// An absent row is NORMAL, not an error: the Job engine writes the
-	// dispatch record after the dispatch returns, so an in-flight Job has none
-	// yet. The aggregate still describes it completely.
+	// An absent row is normal: an in-flight Job has no dispatch record yet.
 	return newestJobAuditRecord(ctx, d, caller, jobID, audit.KindDispatch)
 }
 
-// cancelRecord reads the newest job_cancel audit record for jobID — one
-// bounded row, shaped exactly like dispatchRecord above, and for the same
-// reason: it is the non-forgeable source for "a cancel was asked for, by
-// whom, when", so the result block never has to trust a query-string flash.
-// The read lane orders newest first, so Limit 1 is the most recent request
-// if more than one was ever made.
+// cancelRecord reads the newest job_cancel audit record for jobID, the
+// non-forgeable source for who asked and when, so the result block never
+// trusts a query-string flash.
 func cancelRecord(ctx context.Context, d Deps, caller capability.Principal, jobID string) (capability.AuditRow, bool, error) {
-	// An absent row is NORMAL, not an error: a Job whose Tasks read cancelled
-	// without ever being asked to (a halted mutate Job, say) has no job_cancel
-	// row at all, and the page must not invent one.
+	// An absent row is normal: Tasks can read cancelled without a cancel
+	// request, and the page must not invent one.
 	return newestJobAuditRecord(ctx, d, caller, jobID, audit.KindJobCancel)
 }
 
@@ -782,9 +605,8 @@ func newestJobAuditRecord(ctx context.Context, d Deps, caller capability.Princip
 // jobGroups builds one group per outcome the Job actually produced, ordered by
 // interest, fetching at most one bounded page of Tasks for each.
 //
-// It is driven by the COUNT MAP, never by the rows: a group whose rows were not
-// fetched — the success group on a large Job — still renders its heading and
-// its exact count. The counts are the answer; the rows are the evidence.
+// It is driven by the count map, never by the rows: a group whose rows were
+// not fetched still renders its heading and exact count.
 func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum capability.JobSummary, show, operation string) []outcomeGroup {
 	outcomes := make([]jobs.Outcome, 0, len(sum.Counts))
 	for o := range sum.Counts {
@@ -803,9 +625,7 @@ func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum cap
 			Outcome: o,
 			Label:   label,
 			Count:   sum.Counts[o],
-			// Everything interesting opens. Success does not: it is the mode,
-			// and a page that opens the mode by default has buried the three
-			// denies under nine thousand successes.
+			// Everything interesting opens; success is the mode and does not.
 			Open:         o != jobs.OutcomeSuccess || expanded,
 			ShowAllCount: jobGroupExpanded,
 		}
@@ -820,12 +640,9 @@ func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum cap
 		}
 
 		g.Listed = len(rows)
-		// Elision describes rows this page CHOSE not to list. A failed fetch
-		// withheld nothing by design, so it elides nothing: saying "none of
-		// these 2 Nodes is listed, at this size the count is the answer" over
-		// a store error is a false explanation printed beside the true one,
-		// and the "list the first 100" link it carries re-runs the query that
-		// just failed — during the outage that failed it.
+		// Elision describes rows this page chose not to list. A failed fetch
+		// elides nothing, and offering to list more would re-run the query
+		// that just failed.
 		if !g.RowsError {
 			if g.Elided = g.Count - g.Listed; g.Elided < 0 {
 				g.Elided = 0
@@ -838,39 +655,22 @@ func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum cap
 
 		switch o {
 		case jobs.OutcomeDeniedByPolicy:
-			// The spec's "when they differ, group by rule" — so when they do
-			// NOT differ, there is exactly one cluster and the page can say so.
-			//
-			// Only when the rules are KNOWN. On a read-class Job every rule is
-			// denyText's identical explanation of why there is no rule, so
-			// collapsing on it would claim N Nodes fired one Policy rule — a
-			// fact the Relay deliberately threw away — and hide every Node ID
-			// but the first behind that claim.
+			// One shared rule is shown once, but only when the rules are known:
+			// on a read-class Job every "rule" is denyText's identical
+			// explanation, and collapsing on it would claim N Nodes fired one rule.
 			known := rulesAreKnown(rows)
 			g.Clusters = clusterRows(rows, denyRuleKey, known)
 			if known && len(g.Clusters) == 1 && !g.Sampled && g.Listed > 1 {
 				g.SharedRule = g.Clusters[0].Key
 			}
 		case jobs.OutcomeCancelled:
-			// Never sent and sent-then-stopped are two different facts
-			// and must never merge into one "identical" row: the deny
-			// branch's rule (above) clusters on the thing that AGREES; here
-			// the two clusters are the two things that CANNOT agree with each
-			// other. But within the "sent" side, cancelKey also keys on
-			// Output — a sent-then-stopped Task carries captured output just
-			// like any other resolved Task (daemon/src/executor.rs's
-			// Outcome::Cancelled returns it), so three of them reporting
-			// different output must not fold into one cluster either, the
-			// same rule the default branch below applies to every other
-			// outcome. cluster is !readClass for the same reason: a
-			// read-class Job's output is already withheld, so there is
-			// nothing to cluster on.
+			// Never-sent and sent-then-stopped are different facts and never
+			// merge; on the sent side the key includes Output, since a stopped
+			// Task carries captured output. A read-class Job has none to cluster.
 			g.Clusters = clusterRows(rows, cancelKey, !readClass)
 		default:
-			// readClass suppresses the "N reported identical output" label: on
-			// a read Job there IS no retained output, every row's is the empty
-			// string, and saying they all reported the same thing describes the
-			// Relay's retention policy as if it were a fact about the fleet.
+			// A read Job retains no output, so "N reported identical output"
+			// would describe retention policy as a fact about the fleet.
 			g.Clusters = clusterRows(rows, func(r taskRow) string { return r.Output }, !readClass)
 		}
 		groups = append(groups, g)
@@ -879,9 +679,8 @@ func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum cap
 }
 
 // denyRuleKey clusters the denied group by the rule that fired. The nil check
-// is not decoration: a row's Deny is set from its own Outcome, and this group
-// is assembled from a store-side outcome filter, so a store that ever returned
-// a mismatched row would otherwise take the whole page down.
+// guards against a store returning a row whose outcome does not match the
+// filter.
 func denyRuleKey(r taskRow) string {
 	if r.Deny == nil {
 		return ""
@@ -889,15 +688,9 @@ func denyRuleKey(r taskRow) string {
 	return r.Deny.Rule
 }
 
-// cancelKey clusters the cancelled group first by whether the Task ever left
-// the Relay — "which of two facts about this cancel is true of this
-// Task", which must never merge into one cluster no matter how many rows
-// share either one — and, within the "sent" side, by Output too: a
-// sent-then-stopped Task can carry different captured output from another
-// one, and folding those into a single "identical" cluster would drop
-// output clusterRows exists to keep visible everywhere else on this page.
-// "\x00" cannot appear in Sent-plus-Output, so the two sides of the key
-// never collide with each other.
+// cancelKey clusters the cancelled group by whether the Task ever left the
+// Relay and, on the sent side, by Output too. "\x00" cannot appear in either
+// side's prefix, so the two never collide.
 func cancelKey(r taskRow) string {
 	if r.Sent {
 		return "sent\x00" + r.Output
@@ -918,13 +711,9 @@ func rulesAreKnown(rows []taskRow) bool {
 	return len(rows) > 0
 }
 
-// jobRowLimit is the disclosure ladder, as a number.
-//
-// Zero means "fetch nothing": the success group of a large Job renders as its
-// count alone, which is the acceptance criterion "no list until explicitly
-// requested" made structural rather than promised. The click that follows is
-// bounded too — jobGroupExpanded, not the group — and the page says so rather
-// than offering a "show all" it would not honour.
+// jobRowLimit is the disclosure ladder, as a number. Zero means fetch nothing:
+// a large Job's success group renders as its count alone, and the click that
+// follows is bounded too (jobGroupExpanded).
 func jobRowLimit(o jobs.Outcome, total int, expanded bool) int {
 	switch {
 	case expanded:
@@ -965,12 +754,9 @@ func taskDenyClass(withheld bool) denyClass {
 
 // newTaskRow projects one capability.TaskRow onto what the page renders.
 //
-// jobReadClass is the JOB's declared class and withheld is the TASK's: output
-// renders only when both say mutate. The read lane has already stripped
-// non-mutate output before it got here (readlane.go's QueryTasks), so this is
-// the second of two independent gates on the same rule, which is what makes
-// "read output never renders" a property of the code rather than of one
-// package remembering.
+// jobReadClass is the Job's declared class and withheld is the Task's: output
+// renders only when both say mutate. The read lane already strips non-mutate
+// output, so this is the second of two independent gates.
 func newTaskRow(t capability.TaskRow, jobReadClass bool, operation string) taskRow {
 	row := taskRow{
 		NodeID:   t.NodeID,
@@ -979,51 +765,35 @@ func newTaskRow(t capability.TaskRow, jobReadClass bool, operation string) taskR
 		ShowExit: hasRealExitStatus(t.Outcome, t.ExitCode) && t.ExitCode != 0,
 		Sent:     !t.DispatchedAt.IsZero(),
 	}
-	// "Not mutate", not "is read": an unrecognised or unspecified class must
-	// default to withholding the bytes, matching the read lane's own strip
-	// condition rather than this codebase's usual unspecified-means-mutate
-	// guardrail default.
+	// "Not mutate", not "is read": an unrecognised class withholds, matching
+	// the read lane's strip.
 	withheld := t.RiskClass != jobs.RiskClassMutate
-	// The DENY RULE is read output too. The daemon explains a refusal in the
-	// Task's own stderr, so a read-class deny's rule is bytes the trail
-	// deliberately never kept (ADR-0025) — rendering them here because they
-	// happened to arrive on the Task row would be the same egress by a quieter
-	// route. denyText then says the rule is not recorded IN THE TRAIL for a
-	// read, rather than blaming the daemon for the Relay's own retention rule.
+	// The deny rule is read output too: the daemon explains a refusal in the
+	// Task's stderr, which the trail never keeps for a read (ADR-0025).
 	stderr := t.Stderr
 	if withheld {
 		stderr = nil
 	}
 
 	if t.Outcome == jobs.OutcomeDeniedByPolicy {
-		// The rule is the DAEMON'S VERDICT only when the daemon actually sent
-		// one. Otherwise denyText returns an explanation of why there is none,
-		// and that sentence is identical on every Node — so it must never be
-		// clustered as "these N all fired the same rule", which is a fact
-		// about Policy the page does not have.
+		// The rule is the daemon's verdict only when it sent one; otherwise
+		// denyText's explanation is the same on every Node.
 		row.RuleKnown = trimmed(stderr) != ""
-		// Clipped exactly as captured output is, and for the same reason: a
-		// Node controls its own stderr, the daemon's cap is 1 MiB, and the
-		// deny group lists up to 100 of them. An unbounded rule made the ONE
-		// screen whose whole claim is boundedness the cheapest way to make the
-		// Relay render 100 MiB of HTML on a refresh.
+		// Clipped like output: a Node controls its own stderr, and the deny
+		// group lists up to 100 of them.
 		rule, clipped := clip(denyText(stderr, "", taskDenyClass(withheld)), maxOutputBytes)
 		// Escaped after the clip so a cut never splits an escape sequence.
 		rule = visibletext.Block(rule)
 		row.Deny = &Deny{
 			NodeID:        t.NodeID,
 			OperationName: operation,
-			// The daemon's verdict, verbatim. jobs.TaskSummary carries no
-			// Reason field, so on this lane the rule is what the daemon said
-			// in the Task's own output or it is nothing — and denyText says
-			// which of those it was rather than inventing a rule.
+			// The daemon's verdict, verbatim, or denyText's account of why
+			// there is none.
 			Rule:        rule,
 			RuleClipped: clipped,
 			PolicyHref:  "/console/nodes/" + t.NodeID,
-			// DraftRuleHref is deliberately empty: it targets the Policy fix
-			// screen, which is cut from the MVP (docs/design/console/README.md),
-			// and a link to a screen that does not exist is worse than no link.
-			// See spec 13's annotation.
+			// DraftRuleHref is empty: the Policy fix screen is cut from the
+			// MVP (docs/design/console/README.md).
 			Boundary: DenyBoundaryApply,
 		}
 		return row
@@ -1045,10 +815,8 @@ func barFrom(counts map[jobs.Outcome]int) OutcomeBar {
 
 // clusterRows groups rows by key, largest cluster first.
 //
-// cluster=false lists every row instead of collapsing: it is what a read-class
-// Job gets, where every key is the empty string and "3 Nodes reported identical
-// output" would be a claim about the Relay's retention policy dressed up as a
-// fact about the fleet.
+// cluster=false lists every row instead of collapsing, for a read-class Job,
+// where every key is empty.
 func clusterRows(rows []taskRow, key func(taskRow) string, cluster bool) []outputCluster {
 	byKey := map[string][]taskRow{}
 	var order []string
@@ -1064,10 +832,8 @@ func clusterRows(rows []taskRow, key func(taskRow) string, cluster bool) []outpu
 		rs := byKey[k]
 		c := outputCluster{Key: k, Count: len(rs), Rows: rs, Deny: rs[0].Deny, RuleKnown: rs[0].RuleKnown, NeverSent: !rs[0].Sent}
 		if len(rs) >= clusterFloor && cluster {
-			// "N identical — here is one." Rendering 9,797 identical rows is
-			// the behaviour clustering exists to prevent; the label says how
-			// many were collapsed, so the count is never hidden even though
-			// the rows are.
+			// The label says how many were collapsed, so the count is never
+			// hidden even though the rows are.
 			c.Representative = true
 			c.Rows = rs[:1]
 		}
@@ -1078,12 +844,8 @@ func clusterRows(rows []taskRow, key func(taskRow) string, cluster bool) []outpu
 }
 
 // hasRealExitStatus reports whether a Task's exit code came from a process that
-// actually ran. Whether it is worth SCREEN is a separate question — see
-// taskRow.ShowExit.
-//
-// Only success and failure can carry one. A deny never spawned; a timeout or
-// cancel was killed; unreachable and version_refused never left the Relay; and
-// unsupported means Policy was never even asked.
+// actually ran: only success and failure can carry one. Whether it is worth
+// showing is taskRow.ShowExit.
 func hasRealExitStatus(outcome jobs.Outcome, code int32) bool {
 	switch outcome {
 	case jobs.OutcomeSuccess, jobs.OutcomeFailure:

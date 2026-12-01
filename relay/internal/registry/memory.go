@@ -17,10 +17,8 @@ type InMemory struct {
 	mu    sync.RWMutex
 	nodes map[string]*Node
 	now   func() time.Time
-	// connected is the live Tunnel set, fed by the transport. Deliberately a
-	// separate map from nodes: it is not part of a Node's record and must not
-	// survive a restart, and keeping it beside the record would invite somebody
-	// to persist it.
+	// connected is the live Tunnel set, fed by the transport, kept apart from
+	// nodes because it must never be persisted.
 	connected        map[string]struct{}
 	maxNodes         int    // 0 = unlimited
 	minDaemonVersion string // ADR-0014 gate; empty = off. Never mutable via any API.
@@ -71,21 +69,11 @@ func NewInMemory(opts ...Option) *InMemory {
 	return r
 }
 
-// Upsert registers or updates a Node from a daemon's report.
-//
-// On insert: stores all report fields; EnrollingTokenID is set from the report
-// and RelayLabels and TagLabels are initialized to empty maps.
-//
-// On update: overwrites CertFingerprint, Facts, NodeLabels, PolicyFingerprint,
-// DaemonVersion, TemplateSetFingerprint, and LastSeen, and resets
-// ReportedRawExec to not reported. FirstConnectedAt, ClockSkew and
-// ClockSkewMeasuredAt are never written or cleared.
-// RelayLabels and TagLabels are never touched (the node side cannot reach them). EnrollingTokenID
-// is preserved from the first enrollment — a reconnecting Hello cannot rewrite
-// provenance.
-//
-// Returns ErrEmptyNodeID if r.NodeID is empty. Returns a deep copy of the
-// stored Node.
+// Upsert registers or updates a Node from a relay-daemon's report, under the
+// contract on Repository.Upsert. On insert RelayLabels and TagLabels start
+// empty and EnrollingTokenID comes from the report; an update never rewrites
+// that provenance. Returns ErrEmptyNodeID if r.NodeID is empty, and a deep
+// copy of the stored Node.
 func (r *InMemory) Upsert(rep Report) (Node, error) {
 	if rep.NodeID == "" {
 		return Node{}, ErrEmptyNodeID
@@ -261,12 +249,9 @@ func (r *InMemory) SetRevoked(nodeID string, at time.Time) error {
 	return r.withNode(nodeID, func(n *Node) { n.RevokedAt = at })
 }
 
-// SetRevokedAll is SetRevoked's chunked twin: it revokes every id in nodeIDs
-// as of at under a single lock, the in-memory analogue of the store's single
-// transaction. A missing row is not an error: it is appended to missing and
-// the rest of the batch still applies. Never returns a non-nil error — there
-// is no failure mode to model in memory; the transaction and rollback proofs
-// live at the store level.
+// SetRevokedAll revokes every id in nodeIDs as of at under one lock. A missing
+// row is appended to missing and the rest still applies. It never returns an
+// error.
 func (r *InMemory) SetRevokedAll(nodeIDs []string, at time.Time) ([]string, error) {
 	if len(nodeIDs) == 0 {
 		return nil, nil
@@ -291,9 +276,7 @@ func (r *InMemory) SetRevokedAll(nodeIDs []string, at time.Time) ([]string, erro
 func (r *InMemory) RecordEnrollment(nodeID string, cert Certificate, at time.Time) error {
 	return r.withNode(nodeID, func(n *Node) {
 		n.CertNotAfter = cert.NotAfter
-		// Written only if unset. Re-enrolling an existing node_id must not rewrite
-		// the join date — the provenance chain is the point, and a Node that
-		// re-enrolls after a daemon reinstall has not joined the fleet twice.
+		// Written only if unset: a re-enrollment is not the Node joining again.
 		if n.EnrolledAt.IsZero() {
 			n.EnrolledAt = at
 		}
@@ -385,15 +368,9 @@ func (r *InMemory) ListChecked() ([]Node, error) {
 	return r.List(), nil
 }
 
-// copyNode returns a deep copy of n so callers cannot mutate stored state
-// through a returned value, with Outdated computed against the registry's
-// configured minDaemonVersion (ADR-0014; derived on read, never stored).
-//
-// It is the single read-back path behind Upsert, Get and List, as getNode is
-// for the SQLite store, and like getNode it serves all three stored label
-// namespaces through wellFormedLabels, and the self-reported fields through
-// DeclineMalformedSelfReport: a stored value its bound refuses is declined on
-// read.
+// copyNode returns a deep copy of n with Outdated derived (ADR-0014). It is
+// the single read-back path behind Upsert, Get and List, and declines stored
+// labels and self-reported fields their bounds refuse, as the store does.
 func (r *InMemory) copyNode(n *Node) Node {
 	nl := wellFormedLabels(n.NodeLabels, WellFormedNodeLabel)
 	rl := wellFormedLabels(n.RelayLabels, WellFormedLabel)
@@ -426,22 +403,14 @@ func (r *InMemory) copyNode(n *Node) Node {
 		FirstConnectedAt:       n.FirstConnectedAt,
 		ClockSkew:              n.ClockSkew,
 		ClockSkewMeasuredAt:    n.ClockSkewMeasuredAt,
-		// Derived on read from the live connection set, exactly as Outdated is
-		// derived from the configured minimum. Never read off the stored record,
-		// because there is no stored record — see Node.Connected.
+		// Derived on read from the live connection set; see Node.Connected.
 		Connected: r.isConnected(n.NodeID),
 	}
 }
 
-// wellFormedLabels returns a new, non-nil map holding only the pairs of
-// labels that wellFormed accepts (WellFormedNodeLabel for node:,
-// WellFormedLabel otherwise). It mirrors the SQLite store's
-// read-back filter of the same name pair for pair, so the fake declines
-// exactly what production declines: "decline to serve, never write". The
-// stored map is never modified. Each namespace's own writer
-// owns its storage (invariant 7, ADR-0006): the Relay declining to serve a
-// value is not the same act as rewriting it. The store's filter also counts
-// what it declines for /metrics. The fake has no metrics, so it only filters.
+// wellFormedLabels returns a new, non-nil map holding only the pairs wellFormed
+// accepts, mirroring the store's read-back filter so the fake declines exactly
+// what production declines. The stored map is never modified.
 func wellFormedLabels(labels map[string]string, wellFormed func(key, value string) bool) map[string]string {
 	out := make(map[string]string, len(labels))
 	for k, v := range labels {

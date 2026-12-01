@@ -1,14 +1,8 @@
-// Package eventsink is the ONLY place the producing packages
-// (capability, enroll, controlplane/mcp, registry) and internal/events meet.
-//
-// It exists for exactly the reason internal/auditsink exists (see that
-// package's opening paragraph): internal/events is locked to the standard
-// library — its own structural guard, no_read_output_test.go — and the
-// producing packages must not depend on it either (capability's import
-// allowlist stays jobs+registry; mcp's no_dispatch partition stays intact;
-// enroll stays free of the bus's own dependencies). Each producer owns its
-// own seam type (capability.JobEvent, enroll.AttemptEvent, mcp.ToolCallEvent)
-// and this package is where they are mapped onto events.Event and published.
+// Package eventsink is the only place the producing packages (capability,
+// enroll, controlplane/mcp, registry) and internal/events meet, for the reason
+// internal/auditsink exists: events imports only the standard library, and the
+// producers must not depend on it. Each producer owns its seam type, and this
+// package maps it onto events.Event and publishes it.
 package eventsink
 
 import (
@@ -34,12 +28,9 @@ func Jobs(b *events.Bus) capability.JobEventSink {
 	return jobEventSink{bus: b}
 }
 
-// RecordJob maps e onto events.JobEvent and publishes it. Operation is
-// act.OperationName, or the literal "raw_exec" when the Action is Raw Exec
-// (jobs.Action has no name for that path — Raw Exec is not an Operation).
-// Nothing else crosses: Outcomes is copied field-for-field from e.Outcomes,
-// never touching anything output-shaped, because capability.JobEvent itself
-// never holds any (seams.go's doc comment).
+// RecordJob maps e onto events.JobEvent and publishes it. Operation is the
+// Action's name, or "raw_exec" for Raw Exec. Only counts cross; JobEvent
+// holds nothing output-shaped.
 func (s jobEventSink) RecordJob(e capability.JobEvent) {
 	ev := events.JobEvent{
 		Transition: jobTransition(e.Transition),
@@ -132,12 +123,10 @@ func (o enrollmentObserver) Attempt(_ context.Context, e enroll.AttemptEvent) {
 	})
 }
 
-// ToolCall publishes one MCP tools/call invocation onto b. account/accountID
-// are the already-resolved Principal — the composition-root adapter
-// (cmd/relay/control_surfaces.go's toolCallObserver) resolves it from the
-// request context, exactly as readAuditor does for the read-audit seam,
-// because the mcp package itself must never name a capability type on this
-// path (no_dispatch_test.go).
+// ToolCall publishes one MCP tools/call invocation onto b. account and
+// accountID are the Principal the composition root already resolved, because
+// package mcp must never name a capability type on this path
+// (no_dispatch_test.go).
 func ToolCall(b *events.Bus, account, accountID string, e mcp.ToolCallEvent) {
 	b.PublishToolCall(events.ToolCallEvent{
 		Tool:               e.Tool,
@@ -148,31 +137,20 @@ func ToolCall(b *events.Bus, account, accountID string, e mcp.ToolCallEvent) {
 	})
 }
 
-// registryObserver decorates a registry.Repository, publishing exactly
-// three transitions and delegating every other method untouched.
-//
-// Deliberately NOT an embedded registry.Repository: every method below is
-// written out and delegates explicitly, so a future method ADDED to
-// registry.Repository fails THIS package to compile — fail-closed, forcing
-// whoever adds it to decide whether it is a transition, rather than it
-// silently promoting through an embedded interface and reaching every
-// caller unobserved.
+// registryObserver decorates a registry.Repository. It does not embed it: a
+// method added to the interface fails this package to compile, so its author
+// must decide whether it is a transition.
 type registryObserver struct {
 	r   registry.Repository
 	bus *events.Bus
 }
 
 // ObserveRegistry wraps r, publishing onto b on exactly three methods:
-// SetConnected(id, true) -> TransitionConnected, SetConnected(id, false) ->
-// TransitionDisconnected, and a successful SetRelayLabels ->
-// TransitionLabelsChanged. Every other method — Upsert, RecordHeartbeat,
-// MarkConnected, RecordPolicySnapshot, SetRevoked, SetRevokedAll,
-// RecordEnrollment, RecordRenewal, Get, List, RevokedNodeIDs, Count — delegates and publishes NOTHING.
-//
-// RecordHeartbeat is the load-bearing omission: it is the heartbeat, called
-// on every message from every connected Node. Publishing it would let a
-// 100k-Node fleet evict the connect/disconnect history the Console actually
-// needs from the ring buffer thirty times a second (acceptance criterion).
+// SetConnected true and false (TransitionConnected, TransitionDisconnected)
+// and a successful SetRelayLabels (TransitionLabelsChanged). Every other
+// method delegates and publishes nothing; RecordHeartbeat runs on every
+// message from every Node and would evict the connect history the Console
+// needs.
 func ObserveRegistry(r registry.Repository, b *events.Bus) registry.Repository {
 	return registryObserver{r: r, bus: b}
 }
@@ -181,9 +159,7 @@ func (o registryObserver) Upsert(rep registry.Report) (registry.Node, error) {
 	return o.r.Upsert(rep)
 }
 
-// RecordHeartbeat is the heartbeat — the load-bearing omission this whole
-// decorator exists to enforce (see ObserveRegistry's doc comment). It
-// delegates and publishes nothing.
+// RecordHeartbeat delegates and publishes nothing (see ObserveRegistry).
 func (o registryObserver) RecordHeartbeat(nodeID string, at time.Time, skew registry.ClockSkewReading) error {
 	return o.r.RecordHeartbeat(nodeID, at, skew)
 }

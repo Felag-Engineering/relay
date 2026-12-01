@@ -15,16 +15,12 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 )
 
-// Migration 33's Go step: an unused Enrollment Token's relay: scope becomes initial
-// tags, and the relay: labels it stamped on Nodes are copied to tags (ADR-0050
-// decision 3). It is Go because the copy appends chained audit rows.
-//
-// COUPLING: the audit rows go through insertChained, which writes the LIVE audit
-// column set. A later migration that adds an audit column must keep this step
-// runnable on a database still at version 32, for example by giving the column a
-// default and keeping insertChained's write compatible.
-// TestMigration0033_ScopeLabelsBecomeTagsAndTheAuditChainVerifies is the
-// tripwire.
+// Migration 33's Go step: an unused Enrollment Token's relay: scope becomes
+// initial tags, and the relay: labels it stamped on Nodes are copied to tags
+// (ADR-0050 decision 3). It is Go because the copy appends chained audit rows
+// through insertChained, which writes the live audit column set: a later
+// audit column must keep this step runnable on a version-32 database
+// (TestMigration0033_ScopeLabelsBecomeTagsAndTheAuditChainVerifies).
 
 // Why a label was not copied to a tag. These are the reasons logged, and the
 // runbook names them.
