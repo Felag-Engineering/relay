@@ -96,6 +96,34 @@ fn f() {}
 "
 expect "code after a test item block is checked" 1 "m.rs:36: length"
 
+fixture daemon/src/m.rs "#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = \"fixtures\"
+)]
+mod tests {
+$(comments 30 '    ')
+}
+
+#[cfg(test)]
+async fn helper<R>(
+    r: R,
+) {
+$(comments 30 '    ')
+}
+fn f() {}
+"
+expect "multi-line attribute and signature stay skipped" 0 "ok"
+
+fixture daemon/src/m.rs "/// One line of prose.
+///
+/// \`\`\`compile_fail
+$(for i in $(seq 12); do echo '/// let x = 1;'; done)
+/// \`\`\`
+pub struct S;
+"
+expect "a fenced doctest does not count" 0 "ok"
+
 fixture daemon/src/m.rs "#![cfg(test)]
 $(comments 30)
 "
