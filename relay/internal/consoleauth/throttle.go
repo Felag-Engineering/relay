@@ -6,32 +6,12 @@ import (
 )
 
 // Throttle slows down repeated failed sign-ins, in two independent lanes
-// (docs/design/console/12-login.md).
-//
-// # Why there is no lockout
-//
-// The obvious control — disable the Account after N failures — is refused by
-// the spec, and the reason is worth restating where the code is: a lockout
-// lets an attacker lock the admin out of the Console DURING THE INCIDENT THEY
-// ARE CAUSING. Relay's Console is where a fleet gets quarantined and frozen.
-// Denying the defender that surface is a worse outcome than the brute force
-// the lockout prevents, so this slows attempts down without limit and stops
-// none of them.
-//
-// # Why the per-Account lane is keyed by the SUBMITTED NAME
-//
-// Not by Account ID, and not only for Accounts that exist. If existing
-// Accounts got slower and unknown ones stayed fast, the throttle itself would
-// be the user-enumeration oracle the rest of the login path works to avoid —
-// a much louder one than a timing difference, since it is measured in whole
-// seconds. So the key is whatever the caller typed, normalized.
-//
-// # Why not reuse internal/ratelimit
-//
-// That Limiter consumes a token on every CHECK, which is the right shape for
-// enrollment (limit requests) and the wrong one here (limit failures). A
-// successful sign-in must cost nothing, and a caller must be able to ask "am I
-// allowed to try" without spending the budget that answer describes.
+// (docs/design/console/12-login.md). There is no lockout: it would let an attacker lock the admin
+// out of the Console during the incident they are causing, so attempts are slowed without limit
+// and none is stopped. The per-Account lane is keyed by the submitted name, normalized, not by
+// Account ID, so unknown names slow down too and the throttle is no user-enumeration oracle.
+// internal/ratelimit is not reused because it spends a token on every check: here a success must
+// cost nothing, and asking "may I try" must not spend the budget it describes.
 
 // Throttle defaults, per spec 12.
 const (
@@ -216,7 +196,7 @@ func (t *Throttle) Fail(source, name string) {
 }
 
 // Succeed clears the submitted name's streak. The source's budget is
-// deliberately NOT refunded: a success from an address that just made forty
+// deliberately not refunded: a success from an address that just made forty
 // failures is what a successful brute force looks like, and it should not
 // reset the evidence.
 func (t *Throttle) Succeed(_, name string) {

@@ -10,13 +10,9 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// reconcileDispatchTimeout bounds each reconcile Dispatch call. It must
-// exceed the daemon's default per-Task timeout (dispatch.rs: 30s when
-// TimeoutSeconds <= 0) so a resend for a Task that is genuinely still running
-// on the daemon has time to return its real (or benign already-processed,
-// per dedup.rs) Result before the bound trips — while still guaranteeing
-// that a resend whose Result never comes always returns rather than leaking
-// forever.
+// reconcileDispatchTimeout bounds each reconcile Dispatch call. It must exceed the daemon's
+// default per-Task timeout (30s) so a resend for a Task still running can return its real Result,
+// while a resend whose Result never comes still returns.
 const reconcileDispatchTimeout = 35 * time.Second
 
 // ResendForResultLimit is how long after marking a Task Dispatched the Relay
@@ -38,38 +34,14 @@ func withinResendLimit(dispatchedAt, now time.Time) bool {
 	return age >= 0 && age <= ResendForResultLimit
 }
 
-// Reconciler recovers in-flight Tasks after a Relay restart or a Node
-// reconnect (ADR-0004's at-most-once-across-restart discipline): it re-sends
-// them for their result on connect, and ResolveOffline resolves them when
-// their Node goes offline. SettleHaltedJobs is its start-up counterpart for
-// halted Jobs and sends nothing. It is separate from Router so Router stays
-// transport-only.
-//
-// Resend-for-result is safe ONLY because the relay-daemon dedups Task
-// execution by task_id (ADR-0004): on a duplicate task_id the daemon does
-// NOT re-run the Task, it returns a synthesized benign already-processed
-// Result. The Relay itself never re-executes a Task; ReconcileNode only ever
-// asks "what happened to the Task I already dispatched", never "run this
-// again."
-//
-// A resend and a live worker's send of the same Task are serialised per task
-// ID by Router.Dispatch's send slot: the worker's cancel guard commits
-// its withhold inside that critical section and the Reconciler's guard re-reads
-// the store inside it, so a Reconciler send either comes after the withhold
-// (and reads Resolved, sending nothing) or before it (and the worker then
-// sends too, never recording a Task that was sent as never sent).
-//
-// Residual: the slot lives only while a Dispatch call for the Task is
-// in progress. If a Reconciler resend has fully returned (with a Result, or
-// with a timeout or disconnect error) before the live worker reaches its guard,
-// the slot is gone and the worker's guard can still record the Task cancelled,
-// never sent, for a Task the Reconciler did send. The daemon still dedups by
-// task_id (at-most-once holds), but the record is untruthful for that Task.
-//
-// A re-send happens only within ResendForResultLimit of the Task's dispatch
-// (EX-71, invariant 4), checked in the send guard on the re-read Task. A Task
-// past it is resolved as EX-62 resolves an offline Task, never sent, and halts
-// its Job by the dispatch's class.
+// Reconciler recovers in-flight Tasks after a Relay restart or a Node reconnect (ADR-0004): it
+// re-sends them for their result on connect, ResolveOffline resolves them when their Node goes
+// offline, and SettleHaltedJobs settles halted Jobs at start without sending. A re-send is safe
+// only because the relay-daemon dedups by task_id and never re-runs a Task; it happens only
+// within ResendForResultLimit (EX-71). A resend and a worker's send are serialised by the
+// Router's send slot. Known residual: if a resend has fully returned before the worker reaches
+// its cancel guard, the slot is gone and the worker can record as never sent a Task the
+// Reconciler did send; at-most-once still holds, the record is untruthful.
 type Reconciler struct {
 	tasks   jobs.TaskRepository
 	conduit *Router
@@ -132,23 +104,11 @@ func NewReconciler(tasks jobs.TaskRepository, conduit *Router, opts ...Reconcile
 	return r
 }
 
-// ReconcileNode resends every in-flight (Dispatched, no Result) Task
-// belonging to nodeID and Resolves each once its Result returns. It is
-// wired as Router's onConnect hook (run in its own goroutine by Register),
-// firing on every registration including reconnects.
-//
-// Concurrent-reconnect guard: onConnect fires on every Register call, so a
-// flapping nodeID can trigger two overlapping ReconcileNode goroutines, each
-// resending the same task_id. The Router keeps every caller waiting on a task
-// ID, so neither is orphaned, but the duplicate resends are wasted work. Two
-// bounds: (a) every Dispatch call here runs under a bounded ctx
-// (reconcileDispatchTimeout), so a call whose Result never comes returns
-// rather than hangs; (b) this guard (inProgress, keyed by nodeID) makes a
-// second concurrent ReconcileNode call for the same nodeID a no-op, so only
-// one reconcile drives that nodeID's Dispatch calls at a time. A live
-// worker's Dispatch of the same Task can still wait beside a resend, and both
-// are woken by the one Result. The resend limit applies to every Task it
-// reaches (EX-71).
+// ReconcileNode resends every in-flight (Dispatched, no Result) Task of nodeID and Resolves each
+// once its Result returns. It is Router's onConnect hook, firing on every registration. A
+// flapping Node can trigger overlapping calls, so inProgress makes a second concurrent call for
+// the same nodeID a no-op, and every Dispatch here runs under reconcileDispatchTimeout. The
+// resend limit (EX-71) applies to every Task it reaches.
 func (r *Reconciler) ReconcileNode(ctx context.Context, nodeID string) error {
 	r.mu.Lock()
 	if r.inProgress[nodeID] {
@@ -180,23 +140,12 @@ func (r *Reconciler) ReconcileNode(ctx context.Context, nodeID string) error {
 	return errors.Join(errs...)
 }
 
-// ResolveOffline resolves every in-flight (Dispatched, no Result) Task
-// belonging to nodeID with jobs.NodeOfflineResult: the Node's stream ended, no
-// result arrived, and whether the Task ran is unknown. It is ReconcileNode's
-// dual and sends nothing. A Task it resolves leaves InFlight(), so no later
-// ReconcileNode re-sends it: a Task the Node never received must not run for
-// the first time minutes or hours later (invariant 4, ADR-0004).
-//
-// skip holds the IDs of Tasks whose TaskResult was already delivered to a
-// waiting Dispatch call that has not yet settled it (jobs.Settlement). Those
-// Tasks are left for that call to resolve with the real result, so the
-// offline resolution never overwrites a result that arrived.
-//
-// ErrInvalidTaskState and ErrTaskNotFound are tolerated, as in reconcileTask:
-// they mean a worker or a reconcile resolved the Task first. Any other error
-// is joined and returned; the Task then stays Dispatched and, inside
-// ResendForResultLimit, falls back to re-send-for-result on the Node's next
-// connect. Past the limit the next connect resolves it instead.
+// ResolveOffline resolves every in-flight Task of nodeID with jobs.NodeOfflineResult: no result
+// arrived and whether it ran is unknown. It sends nothing, and a resolved Task leaves InFlight, so
+// a Task the Node never received never runs for the first time much later (invariant 4).
+// skip holds Tasks whose result was delivered and not yet settled; their callers resolve them.
+// ErrInvalidTaskState and ErrTaskNotFound mean someone resolved the Task first and are tolerated.
+// On any other error the Task stays Dispatched for the next connect to handle under EX-71.
 func (r *Reconciler) ResolveOffline(ctx context.Context, nodeID string, skip map[string]struct{}) error {
 	inFlight, err := r.tasks.InFlight(ctx)
 	if err != nil {
@@ -232,29 +181,13 @@ func (r *Reconciler) resolveAsOffline(ctx context.Context, task jobs.Task) error
 	return r.tasks.Resolve(ctx, task.ID, res)
 }
 
-// SettleHaltedJobs resolves, sending nothing, every Task a halted mutate Job
-// left Pending or Dispatched when the Relay stopped, and returns how many it
-// resolved. It runs once at start, before any Node can connect, because
-// ReconcileNode re-sends every Dispatched Task and must never send one of a
-// halted Job (invariant 4, ADR-0004; execution.md, Halting a failing mutation).
-//
-// A Pending Task was never sent and resolves as a live halt leaves it:
-// cancelled with Halt.Reason, no dispatch time. A Dispatched one may already
-// have reached its Node, so it resolves failure with exit code -1 and
-// Halt.RestartReason, keeping its dispatch time, as NodeOfflineResult does for
-// a Task whose outcome is unknown; an AI-agent reading it never mistakes
-// "maybe ran" for "did not run". The halting Task itself, if still Dispatched,
-// is treated the same. Each outcome is passed to rec, when non-nil, once it is
-// stored; a failure to record is joined into the returned error.
-//
-// It must not run while a Job engine is live: a live halted Job's in-flight
-// Tasks finish and report their real outcomes, and only after a restart is no
-// engine left to receive them.
-//
-// ErrInvalidTaskState and ErrTaskNotFound are tolerated and not counted, as in
-// ResolveOffline: they mean the Task was resolved first. A Job that cannot be
-// read, or that the listing named but carries no halt, leaves its Tasks as they
-// are and is reported; every other error is joined and returned.
+// SettleHaltedJobs resolves, sending nothing, every Task a halted mutate Job left Pending or
+// Dispatched when the Relay stopped, and returns how many it resolved. It runs once at start,
+// before any Node can connect, because ReconcileNode must never re-send a halted Job's Task
+// (invariant 4; execution.md, Halting a failing mutation). A Pending Task resolves cancelled with
+// Halt.Reason; a Dispatched one may have run, so it resolves failure with Halt.RestartResult.
+// It must not run while a Job engine is live. A Job that cannot be read, or carries no halt,
+// leaves its Tasks as they are and is reported.
 func (r *Reconciler) SettleHaltedJobs(ctx context.Context, halted jobs.HaltedJobRepository, rec SettlementRecorder) (int, error) {
 	survivors, err := halted.UnsettledTasksOfHaltedJobs(ctx)
 	if err != nil {
@@ -345,28 +278,13 @@ func (r *Reconciler) settleHaltedTask(ctx context.Context, task jobs.Task, h job
 	return res, true, nil
 }
 
-// reconcileTask resends one in-flight Task for a Result and Resolves it.
-// ErrInvalidTaskState/ErrTaskNotFound are tolerated, not errors: they mean a
-// concurrent reconcile (or the original dispatch, if it actually completed
-// after all) already resolved this Task — the exact idempotency InFlight()'s
-// contract promises (once Resolved, a Task no longer appears in InFlight()).
-//
-// Before each resend the Task's state is re-read immediately before the wire
-// write. A Task no longer Dispatched is never sent from a stale
-// snapshot: this matters because reconcileTask runs serially under a 35s
-// per-Task bound, so a snapshot can be minutes old by its last Task. A failed
-// re-read withholds the send and returns an error; the Task stays Dispatched
-// and is retried on the next reconnect.
-//
-// The same guard enforces the resend limit (EX-71, invariant 4): a re-read Task
-// marked Dispatched more than ResendForResultLimit ago, or with no dispatch
-// time, is resolved as EX-62 resolves an offline Task inside the send slot and
-// never sent; settlePastLimit then audits it and halts its Job. The same
-// guard is also the Reconciler's resend bound (jobs.WithResendBound), which the
-// Router evaluates even when a live worker has already sent the Task and still
-// holds its send slot, so no re-send of a Task goes out past the limit whatever
-// state that worker is in. A halt or cancel guard, by contrast, never withholds
-// such a re-send.
+// reconcileTask resends one in-flight Task for a Result and Resolves it. ErrInvalidTaskState and
+// ErrTaskNotFound mean someone else resolved it first and are not errors. The guard re-reads the
+// Task right before the wire write, since a snapshot can be minutes old: a Task no longer
+// Dispatched is not sent, and a failed re-read withholds the send. The same guard is the resend
+// bound (EX-71): a Task past ResendForResultLimit, or with no dispatch time, is resolved offline
+// inside the send slot, never sent, and settlePastLimit audits it and halts its Job. The Router
+// evaluates the bound even when a worker already sent the Task and still holds its slot.
 func (r *Reconciler) reconcileTask(ctx context.Context, nodeID string, task jobs.Task) error {
 	dctx, cancel := context.WithTimeout(ctx, reconcileDispatchTimeout)
 	defer cancel()
@@ -422,10 +340,8 @@ func (r *Reconciler) reconcileTask(ctx context.Context, nodeID string, task jobs
 		return fmt.Errorf("dispatch: reconcile task %q on node %q: %w", task.ID, nodeID, err)
 	}
 
-	// The in-memory check feeds the same tolerated branch as a stale-state
-	// Resolve: InFlight returns only Dispatched Tasks, so on a correct
-	// snapshot it never fires, and it is here so that every Task write goes
-	// through the same transition table. The store stamps its own resolved_at.
+	// The transition check keeps every Task write going through the same table; on a correct
+	// snapshot it never fires. The store stamps its own resolved_at.
 	if err := func() error {
 		if _, err := task.Transition(jobs.TaskEvent{Kind: jobs.TaskEventResolve, Result: res}, r.now()); err != nil {
 			return err

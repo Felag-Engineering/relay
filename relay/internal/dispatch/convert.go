@@ -1,4 +1,4 @@
-// Package dispatch is the Relay's v0.0.5 Task-dispatch transport: the
+// Package dispatch is the Relay's Task-dispatch transport: the
 // proto-speaking adapter that sends a Task down a connected Node's Tunnel and
 // correlates its Result, plus the restart-reconciliation loop that recovers
 // in-flight Tasks after a crash (ADR-0004). capability.Conduit anticipates
@@ -159,30 +159,21 @@ func ruleSectionName(s relayv1.PolicyRuleSection) string {
 	return ""
 }
 
-// relayOnlyOutcomes mirrors the wire Outcome values /proto marks
-// Relay-synthesized — "a daemon never emits this" (proto/relay/v1/relay.proto,
-// enum Outcome). A TaskResult carrying one is a protocol violation, never a
-// result: an enrolled but compromised Node could otherwise report
-// version_refused for a Task it received and executed, and every surface
-// would then state the Task was never sent. This map is a MIRROR, not
-// the source: /proto is (invariant 8), and wire_outcome_contract_test.go's G1
-// fails if the two disagree in either direction, G2 if any enum value is
-// unclassified.
+// relayOnlyOutcomes mirrors the wire Outcome values /proto marks Relay-synthesized ("a daemon
+// never emits this"). A TaskResult carrying one is a protocol violation, never a result: a
+// compromised Node could otherwise report version_refused for a Task it ran, and every surface
+// would say it was never sent. /proto is the source (invariant 8); wire_outcome_contract_test.go
+// fails if this mirror disagrees with it or leaves an enum value unclassified.
 var relayOnlyOutcomes = map[relayv1.Outcome]bool{
 	relayv1.Outcome_OUTCOME_UNREACHABLE:     true,
 	relayv1.Outcome_OUTCOME_VERSION_REFUSED: true,
 }
 
-// result converts a wire TaskResult into the domain jobs.Result that
-// TaskRepository.Resolve persists, refusing at this single wire boundary
-// every Outcome a relay-daemon is not permitted to report:
-// relayOnlyOutcomes (the two /proto marks Relay-synthesized),
-// OUTCOME_UNSPECIFIED (the enum's own "not yet resolved" zero value — a
-// finished Task's result may never carry it; see
-// wire_outcome_contract_test.go's G2 for why unresolvedOutcomes classifies
-// it there rather than here) and any value outside the generated enum
-// (NC-40), which is named by its decimal number. The second return value is the zero
-// jobs.ProtocolViolation when tr was one a daemon may legitimately send.
+// result converts a wire TaskResult into the domain jobs.Result that TaskRepository.Resolve
+// persists, refusing at this single wire boundary every Outcome a relay-daemon may not report:
+// relayOnlyOutcomes, OUTCOME_UNSPECIFIED (a finished Task's result never carries it), and any
+// value outside the generated enum (NC-40), named by its decimal number. The second return
+// value is the zero jobs.ProtocolViolation when tr was one a daemon may legitimately send.
 func result(tr *relayv1.TaskResult) (jobs.Result, jobs.ProtocolViolation) {
 	o := tr.GetOutcome()
 
@@ -206,19 +197,11 @@ func result(tr *relayv1.TaskResult) (jobs.Result, jobs.ProtocolViolation) {
 		v := jobs.ProtocolViolation{Rule: rule, ReportedOutcome: reported}
 		return jobs.Result{
 			Outcome: jobs.OutcomeFailure,
-			// ExitCode is the repo-wide no-exit-status sentinel (see
-			// api/execution.go's perNodeResult.ExitCode and this package's
-			// sibling doc comments): a 0 here would render as "exit 0" beside
-			// a failure.
+			// ExitCode is the no-exit-status sentinel: a 0 would render as "exit 0" beside a failure.
 			ExitCode: -1,
-			// The daemon's own Stdout/Stderr/Truncated are DISCARDED, not
-			// carried alongside: this row is Relay-authored end to end, and
-			// keeping a misbehaving Node's bytes next to the Relay's sentence
-			// recreates the two-authors-on-one-row confusion
-			// capability/refusal.go warns about. This is the one place
-			// jobs.Result.Stderr carries Relay prose rather than Node bytes —
-			// why jobs names the method Explanation(), not Stderr(). The
-			// daemon's policy_rule is discarded with them.
+			// The daemon's Stdout, Stderr, Truncated and policy_rule are discarded, not carried alongside:
+			// this row is Relay-authored end to end, the one place jobs.Result.Stderr carries Relay prose
+			// rather than Node bytes.
 			Stderr: []byte(v.Explanation()),
 		}, v
 	}

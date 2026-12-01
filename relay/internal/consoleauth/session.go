@@ -1,39 +1,18 @@
-// Package consoleauth is the Console's human authentication lane (specs
-// docs/design/console/12-login.md and 11-console-shell.md): local password
-// verification, session issuance, and the step-up recent-auth window.
+// Package consoleauth is the Console's human authentication lane
+// (docs/design/console/12-login.md and 11-console-shell.md): local password verification,
+// session issuance, and the step-up recent-auth window.
 //
-// # Why this is not in package console
-//
-// The Console renders and requests; it never decides (ADR-0009, invariant 10).
-// Deciding whether a credential is good is a decision, so it lives here, on the
-// far side of a seam the console package reaches through an interface. The
-// practical effect is that console's no_dispatch guard has one less thing to
-// police, and that this logic is testable without a browser.
-//
-// # Why this is not in package controlplane
-//
-// controlplane owns the authentication BOUNDARY — it reads a credential off a
-// request and injects a Principal. It does not own credential kinds; the API
-// Token lane already lives in accounts.TokenService, and this is that same
-// shape for the browser lane. controlplane depends on an interface, not on
-// this package.
+// It is not in package console because the Console renders and never decides (ADR-0009,
+// invariant 10), and deciding whether a credential is good is a decision. It is not in package
+// controlplane because controlplane owns the authentication boundary, not credential kinds; this
+// is accounts.TokenService's shape for the browser lane, reached through an interface.
 //
 // # Sessions are held in memory, deliberately
 //
-// A session identifier is a bearer credential for a fleet-execution surface
-// (ADR-0026). Written to disk it becomes something a database dump, a backup,
-// or a stolen replica yields directly — with no KDF in the way, because a
-// session id is checked by equality. Held in memory it costs a re-login after
-// a Relay restart, which is a cost paid by a handful of operators, once, and
-// visibly.
-//
-// Even in memory, identifiers are stored HASHED and never at rest in the
-// clear: a heap dump or a core file is a real artefact that leaves a running
-// process, and hashing costs one SHA-256 per request.
-//
-// HA is out of scope (roadmap: the HA/routing spike). When it arrives,
-// shared session state is one of the things it has to answer; a durable store
-// added now would prejudge that answer for the wrong reason.
+// A session identifier is a bearer credential for a fleet-execution surface (ADR-0026), checked
+// by equality, so written to disk a dump or backup would yield it directly. In memory it costs a
+// re-login after a Relay restart. Even in memory, identifiers are stored hashed: a heap dump or
+// core file leaves the process. Shared session state for HA is left to that design.
 package consoleauth
 
 import (
@@ -68,16 +47,11 @@ const (
 	DefaultIdleTimeout = 30 * time.Minute
 
 	// DefaultStepUpWindow is how recently a human must have proved they are
-	// present for a step-up-gated action to proceed.
-	//
-	// Short on purpose. Step-up is the strongest per-action intent binding in
-	// the system and the reason ADR-0026 could give a browser an execution
-	// surface at all; a window long enough to be convenient is a window long
-	// enough for someone else at the same keyboard.
-	//
-	// **No Account of any role may extend it** (spec 11). An admin who could
-	// widen their own step-up window has removed the control, so this is
-	// built in (RC-43) and there is no code path from a request to it.
+	// present for a step-up-gated action to proceed. Short on purpose: step-up is
+	// the strongest per-action intent binding in the system (ADR-0026), and a long
+	// window is one someone else at the same keyboard can use. No Account of any
+	// role may extend it (spec 11): it is built in (RC-43), with no code path from
+	// a request to it.
 	DefaultStepUpWindow = 5 * time.Minute
 
 	// MaxStepUpWindow is the ceiling an operator's step-up window is clamped
@@ -127,7 +101,7 @@ const (
 //
 // It redacts under every stringifying interface, exactly as Password and
 // api-token Plaintext do, and for the sharper reason: this one is checked by
-// EQUALITY, so a copy of it in a log line is a working credential rather than
+// equality, so a copy of it in a log line is a working credential rather than
 // a cracking target.
 type SessionID struct{ id string }
 
@@ -145,22 +119,11 @@ func (s SessionID) MarshalJSON() ([]byte, error) { return json.Marshal(redactedS
 // ParseSessionID wraps an identifier read off a request.
 func ParseSessionID(raw string) SessionID { return SessionID{id: raw} }
 
-// CSRFToken is a session's derived CSRF token, held in a type that redacts
-// under every stringifying interface.
-//
-// Redacting for SessionID's reason, verbatim: this value is checked by
-// EQUALITY, so a copy of it in a log line is a working credential rather than
-// a cracking target. A STORED per-session secret is rejected partly because
-// "a heap dump, a core file, or a log leak" would each be sufficient — the
-// attacker never needs the session cookie, since the victim's browser attaches
-// it. Deriving rather than storing answers the heap and core-file halves; only
-// a type that refuses to print itself answers the log half, and logs are the
-// cheap one because they ship off-box.
-//
-// So a bare string here would leave the argument for derivation half-made. The
-// hazard is concrete: one slog.Debug("request", "session", cs) or a %+v of a
-// struct carrying this, anywhere in a handler or middleware, and an attacker
-// with log access needs only to get the victim's browser to issue one POST.
+// CSRFToken is a session's derived CSRF token, held in a type that redacts under every
+// stringifying interface. It is checked by equality, and the victim's browser attaches the session
+// cookie, so a token copied into a log line is enough to forge a request: deriving it (see
+// Store.CSRFToken) keeps it out of heap and core dumps, and only a type that refuses to print
+// itself keeps it out of logs.
 type CSRFToken struct{ token string }
 
 // Reveal returns the token. The single way out of the type, used where the
@@ -176,13 +139,13 @@ func (c CSRFToken) LogValue() slog.Value         { return slog.StringValue(redac
 func (c CSRFToken) MarshalJSON() ([]byte, error) { return json.Marshal(redactedCSRFToken) }
 
 // ParseCSRFToken wraps a token value a test fixture or a caller already holds.
-// It is NOT a mint — the only way to obtain a real token is Store.CSRFToken,
+// It is not a mint: the only way to obtain a real token is Store.CSRFToken,
 // which derives it and checks the session is live. Mirrors ParseSessionID.
 func ParseCSRFToken(raw string) CSRFToken { return CSRFToken{token: raw} }
 
 // Session is one signed-in human.
 //
-// It carries a SNAPSHOT of the Account for rendering only. Authorization never
+// It carries a snapshot of the Account for rendering only. Authorization never
 // reads these fields: the Principal handed to the capability layer is
 // projected from the Account read fresh on each request, so a role change or a
 // disablement takes effect on the very next click rather than at the next
@@ -208,8 +171,8 @@ type Session struct {
 	LastSeenAt time.Time
 
 	// AuthenticatedAt is the step-up stamp: the last moment a human proved
-	// presence by re-entering a credential. It is ZERO until the session's
-	// first successful step-up: sign-in does NOT set it. Proving who you are
+	// presence by re-entering a credential. It is zero until the session's
+	// first successful step-up; sign-in does not set it. Proving who you are
 	// at sign-in authorises the session; step-up binds intent to an act. Never
 	// refreshed by activity, which is the difference between it and
 	// LastSeenAt.
@@ -246,12 +209,10 @@ type Store struct {
 	idleTimeout      time.Duration
 	now              func() time.Time
 
-	// maxSessions bounds the map. A login route is reachable by anyone who can
-	// reach the Console, and a successful login allocates; without a ceiling,
-	// a compromised credential is also a memory-exhaustion primitive. On
-	// overflow the OLDEST session is evicted rather than the newest refused,
-	// so an attacker cannot deny service to real operators by filling the
-	// table first.
+	// maxSessions bounds the map: a successful login allocates, so without a
+	// ceiling a compromised credential is also a memory-exhaustion primitive. On
+	// overflow the oldest session is evicted rather than the newest refused, so an
+	// attacker cannot deny service to real operators by filling the table first.
 	maxSessions int
 
 	// csrfPepper is the key CSRFToken derives every session's CSRF token
@@ -328,15 +289,9 @@ func NewStore(opts ...StoreOption) *Store {
 	return s
 }
 
-// Now returns the Store's current time.
-//
-// It exists so that everything reasoning about session ages — the expiry
-// checks in here, and Service.RequireStepUp out there — reads ONE clock.
-// A Service with its own clock is a Service whose step-up window can disagree
-// with the session's own timestamps, and a step-up check that silently passes
-// because two clocks drifted is the worst possible failure of the strongest
-// control in the system. (It was also a real bug, caught by
-// TestStepUp_RefreshesPresenceOnlyWithACredential.)
+// Now returns the Store's current time. Everything reasoning about session ages, here and in
+// Service.RequireStepUp, reads this one clock: two clocks that drift could let a step-up check
+// pass silently (TestStepUp_RefreshesPresenceOnlyWithACredential).
 func (s *Store) Now() time.Time { return s.now() }
 
 // Issue creates a session for sess and returns its new identifier.
@@ -415,7 +370,7 @@ func (s *Store) Lookup(id SessionID) (Session, error) {
 		delete(s.sessions, key)
 		return Session{}, ErrNoSession
 	}
-	// The idle clock is refreshed by USE. The absolute clock is not, and
+	// The idle clock is refreshed by use. The absolute clock is not, and
 	// nothing here touches AuthenticatedAt: browsing the Console must never
 	// extend the step-up window, or the window would measure activity rather
 	// than presence.
@@ -423,17 +378,10 @@ func (s *Store) Lookup(id SessionID) (Session, error) {
 	return *sess, nil
 }
 
-// Rotate issues a fresh identifier for an existing session and retires the old
-// one, preserving everything else about it.
-//
-// This is the session-fixation control (spec 12: "rotate the session
-// identifier on login"). An identifier that survives the authentication
-// boundary can have been planted before it — by a link, by a shared machine,
-// by an attacker who set the cookie themselves — and would then be a valid
-// credential for the session the victim went on to authenticate.
-//
-// A plain rotation with no stamp. Store.StepUp is the privilege-change
-// rotation.
+// Rotate issues a fresh identifier for an existing session and retires the old one, preserving
+// everything else about it: the session-fixation control (spec 12). An identifier that survives
+// the authentication boundary may have been planted before it. A plain rotation with no stamp;
+// Store.StepUp is the privilege-change rotation.
 func (s *Store) Rotate(old SessionID) (SessionID, error) {
 	newID, err := newSessionID()
 	if err != nil {
@@ -469,54 +417,14 @@ func (s *Store) rotateLocked(oldKey string, newID SessionID, now time.Time) (*Se
 	return sess, nil
 }
 
-// CSRFToken derives THIS session's Console CSRF token: HMAC-SHA256 of id's
-// identifier, keyed by the Store's process-lifetime pepper, base64-encoded.
-// It returns "" for a zero identifier — there is nothing to derive from.
-//
-// # Derive, never store
-//
-// An earlier design minted a per-session secret and stored it on the Session
-// in the clear, reasoning that it was "not a credential on its own" because a
-// heap-dump reader would not also have the (hashed) session identifier. That
-// reasoning does not survive contact with what CSRF actually is: the
-// attacker NEVER needs the session cookie, because the victim's own browser
-// attaches it. So an attacker who learned only the stored secret — from a
-// heap dump, a core file, or a log leak — could forge the exact same-site
-// request this control exists to stop, against any browser still holding a
-// live session, without ever touching that session's identifier. Storing N
-// plaintext secrets for up to the session's absolute lifetime reintroduced,
-// for the CSRF half, precisely the exposure this package already refuses for
-// the identifier half (see hashID). The asymmetry was convenience, not
-// safety.
-//
-// Deriving instead of storing changes what a heap reader gets: ONE pepper,
-// process-wide, plus N hashed identifiers. The pepper alone is inert —
-// forging a token needs HMAC(pepper, rawID), and a raw identifier is exactly
-// what this package never keeps at rest (Lookup and hashID). There is no
-// table of secrets to leak, because there is no table: this is the ONE
-// derivation in the process, computed fresh from whatever identifier the
-// caller already resolved.
-//
-// # Why the pepper is process-lifetime, not persisted
-//
-// Sessions are held in memory (see the package doc), and a Relay restart
-// already ends every one of them. A pepper that dies with the process
-// invalidates tokens and sessions together, in the same step — there is
-// nothing to migrate, because there is nothing left to protect. A persisted
-// pepper would be a stored credential whose only job is to make a stored
-// credential (the token) unnecessary; that is not a saving, it is the same
-// liability moved one level up. It is minted in NewStore, never taken from
-// configuration (invariant 11: nothing here is settable, and nothing here is
-// a request away from being read).
-//
-// # What this closes
-//
-// Binding the token to the session this way also closes classic LOGIN CSRF
-// — forcing a victim's browser to submit credentials into an
-// attacker-controlled account — because the sign-in POST is covered by its
-// own lane (security.go's signInCSRFValid) rather than by this derivation,
-// which has no session to bind to yet. See security.go's file doc for the
-// two-lane scheme this method is half of.
+// CSRFToken derives this session's Console CSRF token: HMAC-SHA256 of id's identifier, keyed by
+// the Store's process-lifetime pepper, base64-encoded; "" for a zero identifier. It is derived,
+// never stored: a stored per-session secret read from a heap dump would forge requests without
+// the session cookie, which the victim's browser attaches anyway. A heap reader gets one pepper
+// and hashed identifiers, and the pepper is inert without a raw identifier, which this package
+// never keeps. The pepper dies with the process, as sessions do, and is never configuration
+// (invariant 11). The sign-in POST has its own lane (security.go's signInCSRFValid), since it
+// has no session to bind to.
 func (s *Store) CSRFToken(id SessionID) CSRFToken {
 	// A zero-value Store would derive under a nil HMAC key: a value anyone who
 	// knows the raw identifier can recompute, identical in every process. No
@@ -531,17 +439,9 @@ func (s *Store) CSRFToken(id SessionID) CSRFToken {
 		return CSRFToken{}
 	}
 
-	// LIVENESS, not just shape. Without it this method is a forgery oracle for
-	// any identifier a caller can name: it would hand back a permanently-valid
-	// token for a session the caller does not own, and nothing in the signature
-	// would warn them. Today's only caller has already resolved the session, so
-	// the check is redundant TODAY — and that is precisely the kind of safety
-	// that stops holding when a second caller appears, especially one that
-	// (like handleLoginSubmit, deliberately) reads the raw cookie rather than a
-	// resolved session.
-	//
-	// Refusing an unknown identifier also makes the token's lifetime match the
-	// session's at both ends rather than only at issue.
+	// Liveness, not just shape: otherwise this method would be a forgery oracle, handing back a
+	// valid token for any identifier a caller can name, including one read from a raw cookie rather
+	// than a resolved session. It also makes the token's lifetime match the session's at both ends.
 	key := hashID(id)
 	now := s.now()
 	s.mu.Lock()
@@ -557,22 +457,11 @@ func (s *Store) CSRFToken(id SessionID) CSRFToken {
 	return CSRFToken{token: base64.RawURLEncoding.EncodeToString(mac.Sum(nil))}
 }
 
-// CSRFTokensEqual reports whether a CSRF token the server holds and one a
-// request submitted match, in constant time.
-//
-// Deliberately origin-neutral in both name and parameters, because it has two
-// callers with different notions of "held": the session lane compares a token
-// DERIVED from the session identifier, and the sign-in lane compares the value
-// of a double-submit cookie. The comparison and its guard are identical for
-// both, and duplicating a security-sensitive guard across two files to keep the
-// parameter names specific would be the worse trade.
-//
-// The empty guard is load-bearing and must stay: subtle.ConstantTimeCompare
-// of two empty slices returns 1, so without it a request presenting no token
-// at all would validate against a session whose token happened to be empty
-// (a zero SessionID, or a caller that never derived one). Refusing empties on
-// EITHER side, before the comparison runs, is what makes "no token" and "the
-// zero value" the same failure rather than a bypass.
+// CSRFTokensEqual reports whether a CSRF token the server holds and one a request submitted
+// match, in constant time. Origin-neutral, because the session lane compares a derived token and
+// the sign-in lane a double-submit cookie. The empty guard is load-bearing:
+// subtle.ConstantTimeCompare of two empty slices returns 1, so refusing an empty value on either
+// side is what keeps "no token" from validating against an empty one.
 func CSRFTokensEqual(held, submitted string) bool {
 	if held == "" || submitted == "" {
 		return false
@@ -580,15 +469,11 @@ func CSRFTokensEqual(held, submitted string) bool {
 	return subtle.ConstantTimeCompare([]byte(held), []byte(submitted)) == 1
 }
 
-// StepUp stamps the session's proof of human presence and rotates its
-// identifier, returning the new one. Call it only after a credential has been
-// re-verified — never on activity.
-//
-// A step-up is a privilege change, so this Store can never stamp a session
-// without rotating its id in the same critical section: no interleaving can
-// observe a stamped old id or an unstamped new one. The old id is dead on
-// return; its CSRF token changes with it, because the token is derived from
-// the id.
+// StepUp stamps the session's proof of human presence and rotates its identifier, returning the
+// new one. Call it only after a credential has been re-verified, never on activity. A step-up is
+// a privilege change, so the stamp and the rotation share one critical section: no interleaving
+// observes a stamped old id or an unstamped new one. The old id, and its derived CSRF token, are
+// dead on return.
 func (s *Store) StepUp(old SessionID) (SessionID, error) {
 	newID, err := newSessionID()
 	if err != nil {
@@ -628,7 +513,7 @@ func (s *Store) CountOthers(accountID string, keep SessionID) int {
 // CompletePasswordChange finishes a password change on the session old: it
 // rotates the identifier, clears Restricted, stamps AuthenticatedAt (the proof
 // of the current password was a step-up, and every step-up stamps), and ends
-// every OTHER session of the same Account, all in one critical section so no
+// every other session of the same Account, all in one critical section so no
 // interleaving observes a half-changed set. It returns the new identifier and
 // how many sessions it ended; ErrNoSession if old is gone or expired.
 func (s *Store) CompletePasswordChange(old SessionID) (SessionID, int, error) {
@@ -757,18 +642,9 @@ func hashID(id SessionID) string {
 	return string(sum[:])
 }
 
-// SessionCookieName is the Console session cookie.
-//
-// It lives here, in the package that mints and resolves sessions, because two
-// other packages need to agree on it: the console package sets and clears it,
-// and the control plane's authenticator reads it. A name defined twice is a
-// name that eventually differs in one place.
-//
-// The `__Host-` prefix is a browser-enforced guarantee and not decoration: a
-// cookie carrying it is refused unless it is Secure, has Path=/, and has NO
-// Domain attribute. That last part is the one that matters — it makes the
-// cookie host-only, so a sibling subdomain (or anything that manages to set a
-// cookie for the parent domain) cannot plant or overwrite a Console session.
-// The shell spec asks for a host-only session cookie; this is the version of
-// that the browser enforces rather than the version we promise.
+// SessionCookieName is the Console session cookie, defined here because the console package
+// sets and clears it and the control plane's authenticator reads it. The `__Host-` prefix is
+// browser-enforced: the cookie is refused unless it is Secure, has Path=/ and has no Domain
+// attribute, which makes it host-only, so a sibling subdomain cannot plant or overwrite a
+// Console session (the shell spec's host-only cookie, enforced by the browser).
 const SessionCookieName = "__Host-relay_console_session"

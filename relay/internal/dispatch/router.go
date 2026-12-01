@@ -34,22 +34,13 @@ var ErrNodeDisconnected = errors.New("dispatch: node disconnected while waiting 
 // jobs.ErrStreamReplaced, so the capability layer leaves the Task in flight.
 var errStreamReplaced = fmt.Errorf("%w: %w", ErrNodeDisconnected, jobs.ErrStreamReplaced)
 
-// conn is one Node's live registration. It is stored by pointer so a
-// registration has a unique identity beyond its nodeID: a rapid
-// disconnect/reconnect flap for the same cert nodeID produces two distinct
-// *conn values, letting the OLD registration's unregister recognize (and
-// refuse to clobber) a NEWER registration that has since taken nodeID's slot
-// in conns. See Register's doc comment.
-//
-// A gRPC stream allows one SendMsg at a time, and Dispatch, Query and Cancel
-// can all send to the same Node at once. Every send goes through conn.send,
-// which holds sendMu for the call. sendMu is per Node and is never held with
-// Router.mu, so a slow write to one Node stalls only that Node's senders.
-//
-// liveStreams, when set, reports whether any Tunnel stream still claims the
-// Node (WithLiveStreamCheck). Router.mu is held while it runs. displaced, when
-// set, is called once a newer registration has taken the Node's slot
-// (WithOnDisplaced).
+// conn is one Node's live registration, stored by pointer so each registration has an identity
+// beyond its nodeID: during a disconnect/reconnect flap, the old registration's unregister
+// recognizes, and never clobbers, a newer one in conns (see Register).
+// A gRPC stream allows one SendMsg at a time, so every send goes through conn.send under sendMu.
+// sendMu is per Node and never held with Router.mu, so a slow write stalls only that Node.
+// liveStreams (WithLiveStreamCheck) runs with Router.mu held; displaced (WithOnDisplaced) is
+// called once a newer registration takes the Node's slot.
 type conn struct {
 	sendMu      sync.Mutex
 	rawSend     func(*relayv1.RelayMessage) error
@@ -63,32 +54,14 @@ func (c *conn) send(msg *relayv1.RelayMessage) error {
 	return c.rawSend(msg)
 }
 
-// waiter correlates one in-flight Dispatch call with the Result that will
-// eventually arrive on the Node's Tunnel. ch is buffered(1) so Deliver's send
-// never blocks the Tunnel's receive goroutine, and so unregister's close is
-// never racing a blocked sender.
-//
-// nodeID is defense-in-depth, not the correlation key: task_id is minted
-// globally-unique by capability.jobEngine ("task-" + 16 random bytes), so one
-// flat waiters map (keyed by task_id) already disambiguates across every
-// concurrent Task on every Node. The nodeID check in Deliver only guards
-// against a Result arriving on the wrong Node's stream for a task_id it
-// should never have seen.
-//
-// owner is the *conn the waiter was created under (the registration live at
-// Dispatch time). It, not nodeID, is what unregister uses to decide whether
-// this waiter belongs to it: during a connect/disconnect flap for the same
-// nodeID, a stale (old) registration's unregister must fail only the waiters
-// it owns, never a waiter a FRESH registration created after reusing the same
-// nodeID (and possibly the same task_id, once the old Task's ID space is
-// reused by a retry).
-//
-// err is set under Router.mu before unregister closes ch, and says why the
-// registration ended when the Node is not offline; nil means it went offline.
-//
-// settle is the caller's jobs.Settlement, if it carries one. A result
-// delivered to this waiter is held protected from the offline resolution
-// under it (Router.held) until that caller settles.
+// waiter correlates one in-flight Dispatch call with the Result that will arrive on the Node's
+// Tunnel. ch is buffered(1) so Deliver never blocks the receive goroutine. task_id is globally
+// unique, so nodeID is defense in depth against a Result arriving on the wrong Node's stream.
+// owner is the registration live at Dispatch time; unregister fails only the waiters it owns, so
+// a stale registration never fails a waiter a fresh one created for the same nodeID.
+// err is set under Router.mu before unregister closes ch, and says why the registration ended
+// when the Node is not offline; nil means it went offline. settle is the caller's
+// jobs.Settlement, under which a delivered result is held (Router.held) until the caller settles.
 type waiter struct {
 	nodeID string
 	owner  *conn
@@ -122,27 +95,13 @@ type verdictWaiter struct {
 }
 
 // violationAuditBudget bounds recordViolation's call to the ViolationRecorder.
-// Matches the register reconcileDispatchTimeout uses for its own bounded
-// call on this package's dispatching path (reconcile.go:18), and the
-// revocation cascade's audit budget (capability/revocations.go,
-// cascadeAuditBudget).
 const violationAuditBudget = 5 * time.Second
 
-// ViolationRecorder records a relay-daemon's protocol violation as a
-// durable, queryable audit event. Structural, like Conduit in the
-// other direction: this package imports neither internal/audit nor
-// internal/capability to say so — the composition root wires them
-// (cmd/relay/dispatch_wiring.go).
-//
-// It is a REQUIRED parameter of NewRouter, not an option, and that is
-// the security property rather than a style choice: a production wiring
-// that forgot it would give a deployment refused-and-unrecorded
-// violations — audited dispatch with an unaudited refusal — and the
-// capability layer's own fail-open guard cannot reach here to catch it
-// (capability/seams.go:208-216 makes that argument for a sink method it
-// COULD reach; see NewRouter). Making it positional moves the same
-// guarantee from start-up to compile time. nil is permitted and means
-// "log only", which is what every hermetic test in this package passes.
+// ViolationRecorder records a relay-daemon's protocol violation as a durable, queryable audit
+// event; the composition root wires it, so this package imports neither internal/audit nor
+// internal/capability. It is a positional parameter of NewRouter, not an option, so a new
+// production assembly cannot silently get refused-and-unrecorded violations: the compiler asks.
+// nil is permitted and means "log only".
 type ViolationRecorder interface {
 	RecordProtocolViolation(ctx context.Context, ev jobs.ProtocolViolationEvent) error
 	// RecordUnsolicitedResult is told of each TaskResult that no Task of
@@ -165,34 +124,14 @@ type sendSlot struct {
 	refs int
 }
 
-// Router is the production capability.Conduit: it sends Tasks down a
-// connected Node's authenticated Tunnel (the existing mTLS stream and its
-// cert-derived node_id — ADR-0005/0006; Router creates no new transport or
-// trust) and correlates their Results. It is transport-only — it never
-// touches the store; capability.jobEngine owns all Task persistence
-// (MarkDispatched/Resolve), keeping the persist-then-dispatch discipline in
-// one place (ADR-0004).
-//
-// Router satisfies capability.Conduit structurally (Connected/Dispatch/
-// Cancel/Query on jobs.Task/jobs.Result/jobs.Verdict) without importing
-// package capability, so there is no import cycle and capability's
-// proto-free import lock (.golangci.yml's capability-imports rule) stays
-// intact.
-//
-// Router still never touches the store and decides nothing: it only evaluates
-// a send guard its caller supplied in the ctx (jobs.WithSendGuard). The
-// guard is a ctx value so that Conduit's domain-typed signature, and callers
-// that set none, stay unchanged.
-//
-// Lock discipline: mu guards ONLY the Router's maps. It is taken only around
-// map reads/writes, never around a network send or the blocking wait for a
-// Result — a slow or stalled write to one Node's stream must never stall
-// Connected()/Register()/Deliver() for every other Node (an availability
-// hazard at fleet scale). Each conn's sendMu serialises writes to one Node's
-// stream and is never held with mu or a send slot's lock. Lock order: mu
-// before the caller's live-stream check (WithLiveStreamCheck) and before a
-// Settlement's own lock (Settlement.Hold); Settlement.Settle drops its lock
-// before it calls back into the Router.
+// Router is the production capability.Conduit: it sends Tasks down a connected Node's
+// authenticated Tunnel (ADR-0005, ADR-0006) and correlates their Results. It never touches the
+// store and decides nothing: capability.jobEngine owns persistence (ADR-0004), and the Router
+// only evaluates the send guard its caller put in ctx (jobs.WithSendGuard).
+// Lock discipline: mu guards only the maps and is never held across a network send or a wait,
+// so a stalled Node never stalls Connected, Register or Deliver for the rest. A conn's sendMu is
+// never held with mu or a send slot's lock. mu is taken before the live-stream check and a
+// Settlement's lock; Settlement.Settle drops its lock before calling back into the Router.
 type Router struct {
 	mu    sync.Mutex
 	conns map[string]*conn
@@ -202,15 +141,10 @@ type Router struct {
 	waiters        map[string][]*waiter
 	verdictWaiters map[string]*verdictWaiter
 
-	// held holds, per task ID, the waiters whose caller received the Task's
-	// Result and has not yet settled it (jobs.Settlement). The offline hook
-	// skips every Task held here, so a result that arrived is never replaced
-	// by the offline resolution, whichever registration it arrived on. Only
-	// the settling caller removes its own entry: a caller that received no
-	// result, such as a worker on a replaced stream, can never end the
-	// protection of a result delivered to another. An entry has no time
-	// horizon, so the map is bounded by the results delivered and not yet
-	// persisted.
+	// held holds, per task ID, the waiters whose caller received the Task's Result and has not yet
+	// settled it (jobs.Settlement). The offline hook skips every Task held here, so a delivered
+	// result is never replaced by the offline resolution. Only the settling caller removes its own
+	// entry; the map is bounded by results delivered and not yet persisted.
 	held map[string]map[*waiter]struct{}
 
 	// sendSlots serialises, per task ID, the send guard's decision against
@@ -241,23 +175,11 @@ type Router struct {
 	log *slog.Logger
 }
 
-// NewRouter returns a Router. onConnect may be nil (no reconciliation
-// hook — used by hermetic tests that only exercise Dispatch/Deliver/
-// Cancel).
-//
-// violations is REQUIRED POSITIONALLY and may be nil. Nil is a real,
-// supported mode — a Router that logs a refused or unsolicited TaskResult and records
-// nothing — and every test in this package uses it deliberately, as a
-// log-only fixture with no store to write to. It is a parameter rather
-// than an option so that adding a second production assembly cannot
-// silently inherit that mode: the compiler asks. Production must pass a
-// real recorder; the compiler cannot enforce that a non-nil argument is
-// the RIGHT one, so NewRouter logs a construction-time warning when
-// violations is nil, which is what makes a mis-wired deployment announce
-// itself instead of failing silently at the first refused TaskResult. The
-// production wiring is asserted end to end by
-// TestNewDispatchStack_AProtocolViolationOnAReadClassTaskIsRecordedWithNoOutput
-// (cmd/relay).
+// NewRouter returns a Router. onConnect may be nil (no reconciliation hook).
+// violations is required positionally and may be nil: a log-only Router, which this package's
+// tests use. Production must pass a real recorder, so a nil one logs a construction-time warning.
+// The production wiring is asserted by
+// TestNewDispatchStack_AProtocolViolationOnAReadClassTaskIsRecordedWithNoOutput (cmd/relay).
 func NewRouter(onConnect func(nodeID string), violations ViolationRecorder, opts ...RouterOption) *Router {
 	r := &Router{
 		conns:          make(map[string]*conn),
@@ -288,82 +210,28 @@ func WithLogger(l *slog.Logger) RouterOption {
 	return func(r *Router) { r.log = l }
 }
 
-// WithOnOffline sets the hook that resolves the Tasks in flight to a Node
-// that has gone offline. It receives the IDs of the Tasks whose TaskResult
-// was delivered to a caller that has not yet settled it (jobs.Settlement):
-// those callers are about to persist the real result, so the hook must leave
-// them alone.
-//
-// A Node is offline when a Tunnel stream for it ends and leaves it with no
-// Router registration and no live stream (WithLiveStreamCheck). The hook runs
-// then, synchronously on the goroutine ending the stream: at a registration's
-// unregister, or at StreamEnded for a stream that never registered. It runs
-// after the conn is removed and before the ending registration's waiters
-// fail. It never runs while another registration or a live stream holds the
-// Node: the Node is reconnecting then, and its Tasks follow the
-// replaced-stream path, where the registration that follows re-sends them for
-// their result, or, if every remaining stream ends unregistered, the last one
-// to end runs the hook. mu is not held across it.
-//
-// While it runs, Register for the same Node waits (see Register), so no new
-// registration exists until the offline resolution has committed. The hook
-// must bound its own work with a context: the wait is exactly as long as the
-// hook, and database/sql calls honour a context.
-//
-// A graceful server shutdown that closed every stream would run the hook for
-// every Node and resolve every in-flight Task, removing the re-send-for-result
-// a Relay restart relies on. Adding one is a decision to revisit this hook.
+// WithOnOffline sets the hook that resolves the Tasks in flight to a Node that has gone offline:
+// a Tunnel stream ended leaving no registration and no live stream (WithLiveStreamCheck). It
+// receives the IDs of Tasks whose result was delivered and not yet settled, and must leave them
+// alone. It runs synchronously on the goroutine ending the stream, without mu, after the conn is
+// removed and before that registration's waiters fail; Register for the Node waits behind it,
+// so the hook must bound its own work with a context. It never runs while the Node reconnects.
+// Hazard: a graceful shutdown that closed every stream would run it for every Node and resolve
+// every in-flight Task, defeating the restart re-send for results.
 func WithOnOffline(f func(nodeID string, delivered map[string]struct{})) RouterOption {
 	return func(r *Router) { r.onOffline = f }
 }
 
 func (r *Router) logger() *slog.Logger { return logctx.Or(r.log) }
 
-// Register records nodeID's live outbound send function and returns an
-// unregister cleanup. It is called by the Tunnel handler once per connection,
-// after the Hello/Ping handshake completes.
-//
-// Each call creates a fresh *conn, giving the registration a unique identity
-// beyond nodeID. This is the node-flap fix: during a rapid disconnect/
-// reconnect for the same cert nodeID, the OLD connection's deferred
-// unregister must never evict a NEWER connection that has since re-registered
-// under the same nodeID. unregister is a closure over its own *conn and only
-// acts if conns[nodeID] still holds THAT *conn (identity compare, not a
-// nodeID compare) — a stale unregister racing a fresh Register is a no-op.
-//
-// unregister is also the disconnect-mid-dispatch correctness point (see
-// endStream). Under mu it deletes the conn (if still current) and decides
-// whether the Node is now offline. If it is and a hook is set
-// (WithOnOffline), it runs the hook with mu released. Last, under mu, it fails
-// every waiter it owns (waiter.owner == this *conn) by deleting it from
-// waiters and closing its channel — and, identically, every verdictWaiter it
-// owns (a blocked Query) — and releases any Register waiting behind the hook.
-// Scoping by owner rather than nodeID means a stale unregister can never close
-// a FRESH waiter that a newer registration created after reusing the same
-// nodeID (and potentially the same task_id/query_id). This guarantees any
-// Dispatch or Query call blocked in its select on a waiter unblocks (via the
-// closed-channel case) rather than hanging until ctx expiry or forever on a
-// deadline-less ctx. The waiters fail even if the hook panics.
-//
-// Register waits while the same Node's offline hook is running. Without the
-// wait, the hook could resolve a Task sent on the NEW registration, or the new
-// registration's onConnect could re-send a Task before the hook commits its
-// resolution. The wait is bounded by the hook's own context budget; the
-// caller's liveness timer starts after Register returns, so the wait never
-// counts against a stream's heartbeat deadline.
-//
-// A Tunnel stream claims its Node before it registers here, and may never
-// register. WithLiveStreamCheck lets the caller say, at unregister, whether
-// any stream still claims the Node: if one does, the Node is not offline, the
-// registration's waiters fail with jobs.ErrStreamReplaced and the offline hook
-// does not run. A stream that ends without having registered calls StreamEnded
-// instead, so the last stream to end is the one that resolves the Node's
-// Tasks, whether or not it registered.
-//
-// A registration displaced by a newer one for the same Node is told so
-// (WithOnDisplaced), so its caller ends that stream. A displaced stream will
-// never register again; left live, it would hold the Node and stop the
-// newer registration's end from finding the Node offline.
+// Register records nodeID's live send function and returns an unregister cleanup, called by
+// the Tunnel handler once per connection after the Hello/Ping handshake. Each call creates a
+// fresh *conn, and unregister acts only if conns[nodeID] is still that *conn, so a stale
+// unregister after a flap never evicts the newer registration. unregister runs endStream, fails
+// every waiter and verdictWaiter it owns (even if the offline hook panics), so no blocked
+// Dispatch or Query hangs. Register waits while the Node's offline hook runs, so the hook never
+// resolves a Task sent on the new registration; the wait does not count against the heartbeat.
+// A displaced registration is told (WithOnDisplaced) so its caller ends that stream.
 func (r *Router) Register(nodeID string, send func(*relayv1.RelayMessage) error, opts ...RegisterOption) (unregister func()) {
 	c := &conn{rawSend: send}
 	for _, o := range opts {
@@ -413,15 +281,11 @@ func (r *Router) awaitOfflineLocked(nodeID string) {
 	}
 }
 
-// endStream ends one Tunnel stream for nodeID: its registration c, or nil for
-// a stream that never registered. It removes c if c is still current, then
-// decides under mu whether the Node is offline: no registration holds it and
-// live (nil means none) reports no stream claims it. Deciding under mu orders
-// every stream end for the Node, so whichever end leaves the Node with nothing
-// is the one that sees it offline. An offline decision waits behind a hook
-// already running for the Node, and then runs its own: the earlier hook
-// resolved what was in flight when it read the store, and running again only
-// re-reads.
+// endStream ends one Tunnel stream for nodeID: its registration c, or nil for a stream that
+// never registered. It removes c if still current, then decides under mu whether the Node is
+// offline (no registration, and live reports no stream). Deciding under mu orders every stream
+// end, so the end that leaves the Node with nothing sees it offline. An offline decision waits
+// behind a hook already running, then runs its own, which only re-reads the store.
 func (r *Router) endStream(nodeID string, c *conn, live func() bool) {
 	var (
 		barrier chan struct{}
@@ -571,28 +435,14 @@ func (r *Router) ConnectedNodes() []string {
 	return nodeIDs
 }
 
-// Dispatch sends task down nodeID's Tunnel and blocks for its Result.
-//
-// The map read (send func) and the waiter registration happen under mu; the
-// network send and the blocking wait happen OUTSIDE mu (see the Router doc
-// comment's lock-discipline note) so one slow Node never stalls another.
-//
-// The send guard (jobs.WithSendGuard) is evaluated after the waiter is
-// registered and immediately before c.send, under the Task's send slot: the
-// guard decision and "some caller handed this task ID to the Tunnel" are
-// serialised per task ID. The first caller whose guard does not withhold marks
-// the slot sent; a caller arriving after that never consults its guard and
-// sends (a resend of an already-sent Task, deduped by the relay-daemon by
-// task_id), so the Task resolves truthfully. Such a caller's resend bound
-// (jobs.WithResendBound, set only by the Reconciler) is evaluated instead, also
-// under the slot, so a resend never goes out later than the EX-71 limit
-// whether or not the original send is still stalled holding the slot. On a
-// withheld send nothing is written, only this call's own waiter is removed,
-// and jobs.ErrSendWithheld is returned. A send already inside c.send is past the guard: that is the
-// residual pre-send window under ADR-0013.
-//
-// Neither mu nor the slot's lock is held while the other is taken, and the
-// slot's lock is never held across c.send.
+// Dispatch sends task down nodeID's Tunnel and blocks for its Result; the send and the wait run
+// outside mu. The send guard is evaluated under the Task's send slot, right before c.send: the
+// first caller not withheld marks the slot sent, and a later caller (a resend, deduped by the
+// relay-daemon by task_id) evaluates only its resend bound (jobs.WithResendBound), so a resend
+// never goes out past the EX-71 limit. A withheld send writes nothing, removes only this call's
+// waiter and returns jobs.ErrSendWithheld. A send already inside c.send is past the guard: the
+// residual pre-send window under ADR-0013. mu and the slot's lock are never held together,
+// and the slot's lock is never held across c.send.
 func (r *Router) Dispatch(ctx context.Context, nodeID string, t jobs.Task) (jobs.Result, error) {
 	r.mu.Lock()
 	c, ok := r.conns[nodeID]
@@ -679,10 +529,9 @@ func (r *Router) releaseSendSlot(taskID string, slot *sendSlot) {
 }
 
 // removeWaiter deletes w from taskID's waiters, if still present, under mu.
-// It does NOT close the channel — the caller (Dispatch) is the only reader and
-// is abandoning it, not signalling disconnect to some other reader. It never
-// touches another caller's waiter for the same Task, such as a concurrent
-// Reconciler resend's (see ReconcileNode's doc).
+// It does not close the channel: the caller (Dispatch) is the only reader and is
+// abandoning it. It never touches another caller's waiter for the same Task, such
+// as a concurrent Reconciler resend's.
 func (r *Router) removeWaiter(taskID string, w *waiter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -696,31 +545,12 @@ func (r *Router) removeWaiter(taskID string, w *waiter) {
 	r.setWaitersLocked(taskID, kept)
 }
 
-// recordViolation writes v as a durable, queryable audit event,
-// before the caller sees the Relay-authored failure Dispatch resolves the
-// Task with — so there is no window in which a surface shows the failure
-// and the trail cannot explain it. It is a no-op when r.violations is nil
-// (the supported "log only" mode; see NewRouter's doc comment).
-//
-// A record failure must NOT become a returned error. Dispatch's nil error
-// is load-bearing (see the comment above its return): an error leaves the
-// Task Dispatched, the Reconciler resends, and the attacker supplies the
-// same forged answer again. An unrecorded violation is a logged one; an
-// unresolved Task is an attacker-controlled loop (invariant 4).
-//
-// The residual of that choice is not swallowed: the composition root counts
-// a failed write on relay_protocol_violations_unrecorded_total, so "the
-// trail is missing violations" is an aggregate an operator can alert on
-// rather than a log line nobody reads. Naming the counter here keeps the two
-// halves of the decision readable together.
-//
-// The context is detached and re-bounded (violationAuditBudget) because the
-// violation arrived — whether the caller's request context has since
-// expired must not decide whether the evidence is kept. Same shape as the
-// revocation cascade's audit budget (capability/revocations.go,
-// cascadeAuditBudget). It runs on the dispatching goroutine and holds no
-// lock — mu guards only the maps (Router's doc comment), and that stays
-// true here.
+// recordViolation writes v as a durable audit event before the caller sees the Relay-authored
+// failure, so no surface shows a failure the trail cannot explain. It is a no-op when
+// r.violations is nil. A record failure must not become a returned error: Dispatch's nil error
+// keeps a forged answer from looping through the Reconciler (invariant 4). The composition root
+// counts failed writes on relay_protocol_violations_unrecorded_total. The context is detached
+// and re-bounded because the violation arrived whatever happened to the caller's request.
 func (r *Router) recordViolation(ctx context.Context, nodeID string, t jobs.Task, v jobs.ProtocolViolation) {
 	if r.violations == nil {
 		return
@@ -740,21 +570,12 @@ func (r *Router) recordViolation(ctx context.Context, nodeID string, t jobs.Task
 	}
 }
 
-// Deliver routes an inbound TaskResult to every Dispatch call waiting on it.
-// If tr.TaskId has no registered waiter, or the waiters belong to a different
-// nodeID (defense-in-depth; see the waiter doc comment), the Result is
-// dropped and reported to the ViolationRecorder as unsolicited (NC-41). An
-// uncorrelated Result is still not a Router error: there is no return value
-// and no panic.
-//
-// Each waiter is deleted under mu before the (non-blocking, buffered(1)) send,
-// which makes this delete-then-send mutually exclusive with unregister's
-// delete-then-close: exactly one of the two ever touches a given waiter's
-// channel, so Deliver can never send on an already-closed channel.
-//
-// A waiter whose caller carries a jobs.Settlement is held (Router.held) under
-// mu, in the same step that takes it from waiters, so no offline decision
-// can fall between the delivery and its protection.
+// Deliver routes an inbound TaskResult to every Dispatch call waiting on it. A Result with no
+// waiter for this nodeID is dropped and reported unsolicited (NC-41); it is never a Router error.
+// Each waiter is deleted under mu before the buffered send, mutually exclusive with unregister's
+// delete-then-close, so Deliver never sends on a closed channel. A waiter whose caller carries a
+// jobs.Settlement is held in the same step, so no offline decision falls between the delivery
+// and its protection.
 func (r *Router) Deliver(nodeID string, tr *relayv1.TaskResult) {
 	taskID := tr.GetTaskId()
 	var woken []*waiter
@@ -855,26 +676,18 @@ func (r *Router) Query(ctx context.Context, nodeID string, act jobs.Action) (job
 }
 
 // removeVerdictWaiter deletes queryID's waiter, if still present, under mu.
-// It does NOT close the channel — the caller (Query) is the only reader and
-// is abandoning it, not signalling disconnect to some other reader (mirrors
-// removeWaiter).
+// It does not close the channel: the caller (Query) is the only reader and is
+// abandoning it.
 func (r *Router) removeVerdictWaiter(queryID string) {
 	r.mu.Lock()
 	delete(r.verdictWaiters, queryID)
 	r.mu.Unlock()
 }
 
-// DeliverVerdict routes an inbound PolicyVerdict to the Query call waiting
-// on it — Deliver's sibling for the plan-mode ID space. If pv.QueryId has no
-// registered waiter, or the waiter belongs to a different nodeID
-// (defense-in-depth; see waiter's doc comment), the PolicyVerdict is
-// silently dropped — an uncorrelated verdict is not a Router error.
-//
-// The waiter is deleted under mu before the (non-blocking, buffered(1))
-// send, which makes this delete-then-send mutually exclusive with
-// unregister's delete-then-close: exactly one of the two ever touches a
-// given waiter's channel, so DeliverVerdict can never send on an
-// already-closed channel (mirrors Deliver).
+// DeliverVerdict routes an inbound PolicyVerdict to the Query call waiting on it, Deliver's
+// sibling for the query_id space. A verdict with no waiter for this nodeID is dropped silently.
+// The waiter is deleted under mu before the buffered send, so, as in Deliver, it never sends on
+// a channel unregister closed.
 func (r *Router) DeliverVerdict(nodeID string, pv *relayv1.PolicyVerdict) {
 	r.mu.Lock()
 	w, ok := r.verdictWaiters[pv.GetQueryId()]
@@ -888,15 +701,9 @@ func (r *Router) DeliverVerdict(nodeID string, pv *relayv1.PolicyVerdict) {
 	}
 }
 
-// Cancel sends TaskCancel for taskID down nodeID's Tunnel, best-effort
-// (ADR-0013). It does not wait for or rewrite the Task's outcome — the
-// daemon reports the true outcome (OUTCOME_CANCELLED, or the real result if
-// the Task won the race) through the normal result path, delivered to the
-// still-blocked Dispatch call for that Task via Deliver.
-//
-// An offline Node is not an error here: Cancel is inherently best-effort, so
-// asking a disconnected Node to cancel a Task it never received is a no-op,
-// not a failure the caller must handle.
+// Cancel sends TaskCancel for taskID down nodeID's Tunnel, best-effort (ADR-0013). It does not
+// wait for or rewrite the outcome: the daemon reports it through the normal result path to the
+// still-blocked Dispatch. An offline Node is a no-op, not an error.
 func (r *Router) Cancel(_ context.Context, nodeID string, taskID string) error {
 	r.mu.Lock()
 	c, ok := r.conns[nodeID]

@@ -1,26 +1,21 @@
-// Package accounts is the Relay's identity substrate (ADR-0010, roadmap
-// v0.3.0): who is asking, and with what authority.
+// Package accounts is the Relay's identity substrate (ADR-0010): who is asking, and with what
+// authority.
 //
-// An **Account** is the unit of identity on the control plane. It is either
-// **human** (an operator, later logging into the Console) or **machine** (an
-// orchestrator — Gleipnir, a CI job, any headless driver). Every action on
-// every surface attributes to exactly one Account, and every authorization
-// question is answered from that Account's **role**.
+// An **Account** is the unit of identity on the control plane. It is either **human** (an
+// operator) or **machine** (an orchestrator, a CI job, any headless driver). Every action on
+// every surface attributes to exactly one Account, and every authorization question is answered
+// from that Account's **role**.
 //
-// This package is the domain model only: no proto dependency, no HTTP, no
-// token handling, no persistence. The store implements [Repository]
-// (internal/store); the API Token lifecycle that binds credentials to Accounts
-// and role-gating live elsewhere (ADR-0023). Keeping those apart
-// is deliberate — an Account is a *durable identity*, a token is a *revocable
-// credential for one*, and conflating them is how "revoke the token" and
-// "disable the human" become the same button by accident.
+// This package is the domain model only: no proto dependency, no HTTP, no token handling, no
+// persistence. The store implements [Repository] (internal/store); the API Token lifecycle lives
+// elsewhere (ADR-0023). An Account is a durable identity and a token a revocable credential for
+// one, kept apart so "revoke the token" and "disable the human" never become the same button.
 //
 // # The first admin
 //
-// No Account is privileged by name. The first human `admin` is created by
-// `relay init` on the Relay's host, with the name the operator gives it
-// (ADR-0030, amended 2026-10-16); the Relay seeds no Account at start, and no
-// name is reserved against any creation path.
+// No Account is privileged by name. The first human `admin` is created by `relay init` on the
+// Relay's host, with the name the operator gives it (ADR-0030); the Relay seeds no Account at
+// start, and no name is reserved against any creation path.
 package accounts
 
 import (
@@ -56,8 +51,8 @@ var (
 	// ErrLastAdmin is returned by SetRole and SetEnabled when the change
 	// would leave zero enabled admin rows: demoting the last enabled
 	// admin, or disabling it. A disabled admin does not count toward "last
-	// admin" — see SetRole/SetEnabled below for why an implementation MUST
-	// refuse this in one statement rather than a check-then-write.
+	// admin"; see SetRole for why an implementation must refuse this in
+	// one statement rather than a check-then-write.
 	ErrLastAdmin = errors.New("accounts: the last enabled admin cannot be demoted or disabled")
 
 	// ErrRoleChanged is returned by SetRole when the Account's stored role is
@@ -69,15 +64,14 @@ var (
 )
 
 // Kind distinguishes a human operator from a machine driver. It is not an
-// authorization input on its own — role decides that — but it is recorded and
-// displayed, because "which of my machine identities did this" is a question
-// an operator asks during an incident, and because approvals (v0.5.0) need it:
-// a machine Account can never satisfy a gate that requires a human.
+// authorization input on its own (role decides that), but it is recorded and
+// displayed, and approvals need it: a machine Account can never satisfy a gate
+// that requires a human.
 type Kind string
 
 const (
-	// KindHuman is a person: an operator who will log into the Console
-	// (v0.6.0) or authenticate through OAuth.
+	// KindHuman is a person: an operator who logs into the Console or
+	// authenticates through OAuth.
 	KindHuman Kind = "human"
 
 	// KindMachine is a headless driver: the AI-agent, CI, a script. Machine
@@ -259,47 +253,14 @@ type Repository interface {
 	// List returns every Account, ordered by name.
 	List(ctx context.Context) ([]Account, error)
 
-	// SetRole is a compare-and-set: it changes an Account's role to
-	// `to` only if the stored role is `from`. Returns:
-	//
-	//   - ErrNotFound if the Account does not exist;
-	//   - ErrInvalidRole if `from` or `to` is outside the closed set. A
-	//     stored role is always valid (the schema constrains it), so an
-	//     invalid `from` can never match; it is refused up front;
-	//   - ErrRoleChanged if the stored role is not `from`;
-	//   - ErrLastAdmin if the change would demote the last enabled admin.
-	//
-	// The role compare MUST be in the SAME single statement as the
-	// last-admin guard below, for the same reason: a check-then-write above
-	// the store races another writer in the gap. It is what lets a caller
-	// that decided something from the role it read (the Console's step-up
-	// classification) have that decision and the write be one atomic step.
-	//
-	// Takes effect immediately: authorization reads the stored role at each
-	// request rather than caching it at authentication time, so a demotion
-	// does not wait for a restart or a token expiry.
-	//
-	// An implementation MUST refuse, IN ONE STATEMENT, any change that would
-	// leave zero enabled admin rows. The rule is a COUNT over the whole
-	// table, not a property of the one row being changed, so a
-	// check-then-write above the store races another writer between the
-	// check and the write — the same reason ErrNameTaken is enforced by a
-	// UNIQUE index rather than a pre-check (see internal/store/accounts.go's
-	// insert, which cites exactly this precedent for its own collision
-	// guard).
-	//
-	// Two scope limits, so a caller does not read more into this than it
-	// promises:
-	//
-	//   - It guarantees ONE ENABLED ADMIN ROW, not one admin that can
-	//     AUTHENTICATE. Revoking that admin's last API Token locks the
-	//     control plane out just as effectively as demoting or disabling the
-	//     Account would have — this rule does not see tokens at all.
-	//     Recovery in that case is `relay init --recover` on the host,
-	//     exactly as docs/specs/accounts-and-access.md accepts. Do not read
-	//     this rule as "lockout is now impossible".
-	//   - There is no Delete on this interface, so spec 15's "removed" is
-	//     SetEnabled(false), not a deletion.
+	// SetRole is a compare-and-set: it changes an Account's role to `to` only if the stored role
+	// is `from`. It returns ErrNotFound, ErrInvalidRole for a `from` or `to` outside the closed set,
+	// ErrRoleChanged if the stored role is not `from`, and ErrLastAdmin if the change would leave zero
+	// enabled admin rows. The role compare and the last-admin guard must be one statement: a
+	// check-then-write races another writer (TestSQLiteAccounts_LastAdminGuardIsASingleStatement).
+	// It takes effect immediately, since authorization reads the stored role at each request. The
+	// guard keeps an enabled admin row, not an admin that can authenticate; that recovery is
+	// `relay init --recover` (accounts-and-access.md). There is no Delete: "removed" is disabled.
 	SetRole(ctx context.Context, id string, from, to Role) error
 
 	// SetEnabled enables or disables an Account. A disabled Account

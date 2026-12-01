@@ -80,16 +80,11 @@ func ResolvedOutcomes() []Outcome {
 	}
 }
 
-// OutcomeName renders o as its lowercase wire name. It is the one rendering
-// every surface, sink and metric uses, so the same Task reads the same through
-// every door. All eight outcomes keep their own name: three are different kinds
-// of "it did not run" that must not be collapsed — `unsupported` means Policy
-// was never asked, `unreachable` means the Task never left the Relay, and
-// `version_refused` means it was refused at dispatch. Anything else, including
-// the zero value and any out-of-range Outcome, is "unspecified".
-//
-// A plain function rather than a String method, so %v and slog keep rendering
-// the underlying value wherever an Outcome is logged.
+// OutcomeName renders o as its lowercase wire name, the one rendering every surface, sink and
+// metric uses. The three "it did not run" outcomes keep distinct names: `unsupported` means
+// Policy was never asked, `unreachable` that the Task never left the Relay, `version_refused`
+// that it was refused at dispatch. Anything else, the zero value included, is "unspecified".
+// A function rather than a String method, so %v and slog keep rendering the underlying value.
 func OutcomeName(o Outcome) string {
 	switch o {
 	case OutcomeSuccess:
@@ -131,7 +126,7 @@ const OutcomeAuditFailureReason = "outcome not audited: this Job's Tasks ran, bu
 	"are read from the Job itself. The cause is in the Relay's error log."
 
 // NodeOfflineMessage is the Relay-authored reason recorded as the Stderr of a
-// Task that was in flight to a Node when the Node went offline. The Task WAS
+// Task that was in flight to a Node when the Node went offline. The Task was
 // dispatched and may have run, so the text claims no more than the Relay
 // knows: no result arrived. It is Relay-synthesized, not daemon output.
 const NodeOfflineMessage = "dispatch: no result: this Task's Node went offline while the Task was in flight " +
@@ -179,13 +174,8 @@ const (
 	ViolationUnsolicitedResult
 )
 
-// String renders r for a log attribute (dispatch's slog.Warn at the wire
-// boundary), so the value stays legible rather than a bare int.
-//
-// ViolationNone has its own case rather than falling into default: default
-// is reserved for a rule value this method genuinely does not recognize, so
-// it never claims "no violation" about one that might not be none at all
-// (code review, cycle 2).
+// String renders r for a log attribute. ViolationNone has its own case so that default never
+// claims "no violation" about a value it does not recognize.
 func (r ViolationRule) String() string {
 	switch r {
 	case ViolationNone:
@@ -220,20 +210,11 @@ type ProtocolViolation struct {
 // Violated reports whether v records an actual protocol violation.
 func (v ProtocolViolation) Violated() bool { return v.Rule != ViolationNone }
 
-// Explanation renders v as Relay-authored, caller-facing text explaining why
-// a Task resolved failure with no daemon-produced output: the wire boundary
-// discarded what the Node reported, so this is the one place a Result's
-// Stderr carries Relay prose instead of Node bytes. Direct precedent for
-// Relay-synthesized text living in this package: VersionRefusedMessage above.
-//
-// Drafting rules, mirroring capability/refusal.go's five-rule idiom:
-//  1. Never say "never sent", "was not sent" or "nothing executed" — that is
-//     false: the Task WAS dispatched and may have run.
-//  2. Names no file path and no Account.
-//  3. Relay-authored, never daemon output — this is prose, never an echo of
-//     anything the Node actually sent.
-//  4. Cites the contract (/proto), never an internal invariant number:
-//     internal numbering does not belong in caller-facing bytes.
+// Explanation renders v as Relay-authored, caller-facing text explaining why a Task resolved
+// failure with no daemon-produced output: the wire boundary discarded what the Node reported.
+// The text never says the Task was not sent or did not run (it was dispatched and may have run),
+// names no file path or Account, echoes nothing the Node sent, and cites /proto rather than an
+// internal invariant number.
 func (v ProtocolViolation) Explanation() string {
 	if !v.Violated() {
 		return ""
@@ -270,17 +251,10 @@ func (v ProtocolViolation) Explanation() string {
 	return base
 }
 
-// ProtocolViolationEvent is one relay-daemon's protocol violation as
-// observed at the wire boundary, carried to the
-// audit lane so the violation is a durable, queryable event and not only
-// a log line.
-//
-// It carries NO Stdout, Stderr or Truncated field and must never grow
-// one. Every field is Relay-authored or Relay-minted: the ids come from
-// the Task the Relay itself dispatched, and Violation's two fields come
-// from a closed rule vocabulary and the generated wire enum's own name
-// table. That is what makes recording it independent of ADR-0025's
-// read-output retention rule — there is no Node-authored byte in it.
+// ProtocolViolationEvent is one relay-daemon's protocol violation as observed at the wire
+// boundary, carried to the audit lane so it is a durable, queryable event. It carries no Stdout,
+// Stderr or Truncated field and must never grow one: every field is Relay-authored or from a
+// closed vocabulary, which is what keeps recording it outside ADR-0025's read-output rule.
 type ProtocolViolationEvent struct {
 	NodeID        string
 	TaskID        string
@@ -402,16 +376,11 @@ type Action struct {
 	TimeoutSeconds int32
 }
 
-// Requester is the verified Account that asked for a Job, recorded when the
-// Job is created. The zero value means NO requester is recorded: a
-// Job created before the Relay recorded one, or by a caller with no Account.
-// It must never be inferred from anything else (execution.md Cancellation:
-// fail closed).
-//
-// Kind stays a plain string mirroring the accounts.Kind wire values ("human"
-// or "machine", or "" for unknown). This package must not import
-// internal/accounts, for the same reason given on capability.Principal.Kind:
-// an unknown Kind is treated as machine by every consumer.
+// Requester is the verified Account that asked for a Job, recorded when the Job is created. The
+// zero value means no requester is recorded, and it must never be inferred from anything else
+// (execution.md Cancellation: fail closed). Kind mirrors the accounts.Kind wire values ("human",
+// "machine", or "" for unknown) without importing internal/accounts; every consumer treats an
+// unknown Kind as machine.
 type Requester struct {
 	AccountID   string
 	AccountName string
@@ -570,17 +539,10 @@ type PolicyRuleRef struct {
 // IsZero reports whether the daemon reported no rule reference.
 func (r PolicyRuleRef) IsZero() bool { return r == PolicyRuleRef{} }
 
-// Verdict is a connected Node's PolicyVerdict, converted to its proto-free
-// domain mirror (ADR-0011): the daemon's live enforcement engine answered
-// "would Policy allow this", never a Relay-side evaluation (invariant 12).
-// It is returned by Conduit.Query — the proto-free counterpart to Dispatch
-// returning Result — so internal/dispatch.Router can satisfy the extended
-// Conduit without capability importing the wire proto.
-//
-// unknown(offline) is deliberately NOT a Verdict value: a matched-but-
-// disconnected Node never reaches Query at all, so "unknown" is a Relay-side
-// conclusion about connectivity (capability's NodeVerdict), not something
-// the daemon ever answers.
+// Verdict is a connected Node's PolicyVerdict as a proto-free domain mirror (ADR-0011): the
+// daemon's live engine answered, never a Relay-side evaluation (invariant 12). Conduit.Query
+// returns it. unknown(offline) is not a Verdict value: a disconnected Node never reaches Query,
+// so "unknown" is a Relay-side conclusion about connectivity (capability's NodeVerdict).
 type Verdict struct {
 	Allowed      bool
 	DecidingRule string

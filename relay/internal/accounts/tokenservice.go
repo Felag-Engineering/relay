@@ -42,15 +42,10 @@ func NewTokenService(tokens TokenRepository, accts Repository, now func() time.T
 	return &TokenService{tokens: tokens, accounts: accts, now: now}
 }
 
-// Mint issues a new token for accountID and returns the stored record plus the
-// plaintext credential — **the only moment the plaintext exists**. It is never
-// stored, never logged, and cannot be recovered afterwards; an operator who
-// loses it mints another and revokes this one.
-//
-// ttl of 0 means no expiry. A negative ttl is ErrInvalidTTL.
-//
-// Minting for a disabled Account is refused: a credential for an identity that
-// cannot authenticate is a trap that looks like access.
+// Mint issues a new token for accountID and returns the stored record plus the plaintext
+// credential, the only moment the plaintext exists: it is never stored or logged, and an operator
+// who loses it mints another. ttl of 0 means no expiry; a negative ttl is ErrInvalidTTL. Minting
+// for a disabled Account is refused: a credential that cannot authenticate is a trap.
 func (s *TokenService) Mint(ctx context.Context, accountID, name string, ttl time.Duration) (APIToken, Plaintext, error) {
 	if ttl < 0 {
 		return APIToken{}, Plaintext{}, ErrInvalidTTL
@@ -76,15 +71,11 @@ func (s *TokenService) Mint(ctx context.Context, accountID, name string, ttl tim
 	return tok, plaintext, nil
 }
 
-// GenerateToken makes a new API Token for accountID, and its plaintext
-// credential, without storing either and without reading the Account. Mint is
-// the path every surface takes; this is for the one caller that stores the
-// token inside a transaction it opens itself, because the Account it is for is
-// created in that same transaction (the first admin, made by `relay init`).
-// It skips Mint's existence and enabled checks, so its call sites are
-// enumerated by TestGenerateToken_CallSitesAreEnumerated.
-//
-// ttl of 0 means no expiry. A negative ttl is ErrInvalidTTL.
+// GenerateToken makes a new API Token for accountID, and its plaintext credential, without
+// storing either and without reading the Account. Every surface uses Mint; this is for the one
+// caller that stores the token inside the transaction that creates its Account (`relay init`).
+// It skips Mint's existence and enabled checks, so TestGenerateToken_CallSitesAreEnumerated
+// pins its call sites. ttl of 0 means no expiry; a negative ttl is ErrInvalidTTL.
 func GenerateToken(accountID, name string, ttl time.Duration, now time.Time) (APIToken, Plaintext, error) {
 	if ttl < 0 {
 		return APIToken{}, Plaintext{}, ErrInvalidTTL
@@ -119,17 +110,10 @@ func GenerateToken(accountID, name string, ttl time.Duration, now time.Time) (AP
 	return tok, NewPlaintext(TokenPrefix + id + credentialSep + secret), nil
 }
 
-// Verify authenticates a presented credential and returns the Account it
-// authenticates as.
-//
-// Every failure — malformed, unknown id, wrong secret, revoked, expired,
-// missing or disabled Account — returns the same ErrTokenInvalid. The caller
-// cannot tell which, by design (see ErrTokenInvalid).
-//
-// The Account is read fresh on every call rather than captured at mint time,
-// which is what makes "a token inherits role changes of its Account" true by
-// construction: there is no cached copy of the role to go stale, and a
-// disablement takes effect on the very next request.
+// Verify authenticates a presented credential and returns the Account it authenticates as.
+// Every failure returns the same ErrTokenInvalid (see ErrTokenInvalid). The Account is read
+// fresh on every call, so a token inherits its Account's role changes and a disablement takes
+// effect on the very next request.
 func (s *TokenService) Verify(ctx context.Context, credential string) (Account, APIToken, error) {
 	id, secret, ok := splitCredential(credential)
 	if !ok {

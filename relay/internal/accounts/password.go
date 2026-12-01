@@ -15,42 +15,17 @@ import (
 	"golang.org/x/crypto/argon2"
 )
 
-// password.go is the Console's local password credential (spec
-// docs/design/console/12-login.md).
-//
-// # Why the Relay holds password hashes at all
-//
-// ADR-0009 (revised 2026-07-02) accepted this deliberately: local
-// username/password is the BASELINE so a small fleet without an IdP can use
-// the Console, and OIDC is an additional method rather than a replacement.
-// The cost — this process now holds material worth cracking — is paid down
-// here, in the choice of KDF and in the fact that a hash never leaves this
-// package as a loggable value.
-//
-// # Why a separate credential kind from an API Token
-//
-// An API Token (tokens.go) is a high-entropy secret the Relay generated, so a
-// SHA-256 of it is enough: there is no dictionary to run against 256 bits of
-// randomness. A password is human-chosen and low-entropy, so it needs a
-// memory-hard KDF instead. Same table of Accounts, deliberately different
-// storage: using one scheme for both would either waste work on tokens or
-// leave passwords under-protected, and the second mistake is the one that
-// matters.
+// password.go is the Console's local password credential (docs/design/console/12-login.md).
+// Local username/password is the baseline so a fleet without an IdP can use the Console
+// (ADR-0009); the cost, material worth cracking, is paid down here in the KDF choice and in a
+// hash never leaving this package as a loggable value. It is a separate credential kind from an
+// API Token: a token is high-entropy and Relay-generated, so SHA-256 suffices, while a password
+// is human-chosen and low-entropy, so it needs a memory-hard KDF.
 
-// Argon2id parameters. These follow the OWASP Password Storage Cheat Sheet's
-// argon2id recommendation (m=19 MiB, t=2, p=1), which is the configuration
-// chosen to be defensible on a server that is also doing other work.
-//
-// They are compiled-in constants and NOT Relay configuration. Invariant 11
-// keeps the Control API away from Relay config; this goes one further and
-// keeps it away from an operator too, because a KDF cost that any surface can
-// lower is a KDF cost an attacker who reaches that surface has already
-// lowered. Changing these is a code change and a migration question, which is
-// the review this decision deserves.
-//
-// They are also recorded in every encoded hash (see PasswordHash), so raising
-// them later re-verifies existing credentials at their original cost rather
-// than locking every operator out.
+// Argon2id parameters, following the OWASP Password Storage Cheat Sheet (m=19 MiB, t=2, p=1).
+// They are compiled-in constants, not configuration: a KDF cost any surface can lower is one an
+// attacker who reaches that surface has already lowered. Every encoded hash records them (see
+// PasswordHash), so raising them later still verifies existing credentials.
 const (
 	argonMemoryKiB uint32 = 19 * 1024
 	argonTime      uint32 = 2
@@ -63,7 +38,7 @@ const (
 //
 // Above NIST SP 800-63B's floor of 8 because of what this credential reaches:
 // a Console session is the front half of a fleet-execution surface (ADR-0026),
-// and the throttle in front of it (spec 12) deliberately has NO hard lockout,
+// and the throttle in front of it (spec 12) deliberately has no hard lockout,
 // so an attacker gets slow, unlimited attempts. Length is what makes that
 // safe.
 const MinPasswordBytes = 12
@@ -78,7 +53,7 @@ const MinPasswordBytes = 12
 const MaxPasswordBytes = 4096
 
 var (
-	// ErrPasswordTooShort / ErrPasswordTooLong are returned when SETTING a
+	// ErrPasswordTooShort / ErrPasswordTooLong are returned when setting a
 	// password. They are never returned from a login: a failed sign-in has
 	// exactly one error (see Verify), because distinguishing "too short to be
 	// real" from "wrong" is an oracle.
@@ -135,7 +110,7 @@ func (p Password) GoString() string             { return redactedPassword }
 func (p Password) LogValue() slog.Value         { return slog.StringValue(redactedPassword) }
 func (p Password) MarshalJSON() ([]byte, error) { return json.Marshal(redactedPassword) }
 
-// Validate checks a password against the length bounds. Call it when SETTING
+// Validate checks a password against the length bounds. Call it when setting
 // a password; never on the login path.
 func (p Password) Validate() error {
 	switch {
@@ -153,15 +128,9 @@ const redactedHash = "[REDACTED password hash]"
 //
 //	$argon2id$v=19$m=19456,t=2,p=1$<b64 salt>$<b64 key>
 //
-// The parameters travel WITH the hash rather than being read from the
-// constants above at verification time. That is what makes raising the cost a
-// safe change: an old credential still verifies at the cost it was created
-// with, and can be re-hashed at the new one on the next successful sign-in,
-// instead of every operator being locked out by a constant edit.
-//
-// It redacts under every stringifying interface for the same reason Password
-// does. A hash is not a credential, but it IS the input to an offline attack,
-// and an audit trail or a crash dump is a poor place to publish one.
+// The parameters travel with the hash, so raising the cost never locks out an old credential.
+// It redacts under every stringifying interface, as Password does: a hash is not a credential,
+// but it is the input to an offline attack.
 type PasswordHash struct{ encoded string }
 
 // Encoded returns the PHC string for storage. Named so that the store's write
@@ -196,7 +165,7 @@ func HashPassword(p Password) (PasswordHash, error) {
 // ParsePasswordHash reads a stored PHC string back into a PasswordHash,
 // rejecting anything it cannot verify against.
 //
-// The parse happens on the READ path, not lazily inside Verify, so that a
+// The parse happens on the read path, not lazily inside Verify, so that a
 // corrupt or truncated row surfaces as ErrPasswordHashMalformed — an error the
 // login handler turns into a refusal — rather than as a silent `false` that
 // looks exactly like a wrong password to whoever is reading the audit trail.
@@ -228,17 +197,11 @@ func (h PasswordHash) Verify(p Password) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// VerifyNothing performs one full argon2id derivation and discards it.
-//
-// This is the no-user-enumeration control (spec 12: "a wrong username and a
-// wrong password produce the same message and the same response time"). A
-// login for an unknown Account, or for one with no local password, must still
-// pay for a KDF run — otherwise the response time alone tells an attacker
-// which usernames exist, and no amount of identical error text hides it.
-//
-// The dummy verifier is derived once from random material at first use, and
-// [WarmPasswordVerifier] exists so that "first use" is process startup rather
-// than the first unknown username — which would itself be a timing signal.
+// VerifyNothing performs one full argon2id derivation and discards it: the no-user-enumeration
+// control (spec 12). A login for an unknown Account, or one with no local password, must still
+// pay for a KDF run, or the response time alone tells an attacker which usernames exist. The
+// dummy verifier is derived once from random material; [WarmPasswordVerifier] makes that happen
+// at startup rather than on the first unknown username, which would itself be a timing signal.
 func VerifyNothing(p Password) {
 	_ = dummyHash().Verify(p)
 }
@@ -261,7 +224,7 @@ var dummyHash = sync.OnceValue(func() PasswordHash {
 })
 
 // WarmPasswordVerifier precomputes the dummy verifier. Call it at startup: it
-// costs one argon2id derivation and it is what keeps the FIRST unknown-username
+// costs one argon2id derivation and it is what keeps the first unknown-username
 // login from being measurably slower than the rest.
 func WarmPasswordVerifier() { _ = dummyHash() }
 
@@ -328,36 +291,20 @@ func decodeArgon2id(encoded string) (argonParams, []byte, []byte, error) {
 	return params, salt, key, nil
 }
 
-// PasswordRepository persists local password credentials, keyed by Account ID.
-//
-// Deliberately a separate seam from [Repository] rather than a field on
-// Account. Two reasons, both about blast radius:
-//
-//   - Account values are read on every authenticated request and rendered by
-//     three surfaces. A hash that rode along on the struct would eventually be
-//     serialised into an API response or a Console template by someone adding
-//     a field list, and nothing in the type system would stop them. A hash you
-//     have to ask a different repository for is a hash you cannot leak by
-//     accident.
-//   - The set of components that may READ a hash is exactly one (the Console's
-//     login service). Keeping it off Repository means every other holder of an
-//     accounts.Repository — the Control API, the authenticator, the token
-//     service — structurally cannot reach it.
+// PasswordRepository persists local password credentials, keyed by Account ID. It is a separate
+// seam from [Repository], not a field on Account, to bound the blast radius: Account values are
+// read on every request and rendered by every surface, so a hash on the struct would eventually
+// be serialised into a response. Exactly one component, the Console's login service, may read a
+// hash; every other holder of an accounts.Repository structurally cannot reach it.
 type PasswordRepository interface {
 	// SetPassword stores h as accountID's local password, replacing any
 	// existing one. Returns ErrNotFound if the Account does not exist.
 	SetPassword(ctx context.Context, accountID string, h PasswordHash) error
 
-	// GetPassword returns accountID's stored password, or ErrNoPassword if
-	// the Account has none (a machine Account, or an OIDC-only human).
-	//
-	// It returns the temporary state with the hash, never the hash alone: a
-	// reader that got only the hash could accept an expired temporary
-	// password.
-	//
-	// ErrNoPassword and ErrNotFound are distinct here, at the repository — and
-	// the login path collapses them into one indistinguishable refusal, which
-	// is where that decision belongs.
+	// GetPassword returns accountID's stored password, or ErrNoPassword if the Account has none (a
+	// machine Account, or an OIDC-only human). It returns the temporary state with the hash, never
+	// the hash alone, so no reader can accept an expired temporary password. ErrNoPassword and
+	// ErrNotFound stay distinct here; the login path collapses them into one refusal.
 	GetPassword(ctx context.Context, accountID string) (StoredPassword, error)
 
 	// ClearPassword removes accountID's local password. Removing a credential

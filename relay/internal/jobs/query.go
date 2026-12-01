@@ -43,10 +43,8 @@ const (
 // JobQuery is the Job list's filter. Every non-zero field ANDs; the zero
 // value matches every Job.
 type JobQuery struct {
-	// JobID restricts to one Job. It is what lets a Job-detail screen read
-	// the whole per-outcome tally as ONE aggregate row without
-	// materialising a single Task — the property that makes that screen
-	// bounded at 10,000 Nodes rather than merely paginated.
+	// JobID restricts to one Job. It lets a Job-detail screen read the whole per-outcome tally as
+	// one aggregate row without materialising a Task, which keeps that screen bounded at 10,000 Nodes.
 	JobID string
 
 	// State restricts to JobStateRunning or JobStateComplete. nil means
@@ -66,12 +64,10 @@ type JobQuery struct {
 	// RiskClass restricts to this RiskClass. nil means either.
 	RiskClass *RiskClass
 
-	// OnBehalfOf restricts to Jobs whose dispatch carried this ASSERTED
-	// on-behalf-of value. Joined from the audit trail, and matched EXACTLY —
-	// never a prefix and never a LIKE, mirroring audit.Query.OnBehalfOf. The
-	// asserted lane is caller-claimed and nothing checked it; a fuzzy match
-	// over it would let one AI-agent's claim answer a question asked about
-	// another's.
+	// OnBehalfOf restricts to Jobs whose dispatch carried this asserted on-behalf-of value, joined
+	// from the audit trail and matched exactly, never by prefix or LIKE (as audit.Query.OnBehalfOf):
+	// the asserted lane is caller-claimed, and a fuzzy match would let one AI-agent's claim answer a
+	// question asked about another's.
 	OnBehalfOf string
 
 	// Since and Until bound CreatedAt, half-open [Since, Until). The zero
@@ -98,37 +94,21 @@ type JobSummary struct {
 	OperationName string
 	RiskClass     RiskClass
 
-	// Requester, RequesterAccountID and RequesterKind come from the Job row.
-	// They are present from the moment the Job exists (in-flight Jobs
-	// included), empty for a Job with no recorded requester (legacy), and
-	// never filled from the trail.
-	//
-	// Selector is still audit-joined (the dispatch record the Job engine
-	// wrote when it ran): a Job whose audit row has not been written yet —
-	// an in-flight Job the Job engine is still inside disp.run for — still
-	// appears, with Selector empty: the store's implementation LEFT JOINs so
-	// a Job is never hidden by a race with its own audit write.
+	// Requester, RequesterAccountID and RequesterKind come from the Job row: present from the
+	// moment the Job exists, empty for a Job with no recorded requester, never filled from the trail.
+	// Selector is audit-joined, and the store LEFT JOINs so an in-flight Job whose audit row is not
+	// written yet still appears, with Selector empty.
 	Selector           string
 	Requester          string
 	RequesterAccountID string
 	RequesterKind      string
 
-	// OnBehalfOf, ApprovalID, GrantID, Args and RawExecArgv join from the
-	// SAME per-Job audit aggregate Selector above joins from, and are empty
-	// for an in-flight Job for the same LEFT-JOIN reason.
-	//
-	// They are exact, not a sample. Every dispatch record within one Job is
-	// written from ONE base record — the fan-out loop that writes a record
-	// per Node result mutates only the Node, the outcome and the captured
-	// output (internal/auditsink) — so MIN() over the Job's dispatch rows
-	// returns the single value they all carry. That rests on the same
-	// assumption the three fields above already make: one dispatch Record
-	// call per Job ID.
-	//
-	// There is NO Stdout, Stderr or Truncated field here, and there never
-	// will be. A Job list must not become a path to captured output
-	// (ADR-0025); the SELECT behind this struct names no BLOB column, so
-	// there is nothing here to redact.
+	// OnBehalfOf, ApprovalID, GrantID, Args and RawExecArgv join from the same per-Job audit
+	// aggregate as Selector, and are empty for an in-flight Job for the same reason. They are exact:
+	// every dispatch record of one Job is written from one base record, so MIN() returns the one
+	// value they all carry.
+	// There is no Stdout, Stderr or Truncated field here, and there never will be: a Job list must
+	// not become a path to captured output (ADR-0025).
 	OnBehalfOf  string
 	ApprovalID  string
 	GrantID     string
@@ -192,26 +172,12 @@ type TaskQuery struct {
 }
 
 // TaskSummary is one row of a Job's Task list.
-//
-// Stdout, Stderr, and RiskClass ARE present here, unlike audit.Row: job
-// detail clusters Tasks by identical output and renders the deny rule
-// verbatim, which needs the captured bytes for mutate-class Tasks, and the
-// tasks table already stores them (store/tasks.go). RiskClass is what lets a
-// caller one layer up (capability.QueryTasks) strip output for read-class
-// Tasks exactly as auditsink.go:219 already does for the audit trail — see
-// that method's doc comment for the decision this makes deliberately
-// reversible.
-//
-// Truncated is deliberately ABSENT. The tasks table has no truncated column
-// and jobs.Task carries none either — only audit.Record and jobs.Result do,
-// and neither is available to a plain SELECT over tasks. Backfilling it here
-// would mean either a write-path migration (out of scope for an index-only
-// change) or a LEFT JOIN to the audit table for one flag, which would
-// contradict this query's own reason for reading tasks instead of audit in
-// the first place: an in-flight Job has no audit row yet (see JobSummary's
-// Selector/Requester doc comment), and Task state must never depend on
-// whether the trail has caught up. Job detail keeps an audit-trail fallback
-// for this one signal.
+// Stdout, Stderr and RiskClass are present here, unlike audit.Row: Job detail clusters Tasks by
+// identical output and renders the deny rule verbatim. RiskClass is what lets
+// capability.QueryTasks strip output for read-class Tasks as the audit sink does; see that
+// method's doc. Truncated is absent: the tasks table has no such column, and joining audit for
+// it would make Task state depend on whether the trail has caught up. Job detail keeps an
+// audit-trail fallback for that one signal.
 type TaskSummary struct {
 	TaskID   string
 	NodeID   string
@@ -230,7 +196,7 @@ type TaskSummary struct {
 
 // TaskPage is one page of TaskSummary rows, cursor-paginated by ascending
 // task_id. Task IDs are random (capability.defaultID), not time-ordered, so
-// this is NOT creation order — it is a fixed, total, gap-free order over a
+// this is not creation order — it is a fixed, total, gap-free order over a
 // set that is written once and never reordered, which is all keyset
 // pagination needs for stability under concurrent reads.
 type TaskPage struct {
