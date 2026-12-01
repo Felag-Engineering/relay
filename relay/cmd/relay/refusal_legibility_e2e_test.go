@@ -11,7 +11,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"os"
 	"testing"
@@ -79,17 +78,11 @@ func TestRefusalLegibilityE2E_NodePolicyDenyExplainsItself(t *testing.T) {
 
 	resp := controlAPIRequest(t, f.clientFor(f.relay.Credential), http.MethodPost,
 		f.relay.ControlBase+"/api/v1/operations", f.relay.Credential, deniedOperationArgs)
-	defer resp.Body.Close() //nolint:errcheck
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("API status = %d, want 200", resp.StatusCode)
-	}
 	var apiOut struct {
 		JobStatus string              `json:"job_status"`
 		Results   []mcp.PerNodeResult `json:"results"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiOut); err != nil {
-		t.Fatalf("decode API body: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &apiOut)
 	if apiOut.JobStatus != "complete" {
 		t.Fatalf("API job_status = %q, want complete (the call waited for the Node's refusal)", apiOut.JobStatus)
 	}

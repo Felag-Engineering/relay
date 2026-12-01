@@ -28,14 +28,8 @@ func withConsole() FixtureOption {
 func parkRestart(t *testing.T, f *relayFixture, requester string) parkedBody {
 	t.Helper()
 	resp := restartMutate(t, f, requester)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("park status = %d, want 202", resp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(resp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, resp, http.StatusAccepted, &parked)
 	return parked
 }
 
@@ -44,14 +38,8 @@ func getApproval(t *testing.T, f *relayFixture, credential, requestID string) ap
 	t.Helper()
 	resp := controlAPIRequest(t, f.ClientFor(credential), http.MethodGet,
 		f.ControlBase+"/api/v1/approvals/"+requestID, credential, nil)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET approval status = %d, want 200", resp.StatusCode)
-	}
 	var got approvalBody
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
-		t.Fatalf("decode approval: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &got)
 	return got
 }
 
@@ -61,14 +49,8 @@ func decideOnAPI(t *testing.T, f *relayFixture, credential string, parked parked
 	resp := controlAPIRequest(t, f.ClientFor(credential), http.MethodPost,
 		f.ControlBase+parked.DecisionPath, credential,
 		map[string]any{"approve": true, "plan_hash": parked.PlanHash})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("decision status = %d, want 200", resp.StatusCode)
-	}
 	var got approvalBody
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
-		t.Fatalf("decode decision: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &got)
 	return got
 }
 
@@ -79,10 +61,6 @@ func decideOnAPI(t *testing.T, f *relayFixture, credential string, parked parked
 func assertRestartRuns(t *testing.T, f *relayFixture, requester string) {
 	t.Helper()
 	resp := restartMutateWaiting(t, f, requester, 30)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("re-drive status = %d, want 200 after approval", resp.StatusCode)
-	}
 	var ran struct {
 		JobID     string `json:"job_id"`
 		JobStatus string `json:"job_status"`
@@ -91,9 +69,7 @@ func assertRestartRuns(t *testing.T, f *relayFixture, requester string) {
 			Outcome string `json:"outcome"`
 		} `json:"results"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&ran); err != nil {
-		t.Fatalf("decode run: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &ran)
 	if ran.JobID == "" {
 		t.Fatal("no job_id after approval; the approved Plan must actually dispatch")
 	}
@@ -203,16 +179,10 @@ func TestApprovalCallout_OneDecisionEndsTheRequest(t *testing.T) {
 	second := controlAPIRequest(t, f.ClientFor(erinToken), http.MethodPost,
 		f.ControlBase+parked.DecisionPath, erinToken,
 		map[string]any{"approve": false, "plan_hash": parked.PlanHash})
-	defer second.Body.Close()
-	if second.StatusCode != http.StatusConflict {
-		t.Fatalf("second decision status = %d, want 409 not pending", second.StatusCode)
-	}
 	var problem struct {
 		Title string `json:"title"`
 	}
-	if err := json.NewDecoder(second.Body).Decode(&problem); err != nil {
-		t.Fatalf("decode problem: %v", err)
-	}
+	requireJSON(t, second, http.StatusConflict, &problem)
 	if problem.Title != "approval request is not pending" {
 		t.Errorf("second decision problem = %q, want the not-pending title", problem.Title)
 	}

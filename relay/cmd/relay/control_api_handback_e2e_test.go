@@ -211,29 +211,33 @@ func decodeBody(t *testing.T, resp *http.Response, out any) {
 	}
 }
 
+// requireJSON fails unless resp has the wanted status, then decodes its JSON body into out
+// and closes it. A wrong status fails with the body, so the server's refusal is in the
+// failure rather than a bare status code.
+func requireJSON(t *testing.T, resp *http.Response, status int, out any) {
+	t.Helper()
+	if resp.StatusCode != status {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("%s %s: status = %d, want %d; body %s",
+			resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, status, raw)
+	}
+	decodeBody(t, resp, out)
+}
+
 // requireDispatch decodes a 200 dispatch response.
 func requireDispatch(t *testing.T, resp *http.Response) dispatchBody {
 	t.Helper()
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		t.Fatalf("status = %d, want 200; body %s", resp.StatusCode, raw)
-	}
 	var out dispatchBody
-	decodeBody(t, resp, &out)
+	requireJSON(t, resp, http.StatusOK, &out)
 	return out
 }
 
 // requireProblem decodes a problem response with the wanted status.
 func requireProblem(t *testing.T, resp *http.Response, status int) problemBody {
 	t.Helper()
-	if resp.StatusCode != status {
-		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		t.Fatalf("status = %d, want %d; body %s", resp.StatusCode, status, raw)
-	}
 	var out problemBody
-	decodeBody(t, resp, &out)
+	requireJSON(t, resp, status, &out)
 	return out
 }
 
@@ -370,11 +374,8 @@ func TestControlAPI_TheFirstReDriveAfterAnApprovalWaitsAndASecondReAttachesAtOnc
 	approver := mintAccount(t, f, "ana", accounts.KindHuman, accounts.RoleOperator)
 
 	park := postDispatch(context.Background(), t, f.ClientFor(""), operationsURL(f), f.Credential, restartBody(node.selector(), 0), "")
-	if park.StatusCode != http.StatusAccepted {
-		t.Fatalf("park status = %d, want 202", park.StatusCode)
-	}
 	var parked parkedBody
-	decodeBody(t, park, &parked)
+	requireJSON(t, park, http.StatusAccepted, &parked)
 
 	decide := controlAPIRequest(t, f.ClientFor(approver), http.MethodPost, f.ControlBase+parked.DecisionPath, approver,
 		map[string]any{"approve": true, "plan_hash": parked.PlanHash, "reason": "change ticket"})
@@ -569,15 +570,11 @@ func TestControlAPI_APreflightWithAKeyClaimsNothing(t *testing.T) {
 
 	plan := postDispatch(context.Background(), t, f.ClientFor(""), operationsURL(f), f.Credential,
 		map[string]any{"selector": e2eFleetSelector, "operation": "system.facts", "plan": true}, "k-plan")
-	if plan.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(plan.Body)
-		t.Fatalf("plan status = %d, want 200; body %s", plan.StatusCode, raw)
-	}
 	var planOut struct {
 		JobID    string            `json:"job_id"`
 		Verdicts []json.RawMessage `json:"verdicts"`
 	}
-	decodeBody(t, plan, &planOut)
+	requireJSON(t, plan, http.StatusOK, &planOut)
 	if planOut.JobID != "" || len(planOut.Verdicts) != 1 {
 		t.Fatalf("plan = %+v, want one verdict and no Job", planOut)
 	}

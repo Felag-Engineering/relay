@@ -75,14 +75,8 @@ func TestApprovalRelease_ReDriveOnAnySurfaceReAttaches(t *testing.T) {
 
 	// 1. Park via the Control API.
 	parkResp := restartMutate(t, f, requester)
-	defer parkResp.Body.Close()
-	if parkResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("park status = %d, want 202", parkResp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(parkResp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, parkResp, http.StatusAccepted, &parked)
 
 	// 2. The approver decides on the authenticated decision endpoint.
 	decideResp := controlAPIRequest(t, f.ClientFor(approver), http.MethodPost,
@@ -97,16 +91,10 @@ func TestApprovalRelease_ReDriveOnAnySurfaceReAttaches(t *testing.T) {
 	//    dispatch, claiming the release and minting Job J. It waits, so the
 	//    dispatch record exists when it returns.
 	firstRun := restartMutateWaiting(t, f, requester, 30)
-	defer firstRun.Body.Close()
-	if firstRun.StatusCode != http.StatusOK {
-		t.Fatalf("first re-drive status = %d, want 200", firstRun.StatusCode)
-	}
 	var ran struct {
 		JobID string `json:"job_id"`
 	}
-	if err := json.NewDecoder(firstRun.Body).Decode(&ran); err != nil {
-		t.Fatalf("decode first re-drive: %v", err)
-	}
+	requireJSON(t, firstRun, http.StatusOK, &ran)
 	if ran.JobID == "" {
 		t.Fatal("no job_id after approval; the approved Plan must actually dispatch")
 	}
@@ -114,17 +102,11 @@ func TestApprovalRelease_ReDriveOnAnySurfaceReAttaches(t *testing.T) {
 
 	// 4a. A second re-drive via the Control API re-attaches to the SAME Job.
 	secondRun := restartMutate(t, f, requester)
-	defer secondRun.Body.Close()
-	if secondRun.StatusCode != http.StatusOK {
-		t.Fatalf("second re-drive status = %d, want 200", secondRun.StatusCode)
-	}
 	var ran2 struct {
 		JobID      string `json:"job_id"`
 		Reattached bool   `json:"reattached"`
 	}
-	if err := json.NewDecoder(secondRun.Body).Decode(&ran2); err != nil {
-		t.Fatalf("decode second re-drive: %v", err)
-	}
+	requireJSON(t, secondRun, http.StatusOK, &ran2)
 	if ran2.JobID != jobJ || !ran2.Reattached {
 		t.Fatalf("second re-drive = %+v, want the released %q, re-attached", ran2, jobJ)
 	}
@@ -176,14 +158,8 @@ func TestApprovalRelease_DifferentAccountReAttachesAndRunsNothing(t *testing.T) 
 	bystander := mintAccount(t, f, "bo", accounts.KindHuman, accounts.RoleOperator)
 
 	parkResp := restartMutate(t, f, requester)
-	defer parkResp.Body.Close()
-	if parkResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("park status = %d, want 202", parkResp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(parkResp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, parkResp, http.StatusAccepted, &parked)
 
 	decideResp := controlAPIRequest(t, f.ClientFor(approver), http.MethodPost,
 		f.ControlBase+parked.DecisionPath, approver,
@@ -194,16 +170,10 @@ func TestApprovalRelease_DifferentAccountReAttachesAndRunsNothing(t *testing.T) 
 	}
 
 	firstRun := restartMutateWaiting(t, f, requester, 30)
-	defer firstRun.Body.Close()
-	if firstRun.StatusCode != http.StatusOK {
-		t.Fatalf("first re-drive status = %d, want 200", firstRun.StatusCode)
-	}
 	var ran struct {
 		JobID string `json:"job_id"`
 	}
-	if err := json.NewDecoder(firstRun.Body).Decode(&ran); err != nil {
-		t.Fatalf("decode first re-drive: %v", err)
-	}
+	requireJSON(t, firstRun, http.StatusOK, &ran)
 	jobJ := ran.JobID
 	if jobJ == "" {
 		t.Fatal("no job_id after approval")
@@ -213,17 +183,11 @@ func TestApprovalRelease_DifferentAccountReAttachesAndRunsNothing(t *testing.T) 
 	// IDENTICAL plan and gets the released Job back rather than a fresh
 	// dispatch.
 	bystanderRun := restartMutate(t, f, bystander)
-	defer bystanderRun.Body.Close()
-	if bystanderRun.StatusCode != http.StatusOK {
-		t.Fatalf("bystander re-drive status = %d, want 200", bystanderRun.StatusCode)
-	}
 	var ran2 struct {
 		JobID      string `json:"job_id"`
 		Reattached bool   `json:"reattached"`
 	}
-	if err := json.NewDecoder(bystanderRun.Body).Decode(&ran2); err != nil {
-		t.Fatalf("decode bystander re-drive: %v", err)
-	}
+	requireJSON(t, bystanderRun, http.StatusOK, &ran2)
 	if ran2.JobID != jobJ || !ran2.Reattached {
 		t.Fatalf("bystander re-drive = %+v, want the released %q, re-attached", ran2, jobJ)
 	}

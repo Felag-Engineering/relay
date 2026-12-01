@@ -305,16 +305,10 @@ func TestCertExpiringWindow_IsOneValueAcrossSurfaces(t *testing.T) {
 	// Selector resolution through (the ReadLane's, readlane_registry.go).
 	resp := controlAPIRequest(t, f.Client(), http.MethodPost, f.ControlBase+"/api/v1/operations",
 		f.Credential, map[string]any{"operation": "system.facts", "selector": "state:cert-expiring", "plan": true})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("plan status = %d, want 200", resp.StatusCode)
-	}
 	var plan struct {
 		Matched int `json:"matched"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&plan); err != nil {
-		t.Fatalf("decode plan: %v", err)
-	}
+	requireJSON(t, resp, http.StatusOK, &plan)
 	if plan.Matched != 1 {
 		t.Fatalf("state:cert-expiring matched %d Nodes through the Control API, want 1 — the capability layer's window disagrees with newServer's", plan.Matched)
 	}

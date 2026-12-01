@@ -4,7 +4,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -63,17 +62,7 @@ func TestControlAPI_CallShapeRefusalRendersIdenticallyOnBothSurfaces(t *testing.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := controlAPIRequest(t, client, http.MethodPost, f.ControlBase+tc.route, f.Credential, tc.body)
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("Control API status = %d, want 400", resp.StatusCode)
-			}
-			var problem struct {
-				Title  string `json:"title"`
-				Detail string `json:"detail"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
-				t.Fatalf("decode problem: %v", err)
-			}
+			problem := requireProblem(t, resp, http.StatusBadRequest)
 			if problem.Title != "invalid operation request" {
 				t.Errorf("title = %q, want %q", problem.Title, "invalid operation request")
 			}
@@ -141,17 +130,7 @@ func TestControlAPI_TimeoutAboveTheCeilingRendersIdenticallyOnBothSurfaces(t *te
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := controlAPIRequest(t, client, http.MethodPost, f.ControlBase+tc.route, f.Credential, tc.body)
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("Control API status = %d, want 400", resp.StatusCode)
-			}
-			var problem struct {
-				Title  string `json:"title"`
-				Detail string `json:"detail"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {
-				t.Fatalf("decode problem: %v", err)
-			}
+			problem := requireProblem(t, resp, http.StatusBadRequest)
 			if problem.Title != "invalid timeout_seconds" {
 				t.Errorf("title = %q, want %q", problem.Title, "invalid timeout_seconds")
 			}

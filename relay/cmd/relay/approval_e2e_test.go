@@ -158,14 +158,8 @@ func TestApprovalCallout_ParkDecideRun(t *testing.T) {
 
 	// 1. The dispatch parks. Nothing ran.
 	parkResp := restartMutate(t, f, requester)
-	defer parkResp.Body.Close()
-	if parkResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202 — a park is not a failure and not a completion", parkResp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(parkResp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, parkResp, http.StatusAccepted, &parked)
 	if parked.Status != "pending_approval" || parked.RequestID == "" || parked.PlanHash == "" {
 		t.Fatalf("park body = %+v, want a decidable request", parked)
 	}
@@ -200,14 +194,8 @@ func TestApprovalCallout_ParkDecideRun(t *testing.T) {
 	decideResp := controlAPIRequest(t, f.ClientFor(approver), http.MethodPost,
 		f.ControlBase+parked.DecisionPath, approver,
 		map[string]any{"approve": true, "plan_hash": parked.PlanHash, "reason": "change ticket OPS-91"})
-	defer decideResp.Body.Close()
-	if decideResp.StatusCode != http.StatusOK {
-		t.Fatalf("decision status = %d, want 200", decideResp.StatusCode)
-	}
 	var decided approvalBody
-	if err := json.NewDecoder(decideResp.Body).Decode(&decided); err != nil {
-		t.Fatalf("decode decision: %v", err)
-	}
+	requireJSON(t, decideResp, http.StatusOK, &decided)
 	if decided.State != "approved" {
 		t.Fatalf("state = %q, want approved", decided.State)
 	}
@@ -224,10 +212,6 @@ func TestApprovalCallout_ParkDecideRun(t *testing.T) {
 	//    re-drive waits for the Job, so its dispatch record exists when step 6
 	//    reads the trail.
 	runResp := restartMutateWaiting(t, f, requester, 30)
-	defer runResp.Body.Close()
-	if runResp.StatusCode != http.StatusOK {
-		t.Fatalf("re-drive status = %d, want 200 after approval", runResp.StatusCode)
-	}
 	var ran struct {
 		JobID     string `json:"job_id"`
 		JobStatus string `json:"job_status"`
@@ -236,9 +220,7 @@ func TestApprovalCallout_ParkDecideRun(t *testing.T) {
 			Outcome string `json:"outcome"`
 		} `json:"results"`
 	}
-	if err := json.NewDecoder(runResp.Body).Decode(&ran); err != nil {
-		t.Fatalf("decode run: %v", err)
-	}
+	requireJSON(t, runResp, http.StatusOK, &ran)
 	if ran.JobID == "" {
 		t.Fatal("no job_id after approval; the approved Plan must actually dispatch")
 	}
@@ -296,14 +278,8 @@ ttl = "1h"
 	machine := mintAccount(t, f, "gleipnir-prod", accounts.KindMachine, accounts.RoleAdmin)
 
 	parkResp := restartMutate(t, f, machine)
-	defer parkResp.Body.Close()
-	if parkResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202", parkResp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(parkResp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, parkResp, http.StatusAccepted, &parked)
 
 	selfResp := controlAPIRequest(t, f.ClientFor(machine), http.MethodPost,
 		f.ControlBase+parked.DecisionPath, machine,
@@ -337,14 +313,8 @@ ttl = "1h"
 	// The founding admin (admin role) parks a Raw Exec.
 	parkResp := controlAPIRequest(t, f.Client(), http.MethodPost, f.ControlBase+"/api/v1/raw-exec",
 		f.Credential, map[string]any{"selector": e2eFleetSelector, "argv": []string{"/bin/echo", "hi"}})
-	defer parkResp.Body.Close()
-	if parkResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202; body decode follows", parkResp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(parkResp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, parkResp, http.StatusAccepted, &parked)
 
 	resp := controlAPIRequest(t, f.ClientFor(operator), http.MethodPost,
 		f.ControlBase+parked.DecisionPath, operator,
@@ -392,14 +362,8 @@ func TestApprovalWebhook_AParkNotifiesTheConfiguredEndpoint(t *testing.T) {
 	}))
 
 	parkResp := restartMutate(t, f, f.Credential)
-	defer parkResp.Body.Close()
-	if parkResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202", parkResp.StatusCode)
-	}
 	var parked parkedBody
-	if err := json.NewDecoder(parkResp.Body).Decode(&parked); err != nil {
-		t.Fatalf("decode park: %v", err)
-	}
+	requireJSON(t, parkResp, http.StatusAccepted, &parked)
 
 	select {
 	case b := <-bodies:
