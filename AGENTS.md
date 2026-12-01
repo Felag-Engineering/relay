@@ -223,26 +223,14 @@ step-by-step. The rules no session may skip:
 
 ## Code comments
 
-A comment says what the code cannot, and briefly: the contract a caller relies on, what must
-never happen here, a hazard not visible from the line it guards. Cite the spec claim or the
-invariant, an ADR only where the trade-off itself is the reason, and where none holds the
-reason, state it in a sentence. Present tense, plain case: capitals are not enforcement.
-
-Every other fact has a home that is not a comment:
-
-- **Reasoning that needs a paragraph** belongs in the capability spec or an ADR; the comment
-  cites it. A comment block is at most 8 lines, a package or module doc at most 20.
-- **A "must never"** belongs in a test or a structural guard wherever one can hold it; the
-  comment names the test. A rule only a comment states is a rule nothing enforces.
-- **History and review answers** (what the code used to do, why a finding was declined) belong
-  in the commit message and the PR. Answer a review with code, a test or a PR reply.
-- **A known gap or follow-up** belongs in an issue, never only in a comment.
-- **Lists of call sites, seams or files elsewhere** rot; name the one thing a reader must check.
-
-No issue or PR numbers in shipped code (a test may cite the issue it regresses), no `line N`
-references, no paths to files that do not exist. Match this section, not a denser neighbour.
-`make lint-comments` enforces the length, issue-number, line-reference and path rules on
-shipped Go and Rust; it cannot make a short comment useful.
+A comment says, briefly, what the code cannot: the contract, what must never happen, a hazard
+not visible from the line. Cite the spec claim or invariant (an ADR only where the trade-off is
+the reason); where none holds the reason, state it in a sentence. Present tense, plain case. Every
+other fact lives elsewhere: reasoning in the spec or an ADR, a "must never" in a test the comment
+names, history and review answers in the commit and PR, a known gap in an issue. No lists of call
+sites elsewhere, no issue or PR numbers in shipped code (a test may cite the issue it regresses),
+no `line N`, no dead paths. Match this section, not a denser neighbour. `make lint-comments`
+enforces at most 8 lines a block (20 for a package doc) and those reference rules.
 
 ## Routines & merge authority
 
