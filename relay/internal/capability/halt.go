@@ -21,21 +21,12 @@ func haltsJob(class jobs.RiskClass, o jobs.Outcome) bool {
 	return jobs.HaltsJob(class, o)
 }
 
-// halt stops jobID sending on task's outcome o: it closes the gate, so no
-// Pending Task of the Job is MarkDispatched from then on, and records the halt
-// on the Job. dispatchErr is what dispatchOne returned beside o; it tells a
-// recorded resolution from the engine's report of a send or execution that did
-// not complete.
-//
-// dispatchOne has usually closed the gate already, provisionally, on the
-// Conduit's answer and before anything was persisted; halt then settles that
-// halt and records it. A path that could not close it earlier closes it here,
-// BEFORE any store read or write, so no Task is admitted while the outcome is
-// read or the halt recorded. If the record cannot be written, the in-memory
-// halt still governs the Job (fail closed): the Job row then carries no halt
-// while the Tasks it left unsent carry the reason, and the halt is still
-// audited from the gate. A panic here is handled the same way, and never ends
-// the process. A halt only ever moves a Task that was never sent (invariant 4).
+// halt stops jobID sending on task's outcome o: it closes the gate (if dispatchOne has not
+// already, provisionally) before any store access, then records the halt on the Job.
+// dispatchErr tells a recorded resolution from a send that did not complete. If the record
+// cannot be written, or this panics, the in-memory halt still governs the Job (fail closed)
+// and is audited from the gate. A halt only ever moves a Task that was never sent
+// (invariant 4).
 func (e *jobEngine) halt(ctx context.Context, jobID string, gate *jobGate, task jobs.Task, o jobs.Outcome, dispatchErr error) (err error) {
 	h := jobs.Halt{TaskID: task.ID, NodeID: task.NodeID, Outcome: o, At: e.now()}
 	defer func() {

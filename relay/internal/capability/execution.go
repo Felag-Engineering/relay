@@ -1,68 +1,20 @@
-// At-most-once execution across a Relay restart (ADR-0004) — design note.
+// At-most-once execution across a Relay restart (invariant 4; docs/specs/execution.md EX-26
+// to EX-33, EX-37). The order the Job engine keeps:
 //
-// This is the "written down, not just asserted" discipline this project
-// requires for the Job engine:
-//
-//   - IDs are generated before persistence (jobEngine.newID, an idGen seam
-//     over crypto/rand). A Task ID is therefore never generated twice: it
-//     exists exactly once, the moment it is minted, and is immediately
-//     written to the store.
-//   - The order is persist-then-dispatch: every Task for a Job and the Job's
-//     dispatch_intent audit record commit in ONE transaction
-//     (IntentRecorder) BEFORE any Task is dispatched. A failed commit leaves
-//     no Task, so there is nothing to dispatch or reconcile, and no retry path
-//     exists. A crash between "generate Job/Tasks" and "start dispatching"
-//     leaves only Pending rows — never a Task that was sent but never
-//     recorded.
-//   - Dispatch itself is persist-then-send: a Task is MarkDispatched in the
-//     store BEFORE jobEngine calls Conduit.Dispatch. A crash after
-//     MarkDispatched but before (or during) the send/result leaves the Task
-//     Dispatched with no Result — exactly TaskRepository.InFlight()'s
-//     definition.
-//   - Dispatch is concurrent (bounded per Job, by the settings source's DispatchConcurrency),
-//     but persist-then-dispatch and persist-then-send still hold per Task:
-//     every Task is Pending before any dispatch goroutine starts, and each
-//     goroutine does MarkDispatched before Conduit.Dispatch.
-//   - Cancel and halt are re-checked by the Conduit immediately before each
-//     wire write, through jobs.WithSendGuard. The guard commits the withhold
-//     itself (MarkCancelledBeforeSend, or MarkHaltedBeforeSend for a halt:
-//     Dispatched -> Resolved/Cancelled, DispatchedAt cleared), inside the
-//     Router's per-Task critical section, so a Reconciler resend of the same
-//     Task is ordered against it: it either already sent (and the worker then
-//     sends too, resolving truthfully) or reads Resolved and sends nothing. A
-//     cancel wins over a halt. What remains is cancel's best-effort residual
-//     under ADR-0013: a Task already inside the Tunnel write, and a Task a
-//     Reconciler sent whose Dispatch finished before the worker reached its
-//     guard (see dispatch/reconcile.go).
-//   - On restart, the Relay reconciles via TaskRepository.InFlight(): those
-//     Tasks may be safely re-sent-for-result because the relay-daemon dedups
-//     Task execution by Task ID (ADR-0004) — resend is safe ONLY because of
-//     that dedup, never because the Relay trusts its own retry to be novel.
-//   - Pending survivors (a crash before dispatch reached them) were never
-//     sent and are NOT auto-run — there is no store-and-forward (ADR-0004);
-//     resuming a stalled Job is the caller's re-target decision, not an
-//     automatic behavior.
-//   - The requester is written in the CreateJob that precedes every
-//     CreateTask, so it is durable before any Task is Pending, let alone
-//     Dispatched.
-//   - Unreachable Tasks (MarkUnreachable) are already terminal — Resolved,
-//     never Dispatched — and are never part of InFlight() reconciliation.
-//     Version-refused Tasks (MarkVersionRefused, ADR-0014) are the same
-//     shape: an outdated Node's Task never leaves Pending, so it too is
-//     never part of InFlight() reconciliation.
-//   - A mutate Job's halt (halt.go; execution.md, Halting a failing mutation)
-//     never sends and never rewrites a Task that was sent. It moves a Pending
-//     Task to Resolved (TaskEventHalt, MarkHalted), and a Task its worker
-//     marked Dispatched but whose send had not begun when the halt closed, to
-//     Resolved through the send guard (TaskEventHaltBeforeSend,
-//     MarkHaltedBeforeSend). Either way the Task is never in InFlight(), so a
-//     restart's Reconciler has nothing of theirs to send. A Task whose send
-//     began before the halt, the halting Task itself included when its send did
-//     not complete, stays in flight: the Reconciler re-sends it on a live
-//     reconnect for its result and the relay-daemon dedups by task_id (invariant
-//     4), so the halt adds no execution. After a Relay restart,
-//     SettleHaltedJobs resolves it failure with Halt.RestartReason before any
-//     Node connects, sending nothing.
+//   - IDs are minted before persistence, so no Task ID is ever generated twice.
+//   - Persist-then-dispatch: every Task and the Job's dispatch_intent record commit in one
+//     transaction before any Task is sent; a failed commit leaves nothing to send or retry.
+//   - Persist-then-send: each Task is MarkDispatched before Conduit.Dispatch, also under
+//     bounded concurrency, so a crash leaves it Dispatched with no Result (InFlight()).
+//   - Cancel and halt are re-checked inside the Router's per-Task critical section
+//     (jobs.WithSendGuard), which commits the withhold itself; a cancel wins over a halt.
+//     The residual is ADR-0013's best effort: a Task already inside the Tunnel write.
+//   - On restart, InFlight() Tasks are re-sent for their result only because the
+//     relay-daemon dedups by Task ID; Pending survivors are never auto-run.
+//   - The requester is durable (CreateJob) before any Task is Pending.
+//   - Unreachable, version-refused and halted-before-send Tasks are Resolved, never in
+//     InFlight(). A Task whose send began before a halt stays in flight; after a restart
+//     SettleHaltedJobs resolves it failure before any Node connects, sending nothing.
 package capability
 
 import (
@@ -83,36 +35,25 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 )
 
-// Conduit sends one Task down a connected Node's Tunnel and blocks for its
-// Result. It is domain-typed (jobs.Task/jobs.Result), not relayv1, so
-// package capability keeps its narrow import set (registry + jobs only —
-// see .golangci.yml's capability-imports rule); the proto-speaking adapter
-// that sends over the real mTLS Tunnel lives outside this package
-// (dispatch.Router).
+// Conduit sends one Task down a connected Node's Tunnel and blocks for its Result. It is
+// domain-typed, not relayv1, so this package keeps its narrow import set; the proto-speaking
+// adapter is dispatch.Router.
 type Conduit interface {
-	// Connected reports whether nodeID currently has a live Tunnel. This is
-	// the dispatch-time connectivity gate behind ADR-0004's offline
-	// fail-fast: a disconnected Node's Task is never sent, queued, or
-	// retried.
+	// Connected reports whether nodeID currently has a live Tunnel: the offline fail-fast
+	// gate (ADR-0004), so a disconnected Node's Task is never sent, queued, or retried.
 	Connected(nodeID string) bool
 
 	// Dispatch sends task down nodeID's Tunnel and blocks for its Result.
 	// Callers must only call Dispatch after Connected(nodeID) reports true.
 	Dispatch(ctx context.Context, nodeID string, task jobs.Task) (jobs.Result, error)
 
-	// Cancel sends TaskCancel for taskID down nodeID's Tunnel, best-effort
-	// (ADR-0013). It does not wait for or rewrite the Task's outcome — the
-	// daemon reports the true outcome (OUTCOME_CANCELLED, or the real result
-	// if the Task won the race) through the normal result path.
+	// Cancel sends TaskCancel for taskID, best-effort (ADR-0013). It never rewrites the
+	// Task's outcome; the daemon reports the true one through the normal result path.
 	Cancel(ctx context.Context, nodeID string, taskID string) error
 
-	// Query sends a PolicyQuery for act down nodeID's Tunnel and blocks for
-	// the daemon's PolicyVerdict (ADR-0011) — plan mode's probe, never
-	// Dispatch's TaskRequest: it carries no Task ID, sends no Task, and
-	// cannot be deduped into execution or leave any Job/Task/dedup trace.
-	// Callers must only call Query after Connected(nodeID); a
-	// matched-but-disconnected Node is never queried — it is a Relay-side
-	// unknown(offline) conclusion instead (invariant 12).
+	// Query sends a PolicyQuery for act and blocks for the daemon's PolicyVerdict (ADR-0011).
+	// It carries no Task ID and leaves no Job, Task or dedup trace. Callers call it only after
+	// Connected(nodeID); a disconnected Node is unknown(offline) instead (invariant 12).
 	Query(ctx context.Context, nodeID string, act jobs.Action) (jobs.Verdict, error)
 }
 
@@ -120,10 +61,8 @@ type Conduit interface {
 // deterministic IDs; the production default is defaultID.
 type idGen func() (string, error)
 
-// defaultID generates a random 16-byte ID, hex-encoded, mirroring
-// enroll.randomNodeID's shape. It carries no entity prefix — jobEngine adds
-// "job-"/"stage-"/"task-" itself per ID kind, so a single seam covers all
-// three.
+// defaultID generates a random 16-byte ID, hex-encoded, with no entity prefix: jobEngine adds
+// "job-"/"stage-"/"task-" itself.
 func defaultID() (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -133,9 +72,8 @@ func defaultID() (string, error) {
 }
 
 // requesterOf projects the Principal that asked for a dispatch onto the
-// Requester recorded on its Job. A Principal with no AccountID (a
-// fixture, the dev harness) records NO requester — it never records a
-// name-only one, which could be mistaken for a verified owner.
+// Requester recorded on its Job. A Principal with no AccountID records no
+// requester, never a name-only one that could be mistaken for a verified owner.
 func requesterOf(p Principal) jobs.Requester {
 	req := jobs.Requester{AccountID: p.AccountID, AccountName: p.Account, Kind: p.Kind}
 	if !req.Recorded() {
@@ -144,7 +82,7 @@ func requesterOf(p Principal) jobs.Requester {
 	return req
 }
 
-// DefaultDispatchConcurrency is the bound on how many Tasks of ONE Job are in
+// DefaultDispatchConcurrency is the bound on how many Tasks of one Job are in
 // flight at once. It is built in at 16 (RC-40); no setting reaches it. It is
 // not the blast cap: the cap bounds how many Nodes a Job may touch
 // (invariant 5); this bounds how many it touches at the same time.
@@ -154,15 +92,10 @@ const DefaultDispatchConcurrency = 16
 // carries no panic value: the run error reaches callers.
 var errDispatchPanicked = errors.New("capability: dispatch worker panicked")
 
-// jobGate is the per-Job cancel-and-halt gate. Holding mu across "is it
-// cancelled or halted? then MarkDispatched" makes "no Task is dispatched after
-// the cancel or the halt is recorded" structural rather than a matter of
-// timing.
-//
-// A Task whose outcome might halt the Job is deciding from the moment the
-// engine has its Conduit answer until the halt closes the gate or the Task is
-// found not to halt it: admit waits meanwhile, so no sibling slips through
-// while the engine reads the store to learn that outcome.
+// jobGate is the per-Job cancel-and-halt gate. Holding mu across "cancelled or halted? then
+// MarkDispatched" makes "no Task is dispatched after a cancel or halt is recorded" structural.
+// While a Task whose outcome might halt the Job is deciding, admit waits, so no sibling slips
+// through before the halt closes the gate.
 type jobGate struct {
 	mu        sync.Mutex
 	cond      *sync.Cond // on mu; wakes admit when the gate changes
@@ -196,13 +129,10 @@ func (g *jobGate) wake() {
 	}
 }
 
-// markHalted records h as the Job's halt if the Job has neither halted nor been
-// cancelled, and reports whether h's Task now owns the halt: true when it set
-// it, and true again for the same Task later, so a halt closed provisionally
-// before the Task's outcome is persisted is not refused when the engine closes
-// it again. The first halt wins. A cancelled Job is not halted: the cancel
-// already stopped what the halt would. A nil gate records nothing. It only
-// locks, compares and assigns: no allocation, no I/O, nothing that can panic.
+// markHalted records h as the Job's halt unless the Job already halted or was cancelled, and
+// reports whether h's Task owns the halt (true again for the same Task, so a provisional halt
+// can be closed twice). The first halt wins; a cancel beats a halt. It only locks, compares
+// and assigns, so it cannot panic.
 func (g *jobGate) markHalted(h jobs.Halt) bool {
 	if g == nil {
 		return false
@@ -346,16 +276,12 @@ type jobEngine struct {
 	// settings supplies the per-Job in-flight bound (dispatchLimit).
 	settings OperatorSettingsSource
 
-	// gates holds the cancel gate of every Job running in THIS process.
+	// gates holds the cancel gate of every Job running in this process.
 	gatesMu sync.Mutex
 	gates   map[string]*jobGate
 
-	// events is the event seam's Job-grained publisher. Defaulted to
-	// noopJobEventSink by newJobEngine so a directly-constructed engine is
-	// never nil; newExecution (pipeline.go) propagates the real sink, the
-	// Recorder's logger and the IntentRecorder from the Recorder's AuditSink
-	// on top. Purely observational — see JobEventSink's doc
-	// comment.
+	// events is the Job-grained event publisher, purely observational (JobEventSink).
+	// newJobEngine defaults it to a no-op; newExecution propagates the real sink.
 	events JobEventSink
 
 	// log is propagated from newExecution; nil means slog.Default() (logger).
@@ -385,11 +311,8 @@ func (e *jobEngine) advance(task jobs.Task, ev jobs.TaskEvent, persist func(next
 	return next, nil
 }
 
-// run implements dispatcher. See the at-most-once design note above for why
-// IDs are minted before persistence and every Task is persisted (Pending)
-// before any Task is dispatched. It is persist followed by fanOut on the
-// caller's own context; start (below) is the same two halves split across a
-// return.
+// run implements dispatcher: persist then fanOut on the caller's own context (see this file's
+// header). start is the same two halves split across a return.
 func (e *jobEngine) run(ctx context.Context, d dispatch) (dispatchResult, error) {
 	pj, err := e.persist(ctx, d, false)
 	if err != nil {
@@ -409,14 +332,10 @@ type persistedJob struct {
 	d       dispatch
 }
 
-// start persists d's Job and returns its ID as soon as the Tasks and the
-// dispatch intent are committed, with finish to run the fan-out. The Job's
-// whole pipeline runs on a context detached from ctx, for the reason the
-// reserved path always has (see persist): once start returns, a caller who
-// stops waiting can no more abandon the Job than a reserved one can. Its
-// lifetime is bounded the same way, by each Task's 300s hard wall clock.
-//
-// finish must be called exactly once; it releases the Job's cancel gate.
+// start persists d's Job and returns its ID once the Tasks and the dispatch intent are
+// committed, with finish to run the fan-out. The pipeline runs on a context detached from
+// ctx (see persist), so a caller who stops waiting cannot abandon the Job. finish must be
+// called exactly once; it releases the Job's cancel gate.
 func (e *jobEngine) start(ctx context.Context, d dispatch) (string, func() (dispatchResult, error), error) {
 	pj, err := e.persist(ctx, d, true)
 	if err != nil {
@@ -443,10 +362,8 @@ func (e *jobEngine) jobPersisted(ctx context.Context, jobID string) (bool, error
 // error persist has released it. detach runs the pipeline on a context cut off
 // from ctx's cancellation, as a reserved Job ID always does.
 func (e *jobEngine) persist(ctx context.Context, d dispatch, detach bool) (pj *persistedJob, err error) {
-	// d.jobID carries a Job ID already reserved and bound to a releasing
-	// approval (AP-77, checkApproval/Execution.Run). Using it here, rather than
-	// minting a fresh one, is what makes the release claim and the Job it
-	// authorizes the SAME id — the join a re-attach depends on.
+	// A reserved d.jobID is already bound to a releasing approval (AP-77): using it makes the
+	// release claim and the Job the same id, the join a re-attach depends on.
 	jobID := d.jobID
 	reserved := jobID != ""
 	if !reserved {
@@ -459,39 +376,12 @@ func (e *jobEngine) persist(ctx context.Context, d dispatch, detach bool) (pj *p
 
 	ctx = logctx.WithJobID(ctx, jobID)
 
-	// runCtx: for a RESERVED id, the approval's release claim (BindJob)
-	// already committed before run was ever called — there is no un-claim
-	// path (store/approvals.go). An earlier review pass detached only the
-	// CreateJob call below from the request ctx's own cancellation; Codex
-	// ("final diff" review) found that left every step AFTER
-	// CreateJob — AddStage, Task persistence, and dispatch — still resuming
-	// on the (possibly by-then-cancelled) request ctx, so a timeout/drop
-	// landing just after CreateJob commits could leave a Job with no
-	// Stage/Tasks: the approval stays bound and every re-drive re-attaches
-	// to that empty Job until it expires, and the approved work never runs.
-	// So for a reserved id the WHOLE persist-then-dispatch pipeline —
-	// CreateJob, AddStage, the Tasks-and-intent commit, and every dispatchOne — runs on
-	// a context detached from the caller's own cancellation
-	// (context.WithoutCancel): once the claim commits, a client
-	// timeout/drop/cancel can neither strand the approval nor abandon the
-	// approved work. The Job runs to completion, and a re-drive re-attaches
-	// to the running or finished Job. The claim itself (Execution.Run's
-	// BindJob, before run is ever called) stays on the request ctx
-	// unchanged: a call cancelled before the claim commits dispatches
-	// nothing.
-	//
-	// This needs no NEW upper bound of its own: Conduit.Dispatch's wait for
-	// each Task's Result is already bounded by the daemon's own hard
-	// per-Task wall-clock cap (daemon/src/dispatch.rs's MAX_TIMEOUT, 300s,
-	// ADR-0004) — the daemon always answers within it, and a Node that
-	// disconnects mid-wait unblocks Dispatch immediately (the waiter
-	// channel close in dispatch/router.go). With at most `concurrency` Tasks
-	// in flight, a Job over a blast-cap-bounded node set (invariant 5) takes
-	// at most ceil(n/concurrency) times that cap, even on a ctx with no
-	// deadline of its own. The store calls above and below
-	// (CreateJob/AddStage/the Tasks-and-intent commit/MarkDispatched/Resolve) are local
-	// SQLite calls already bounded by the driver's own busy_timeout
-	// (store.go's busyTimeoutMillis).
+	// For a reserved id the release claim has already committed and cannot be undone, so the
+	// whole pipeline runs detached from the caller's cancellation: a client drop just after
+	// CreateJob would otherwise strand the approval on an empty Job. A call cancelled before
+	// the claim dispatches nothing. No extra bound is needed: each Task's wait is capped by
+	// the daemon's 300s per-Task wall clock (EX-24), a disconnect unblocks it, and the fan-out
+	// is blast-capped (invariant 5) and bounded per Job.
 	runCtx := ctx
 	if reserved || detach {
 		runCtx = context.WithoutCancel(ctx)
@@ -509,9 +399,7 @@ func (e *jobEngine) persist(ctx context.Context, d dispatch, detach bool) (pj *p
 	if err := e.jobsRepo.CreateJob(runCtx, jobs.Job{ID: jobID, CreatedAt: e.now(), Requester: requesterOf(d.principal)}); err != nil {
 		return nil, fmt.Errorf("capability: create job %q: %w", jobID, err)
 	}
-	// Published error-free by construction: the sink is
-	// observational and can never change dispatch control flow — the same
-	// MetricsSink precedent as pipeline.go's IncDispatch/IncRefusal calls.
+	// Observational: the sink can never change dispatch control flow.
 	e.publishJobEvent(JobEvent{
 		Transition: JobCreated,
 		JobID:      jobID,
@@ -529,22 +417,10 @@ func (e *jobEngine) persist(ctx context.Context, d dispatch, detach bool) (pj *p
 		return nil, fmt.Errorf("capability: add stage %q to job %q: %w", stageID, jobID, err)
 	}
 
-	// Build ALL Pending Tasks here; they are committed together with the
-	// dispatch intent below, before any is dispatched: this is "one Task per
-	// matched Node, unique IDs, persisted before dispatch" (acceptance
-	// criterion 2), and leaves a clean Pending/Dispatched split on any
-	// mid-Job crash.
-	//
-	// A Node excluded from a Template dispatch (ADR-0042) gets a Task too,
-	// built the same way and then resolved unsupported without ever being
-	// sent — so the Job records every matched Node, and get_job re-reads the
-	// exclusion exactly as it reads any other outcome. Excluded Tasks come
-	// FIRST, and are resolved before the concurrent dispatch phase starts: they
-	// never sit Pending behind a slow fan-out where a concurrent cancel or a
-	// crash could leave them stranded.
-	//
-	// A dispatched Template Task is recorded under its own Node's reported
-	// class (d.nodeClass), which decides whether its output is retained.
+	// Build every Pending Task, one per matched Node (EX-29). A Node excluded from a Template
+	// dispatch (ADR-0042) gets a Task too, resolved unsupported without being sent; excluded
+	// Tasks come first and resolve before the concurrent phase, so none is stranded Pending.
+	// A Template Task is recorded under its own Node's class, which decides output retention.
 	pending := make([]pendingTask, 0, len(d.nodes)+len(d.excluded))
 	stageTask := func(n registry.Node, unsupported string) error {
 		taskID, err := e.prefixedID("task-")
@@ -578,7 +454,7 @@ func (e *jobEngine) persist(ctx context.Context, d dispatch, detach bool) (pj *p
 		}
 	}
 
-	// Every Task and the Job's dispatch-intent record commit in ONE
+	// Every Task and the Job's dispatch-intent record commit in one
 	// transaction, before any resolve: a failed commit leaves no Task,
 	// so there is nothing to dispatch or reconcile, and no retry path exists.
 	if e.intents == nil {
@@ -661,11 +537,8 @@ func (e *jobEngine) fanOut(pj *persistedJob) (dispatchResult, error) {
 	}
 	_ = g.Wait() // workers always return nil; errors are collected per index
 
-	// Tally ONLY r.Outcome — never r.Stdout/r.Stderr. This is the second
-	// place (alongside internal/events itself) the no-read-output property
-	// is made structural: JobEvent.Outcomes is counts, never []NodeResult,
-	// so this adapter never even touches captured output (JobEvent's doc
-	// comment, seams.go).
+	// Tally only r.Outcome, never captured output: JobEvent.Outcomes is counts, so the event
+	// seam never touches read output (JobEvent).
 	outcomes := make(map[jobs.Outcome]int, len(results))
 	for _, r := range results {
 		outcomes[r.Outcome]++
@@ -684,29 +557,18 @@ func (e *jobEngine) fanOut(pj *persistedJob) (dispatchResult, error) {
 	return dispatchResult{jobID: jobID, results: results, halt: halt}, errors.Join(errs...)
 }
 
-// publishJobEvent publishes ev via e.events if one is wired. newJobEngine
-// defaults events to noopJobEventSink so a *jobEngine built through it is
-// never nil, but this package's own white-box tests construct &jobEngine{}
-// literals directly (bypassing newJobEngine) — the nil check keeps run
-// safe for those too, exactly like s.observer's nil check in
-// enroll.Server.Enroll and mcp's `cfg.toolCalls != nil` guard.
+// publishJobEvent publishes ev via e.events if one is wired; the nil check covers &jobEngine{}
+// literals in white-box tests.
 func (e *jobEngine) publishJobEvent(ev JobEvent) {
 	if e.events != nil {
 		e.events.RecordJob(ev)
 	}
 }
 
-// pendingTask pairs a persisted (Pending) Task with its source Node's
-// Outdated flag (registry.Node.Outdated, ADR-0014), read at the moment run
-// resolves the Selector — dispatchOne needs it to decide the version gate
-// without re-querying the registry.
-//
-// unsupported, when non-empty, marks a Task whose Node was excluded from a
-// Template dispatch (ADR-0042): it is resolved unsupported with this
-// Relay-authored reason and never sent.
-//
-// class is the dispatch's risk class, which decides whether this Task's
-// failure halts its Job (haltsJob): the Job's class, not the Task's own.
+// pendingTask pairs a persisted Pending Task with its Node's Outdated flag (ADR-0014), read
+// when the Selector resolved. A non-empty unsupported marks a Node excluded from a Template
+// dispatch (ADR-0042), resolved with that Relay-authored reason and never sent. class is the
+// Job's risk class, which decides whether this Task's failure halts the Job (haltsJob).
 type pendingTask struct {
 	task        jobs.Task
 	outdated    bool
@@ -724,21 +586,12 @@ func (e *jobEngine) closeGateOn(gate *jobGate, pt pendingTask, o jobs.Outcome) b
 	return gate.markHalted(jobs.Halt{TaskID: pt.task.ID, NodeID: pt.task.NodeID, Outcome: o, At: e.now()})
 }
 
-// dispatchOneRecovered runs dispatchOne and turns a panic into this Task's
-// failure. A worker goroutine has no request-level recovery, so an
-// unrecovered panic would end the Relay process, not just the Job.
-//
-// It writes nothing to the store, exactly like the Conduit-error branch, so
-// at-most-once (invariant 4) is unchanged: a Task that panicked after
-// MarkDispatched stays Dispatched and is found by InFlight() reconciliation,
-// never retried. A Task that panicked before MarkDispatched stays Pending and
-// is never sent; nothing revisits a Pending Task, so its Job stays Running
-// with an unresolved Task until cancelled — a known effect, not a recorded
-// outcome.
-//
-// The panic's type and stack go only to the server-side log; the message too
-// only for a runtime.Error, whose text carries no Task data. Neither is put in
-// the returned error, which reaches callers through errors.Join.
+// dispatchOneRecovered runs dispatchOne and turns a panic into this Task's failure, so a
+// worker panic cannot end the Relay. It writes nothing to the store, so invariant 4 holds: a
+// Task that panicked after MarkDispatched is left to InFlight() reconciliation; one that
+// panicked before stays Pending and unsent, and its Job stays Running until cancelled. The
+// panic's type and stack go only to the server log (its message only for a runtime.Error),
+// never into the returned error.
 func (e *jobEngine) dispatchOneRecovered(ctx context.Context, gate *jobGate, pt pendingTask) (res jobs.Result, err error) {
 	defer func() {
 		r := recover()
@@ -770,54 +623,14 @@ func panicLogAttrs(r any, attrs ...any) []any {
 	return attrs
 }
 
-// dispatchOne carries one persisted (Pending) Task through the rest of its
-// dispatch-state lifecycle: excluded from a Template dispatch ->
-// MarkUnsupported (terminal, never sent, ADR-0042); outdated ->
-// MarkVersionRefused (terminal, never sent, ADR-0014); offline -> MarkUnreachable (terminal, never sent);
-// connected -> MarkDispatched, then Conduit.Dispatch. A Conduit error leaves
-// the Task Dispatched only while its Node is still connected and nobody has
-// resolved it: it then surfaces via TaskRepository.InFlight() for
-// restart reconciliation, and is reported honestly as OutcomeFailure rather
-// than fabricated as success. A Task in flight to a Node that went offline
-// resolves with jobs.NodeOfflineResult and is never re-sent (invariant 4,
-// ADR-0004).
-//
-// The version gate runs FIRST, before the Connected check: it is a Relay-side,
-// connectivity-independent refusal (ADR-0014's minimum-daemon-version gate),
-// so an outdated Node is refused whether or not it currently has a Tunnel, and
-// the Conduit is never opened for it. It runs AFTER the upstream blast-cap
-// check (Execution.Run) — outdated Nodes still matched the Selector and still
-// count against the cap (invariant 5); only the send is refused.
-//
-// gate is the Job's cancel-and-halt gate (nil means ungated). Once the Job's
-// cancel or halt is recorded, no Task is MarkDispatched: MarkDispatched runs
-// under the gate lock and only if the Job is neither cancelled nor halted.
-// Because of the early checks, a cancelled or halted Job's outdated or offline
-// Node reports Cancelled rather than VersionRefused or Unreachable —
-// deliberate, and what a pre-dispatch MarkCancelled already produced under
-// sequential dispatch. A halted Job's never-sent Tasks resolve through
-// resolveHalted, with the halt as their reason; a cancel wins over a halt.
-//
-// run persists every Task Pending before dispatching any of them, so a
-// concurrent CancelJob (ADR-0013) can legitimately MarkCancelled a Task
-// that is still Pending while its Job's other Tasks are being dispatched;
-// the state transition then returns ErrInvalidTaskState. That is not a
-// failure — the Task already reached a terminal, truthful outcome (Resolved,
-// OutcomeCancelled) — so dispatchOne honors it rather than dispatching an
-// already-cancelled Task or fabricating OutcomeFailure over a real cancel.
-//
-// After MarkDispatched the gate is consulted as a send guard
-// (jobs.WithSendGuard) by the Conduit immediately before the wire write;
-// there is deliberately no earlier check, so every withhold goes
-// through the Conduit's per-Task serialisation. The guard takes gate.mu, so it
-// can wait behind another worker's MarkDispatched inside admit, and it commits
-// a withhold itself: Dispatched -> Resolved/Cancelled with DispatchedAt
-// cleared (MarkCancelledBeforeSend, or MarkHaltedBeforeSend with the halt's
-// reason when a sibling's halt closed the gate after this Task passed admit; a
-// cancel wins). jobs.ErrSendWithheld is the one Conduit error that does not
-// leave the Task Dispatched, and only when the gate confirms the cancel or
-// halt. The guard also withholds when the store no longer holds
-// the Task Dispatched, and then dispatchOne returns the stored resolution.
+// dispatchOne carries one Pending Task through its lifecycle: excluded -> MarkUnsupported;
+// outdated -> MarkVersionRefused, checked before connectivity and after the blast cap counted
+// it (ADR-0014, invariant 5); offline -> MarkUnreachable; connected -> MarkDispatched under
+// the gate lock, then Conduit.Dispatch with the gate as send guard (jobs.WithSendGuard). A
+// Conduit error leaves the Task Dispatched for InFlight() and reports OutcomeFailure; a Node
+// gone offline mid-flight resolves NodeOfflineResult, never re-sent (invariant 4). A Task a
+// concurrent cancel already resolved is honored, never sent; jobs.ErrSendWithheld means the
+// guard committed the withhold itself. A cancelled or halted Job's Tasks report that instead.
 func (e *jobEngine) dispatchOne(ctx context.Context, gate *jobGate, pt pendingTask) (jobs.Result, error) {
 	task := pt.task
 
@@ -1046,10 +859,9 @@ func (e *jobEngine) resolvedByCancel(ctx context.Context, taskID string, err err
 // send, because its Job's cancel was seen before the send began, as
 // Cancelled with DispatchedAt cleared. dispatchOne's send guard performs this
 // commit itself, inside the Router's per-Task critical section; this method
-// is the fallback for a Conduit that withheld without consulting the guard. A crash before this commit leaves the
-// Task Dispatched, which is today's persist-then-send shape and is reconciled
-// under daemon dedup. If cancel() already resolved it, that truthful outcome
-// is returned instead.
+// is the fallback for a Conduit that withheld without consulting the guard. A crash before
+// this commit leaves the Task Dispatched, reconciled under daemon dedup. If cancel() already
+// resolved it, that truthful outcome is returned instead.
 func (e *jobEngine) withholdCancelled(ctx context.Context, task jobs.Task) (jobs.Result, error) {
 	_, err := e.advance(task, jobs.TaskEvent{Kind: jobs.TaskEventCancelBeforeSend}, func(n jobs.Task) error {
 		return e.tasksRepo.MarkCancelledBeforeSend(ctx, n.ID, n.ResolvedAt)
@@ -1084,34 +896,13 @@ func (e *jobEngine) resolveCancelled(ctx context.Context, task jobs.Task) (jobs.
 	return jobs.Result{Outcome: jobs.OutcomeCancelled}, fmt.Errorf("capability: mark task %q cancelled: %w", task.ID, err)
 }
 
-// cancel implements dispatcher (ADR-0013): it stops jobID's Tasks by
-// their current dispatch state — Pending Tasks are MarkCancelled without
-// ever being sent, Dispatched Tasks are asked to cancel over their Tunnels
-// (Conduit.Cancel), and Resolved Tasks are left untouched, keeping their
-// truthful outcome (a Task that already completed, or that won the race
-// against cancellation, reports its real outcome — ADR-0013/0004 never
-// rewrite a resolved outcome retroactively). Per-Task errors are joined, not
-// short-circuited, so one failing Task does not stop the rest from being
-// cancelled.
-//
-// Recording the cancel on the Job's in-process gate happens BEFORE the ByJob
-// read. After that point no MarkDispatched for this Job can commit in this
-// process, so the snapshot's Dispatched set is complete and Conduit.Cancel
-// reaches every Task that was or ever will be dispatched; a worker that loses
-// the race resolves its own Task Cancelled. That closes the
-// Pending -> Dispatched window in-process.
-//
-// What stays best-effort under ADR-0013: (i) a Dispatched Task that wins the
-// race keeps its real outcome; (ii) the pre-send window — Tasks already inside
-// the Tunnel write when the cancel is recorded, at most the dispatch concurrency
-// per Job. A TaskCancel can reach the daemon before such a Task's TaskRequest,
-// and the daemon treats a cancel for an unknown id as a no-op, so that Task
-// runs. Every other Dispatched Task's worker sees the gate and withholds its
-// send; for such a Task the TaskCancel sent from this snapshot is
-// harmless. A Task a Reconciler already sent is not withheld by its worker;
-// the one exception, a resend that finished before the worker reached its
-// guard, is described in dispatch/reconcile.go. Cancel only ever *asks*; it never fabricates an outcome for a Task
-// that won the race.
+// cancel implements dispatcher (EX-37, EX-38): Pending Tasks are cancelled unsent, Dispatched
+// ones are asked to cancel (Conduit.Cancel), Resolved ones keep their outcome. Per-Task errors
+// are joined. The cancel is marked on the in-process gate before the ByJob read, so the
+// snapshot's Dispatched set is complete and a worker that loses the race withholds its send.
+// Residual best effort: a Task already inside the Tunnel write (at most the dispatch
+// concurrency) can arrive after its TaskCancel, which the daemon ignores as an unknown id, so
+// it runs. Cancel only ever asks; it never fabricates an outcome.
 func (e *jobEngine) cancel(ctx context.Context, jobID string) error {
 	ctx = logctx.WithJobID(ctx, jobID)
 	if _, err := e.jobsRepo.GetJob(ctx, jobID); err != nil {

@@ -1,31 +1,16 @@
-// Plan mode (ADR-0011): plan=true's Relay-side half. A Plan resolves
-// the same Selector, runs the same authz/cap checks as Run, but never
-// dispatches a Task — it asks each matched, connected daemon a read-only
-// PolicyQuery and reports the per-Node PolicyVerdict instead of executing.
+// Plan mode (ADR-0011): a preflight's Relay-side half (docs/specs/policy-preflight.md). A Plan
+// resolves the same Selector and runs the same authorization as Run, then asks each matched,
+// connected daemon a read-only PolicyQuery instead of dispatching. Where it differs from Run:
 //
-// The load-bearing distinctions from Run:
-//   - Freeze is ADVISORY only, never a gate (ADR-0013): observation is
-//     wanted during an incident, so PolicyQuery is exempt from the Freeze
-//     check that refuses real dispatch.
-//   - The blast cap is CHECKED but never ENFORCED as an error (ADR-0011): an
-//     over-cap Plan reports would-be-rejected data (Matched/Cap/Class) with
-//     err == nil, and — because real dispatch would touch nothing over-cap —
-//     the query fan-out is skipped entirely rather than querying an
-//     unbounded fleet.
-//   - A matched-but-disconnected Node is unknown(offline), never a guess
-//     from a cached PolicySnapshot (invariant 12): the Relay never computes
-//     verdicts, only the daemon's live engine does.
-//   - Authz still GATES (mirrors Run): a caller not authorized to ASK must
-//     not learn per-Node deciding rules.
-//   - A Plan creates no Job, no Stage, no Task, no dedup entry, and is
-//     audited as a distinct AuditKindPlan (seams.go), never AuditKindDispatch.
-//   - An empty Selector is REFUSED (EmptySelectorError), exactly as Run
-//     refuses it: it is a request that cannot be asked, not a guardrail.
-//   - A Selector matching no Nodes is REPORTED (PlanResult.NoNodesMatched),
-//     never refused, while Run refuses the same condition as
-//     no_nodes_matched (ADR-0011).
-//   - A malformed call (a Native Operation's argument names, an empty Raw
-//     Exec argv) is REFUSED whatever matched, like an empty Selector.
+//   - The Freeze is advisory, never a gate (PF-3).
+//   - The blast cap is reported as data, never an error, and an over-cap Plan queries nothing
+//     (PF-4).
+//   - Zero matched Nodes is reported, not refused (PF-5); an empty Selector and a malformed
+//     call are refused, as Run refuses them (PF-13, PF-24).
+//   - A disconnected Node is unknown(offline), never a verdict guessed by the Relay (PF-6,
+//     PF-7, invariant 12).
+//   - Authorization still gates, so an unauthorized caller learns no deciding rule (PF-18).
+//   - A Plan creates no Job, Task or dedup entry and is audited as AuditKindPlan (PF-8).
 package capability
 
 import (
@@ -36,35 +21,24 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// VerdictStatus is one Node's Plan-mode verdict. The zero value,
-// VerdictUnknown, is deliberately "not yet known" (a matched-but-
-// disconnected Node, or a query that itself failed) rather than a fabricated
-// allow — mirrors jobs.OutcomeUnspecified's zero-value discipline.
+// VerdictStatus is one Node's Plan-mode verdict. The zero value, VerdictUnknown, is "not
+// known" (a disconnected Node, a failed query), never a fabricated allow (PF-22).
 type VerdictStatus int
 
 const (
 	VerdictUnknown VerdictStatus = iota
 	VerdictAllow
 	VerdictDeny
-	// VerdictUnsupported: the Node answered that the Operation is not in its
-	// vocabulary, so its Policy was never asked (ADR-0021). Distinct from
-	// VerdictDeny (the Node's Policy decided) and from VerdictUnknown (the
-	// Relay could not ask). A real dispatch to this Node would report
-	// OutcomeUnsupported — the plan/apply parity ADR-0011 requires.
+	// VerdictUnsupported: the Node answered that the Operation is not in its vocabulary, so
+	// its Policy was never asked (ADR-0021, PF-11); a real dispatch reports
+	// OutcomeUnsupported.
 	VerdictUnsupported
 )
 
-// NodeVerdict is one matched Node's Plan-mode result. DecidingRule is set on
-// VerdictDeny (the daemon's PolicyVerdict.DecidingRule) and on
-// VerdictUnsupported (where it explains the vocabulary miss instead of naming
-// a rule); Reason is set only on VerdictUnknown (e.g. "offline",
-// "query_failed") — never both a Reason and a DecidingRule,
-// mirroring jobs.Result's per-Node discipline. Outdated is ADVISORY ONLY
-// (ADR-0014): it never changes Status, which still comes solely from the
-// daemon's live PolicyVerdict (invariant 12) — a real dispatch (Run) would
-// refuse this Node with OutcomeVersionRefused regardless of what Status says
-// here, and Outdated tells the caller that in advance so an apply is not
-// surprised.
+// NodeVerdict is one matched Node's Plan-mode result. DecidingRule is set on VerdictDeny and
+// on VerdictUnsupported (explaining the vocabulary miss); Reason only on VerdictUnknown;
+// never both. Outdated is advisory (ADR-0014, PF-14): it never changes Status, which comes
+// only from the daemon's live verdict, but warns that a real run would refuse the Node.
 type NodeVerdict struct {
 	NodeID       string
 	Status       VerdictStatus
@@ -90,17 +64,10 @@ type planResult struct {
 	verdicts []NodeVerdict
 }
 
-// PlanResult is Execution.Plan's exported surface. CapExceeded, when non-nil,
-// carries the blast-cap rejection AS DATA (ADR-0011: a Plan never hard-fails
-// on a guardrail) — Verdicts is empty in that case, since the query fan-out
-// is skipped rather than probing an unbounded fleet. Frozen is advisory: it
-// reports that real dispatch would currently be refused (ADR-0013), but the
-// Plan still ran its queries — Frozen and a populated Verdicts are not
-// mutually exclusive. NoNodesMatched is true when the Selector resolved to
-// zero Nodes. A real Run would refuse that as no_nodes_matched, and a Policy
-// preflight reports it as data instead (ADR-0011). Verdicts is then empty
-// because there was no Node to ask. Like Frozen it is advisory, and it is
-// never an error.
+// PlanResult is Execution.Plan's exported surface. CapExceeded carries the blast-cap
+// rejection as data, with Verdicts empty because nothing was queried. Frozen is advisory and
+// may sit beside populated Verdicts. NoNodesMatched reports what Run would refuse; Verdicts is
+// then empty. None of them is an error (ADR-0011).
 type PlanResult struct {
 	Matched        int
 	Frozen         bool
@@ -109,17 +76,10 @@ type PlanResult struct {
 	Verdicts       []NodeVerdict
 }
 
-// query implements dispatcher: for each of d's matched Nodes, ask the
-// daemon a read-only PolicyQuery if it is connected, else conclude
-// unknown(offline) without ever touching the Conduit — the Relay never
-// guesses a verdict from a cached PolicySnapshot (invariant 12). It persists
-// nothing: no Job, no Stage, no Task, no MarkDispatched, so jobEngine
-// satisfying dispatcher.query adds no new store dependency.
-//
-// Outdated (ADR-0014) is set on every NodeVerdict from the Node's registry
-// flag, connected or not — plan mode never gates or skips the PolicyQuery for
-// an outdated Node; the gate is a Run-only, dispatch-level concern (invariant
-// 12: only the daemon's live engine decides Policy verdicts).
+// query implements dispatcher: a read-only PolicyQuery to each connected matched Node, and
+// unknown(offline) for the rest without touching the Conduit, never a verdict guessed from a
+// cached PolicySnapshot (invariant 12). It persists nothing. Outdated is reported on every
+// verdict, and an outdated Node is still queried: the version gate is Run's alone.
 func (e *jobEngine) query(ctx context.Context, d dispatch) (planResult, error) {
 	verdicts := make([]NodeVerdict, 0, len(d.nodes))
 	for _, n := range d.nodes {
@@ -129,9 +89,7 @@ func (e *jobEngine) query(ctx context.Context, d dispatch) (planResult, error) {
 		}
 		v, err := e.conduit.Query(ctx, n.NodeID, d.action)
 		if err != nil {
-			// Best-effort, never fabricated: a query that itself failed (e.g.
-			// the Tunnel dropped mid-query) is unknown, not a guessed allow or
-			// deny.
+			// A failed query is unknown, never a guessed allow or deny.
 			verdicts = append(verdicts, NodeVerdict{NodeID: n.NodeID, Status: VerdictUnknown, Reason: "query_failed", Outdated: n.Outdated})
 			continue
 		}
@@ -158,37 +116,12 @@ func ruleReference(v jobs.Verdict) NodeVerdict {
 	return NodeVerdict{Pass: v.Pass, RuleSection: v.RuleSection, RuleIndex: v.RuleIndex, RuleLine: v.RuleLine, MatchedOn: v.MatchedOn}
 }
 
-// Plan resolves sel, authorizes p against act, and — unlike Run — checks the
-// Freeze and blast cap only as ADVISORY data, never as a gate: a Plan always
-// runs (once authorized) and always reports, rather than erroring, when real
-// dispatch would currently be refused (ADR-0011/0013).
-//
-// Order mirrors Run except for the Freeze/cap treatment:
-//  0. refuse an empty Selector — refused, not reported, exactly as Run
-//     refuses it.
-//  1. resolve the Selector — identical resolution to Run —
-//     and, for a Template Operation, its class and fan-out (ADR-0042),
-//     exactly as Run does.
-//  2. authorize p against act/sel — GATES (returns an error, audited as a
-//     refusal): a caller not permitted to ASK must not learn per-Node
-//     deciding rules (invariant 3).
-//     2a. refuse a malformed call (callshape.go) — refused, not reported,
-//     whatever matched and before any Node is queried (PF-13).
-//  3. note whether the Selector matched no Nodes — advisory only, reported
-//     as NoNodesMatched; Run refuses the same condition as no_nodes_matched,
-//     after authorization, so a Policy preflight and a real run agree.
-//     Otherwise refuse an unknown or malformed Template call, as Run does,
-//     and report each Node excluded from a Template dispatch as
-//     unsupported without querying it.
-//  4. read Frozen — advisory only; a read error is swallowed (never fails
-//     the Plan) since Frozen here is informational, not a guardrail.
-//  5. check the blast cap — reported as CapExceeded data, not an error; the
-//     query fan-out is skipped in that case (real dispatch would touch
-//     nothing over-cap, so there is nothing useful to probe).
-//  6. query every matched Node not excluded in step 3 through the sealed
-//     dispatcher seam.
-//  7. audit as AuditKindPlan — Principal/Selector/Action only, no
-//     JobID/Results (no Job/Task rows were ever created).
+// Plan resolves sel and authorizes p against act like Run, then reports instead of
+// dispatching (this file's header). Order: refuse an empty Selector; resolve, with a
+// Template's class and fan-out (ADR-0042); authorize, which gates; refuse a malformed call
+// (PF-13); report zero matches, or refuse a malformed Template call and report excluded Nodes
+// unsupported; read Frozen (a read error is swallowed: advisory only); check the cap as data,
+// skipping the queries when over; query the rest; audit as AuditKindPlan with no Job.
 func (s *Execution) Plan(ctx context.Context, p Principal, sel Selector, act jobs.Action) (PlanResult, error) {
 	if sel.Empty() {
 		return PlanResult{}, s.recordRefusal(ctx, p, sel, act, RefusalMalformed, &EmptySelectorError{})
@@ -215,11 +148,8 @@ func (s *Execution) Plan(ctx context.Context, p Principal, sel Selector, act job
 
 	noMatch := len(matched) == 0
 
-	// An unknown Template, a Template slot disagreement or Template slot names,
-	// and a preset class are not guardrails to report but requests that cannot
-	// be asked at all, so a preflight refuses them exactly as a run would. With
-	// no Node matched there is nothing to resolve against, and NoNodesMatched
-	// below says so instead.
+	// An unknown or malformed Template call and a preset class cannot be asked at all, so a
+	// preflight refuses them as a run would; with no Node matched, NoNodesMatched says so.
 	if !noMatch && ra.refusal != nil {
 		return PlanResult{}, s.recordRefusal(ctx, p, sel, act, ra.refusalKind, ra.refusal)
 	}

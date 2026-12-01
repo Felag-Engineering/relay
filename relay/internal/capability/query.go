@@ -10,22 +10,11 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// query.go is the capability layer's read-lane vocabulary: the
-// filtered, paginated, aggregating query surface over the audit trail and
-// over Jobs/Tasks, so the Console's Activity, Job detail, and AI-agent history
-// screens — and any future /api/v1 audit route — share ONE
-// seam (invariant 10) instead of each materialising the whole trail.
-//
-// Every type here MIRRORS internal/audit's and internal/jobs' read-lane
-// types rather than reusing them directly. That is deliberate for the
-// audit half: capability's import allowlist bars internal/audit
-// (assertions.go's doc comment, and .golangci.yml's capability-imports rule)
-// specifically so a caller-controlled value never gets a path to the store
-// through this package, and internal/auditquery — auditsink's twin — owns
-// the total mapping in both directions. The Job/Task half is mirrored too,
-// even though internal/jobs IS an allowed import here, so the capability
-// layer's own public contract (Filter/Row naming) does not simply re-export
-// whatever internal/jobs.QueryRepository happens to look like today.
+// The read-lane vocabulary: the filtered, paginated query surface over the audit trail and
+// Jobs/Tasks that every surface shares (invariant 10). Every type mirrors internal/audit's or
+// internal/jobs' rather than reusing it: this package's import allowlist bars internal/audit,
+// internal/auditquery owns that mapping, and the Job/Task half keeps this layer's contract
+// independent of jobs.QueryRepository.
 
 // AuditFilter is the trail's read filter — capability's mirror of
 // audit.Query. Every non-zero field ANDs; the zero value matches every Row.
@@ -61,15 +50,9 @@ type VerifiedIdentity struct {
 	Source      string
 }
 
-// AuditRow is the projection QueryAudit returns — capability's mirror of
-// audit.Row.
-//
-// **AuditRow has NO Stdout/Stderr/Truncated field.** That absence is
-// deliberate (ADR-0025: a read-class query never returns read output — the
-// seam has no field for it), not an oversight: the SELECT
-// behind audit.Row does not name those columns either (internal/store/
-// auditquery.go), so no output ever crosses this seam to redact — there is
-// nothing here for a caller of this package to accidentally forward.
+// AuditRow is the projection QueryAudit returns, capability's mirror of audit.Row. It has no
+// Stdout/Stderr/Truncated field, deliberately (ADR-0025): no output crosses this seam, so
+// there is nothing for a caller to forward.
 type AuditRow struct {
 	ID        string
 	Timestamp time.Time
@@ -97,7 +80,7 @@ type AuditRow struct {
 	GrantID    string
 
 	// ApprovalAnswer, DecisionChannel, and PlanHash are the structured
-	// counterpart to a decision's prose Reason. This does NOT widen
+	// counterpart to a decision's prose Reason. This does not widen
 	// the seam toward output: the excluded fields are Stdout/Stderr/Truncated,
 	// and these are the same class of field as ApprovalID/GrantID above.
 	// DecisionChannel is a plain string here — a
@@ -145,14 +128,14 @@ type Reach struct {
 // so mirroring its enums would only add a conversion with nothing to guard.
 type JobFilter struct {
 	// JobID restricts to one Job — the Job-detail screen's whole header:
-	// exact per-outcome counts as ONE aggregate row, with no Task
+	// exact per-outcome counts as one aggregate row, with no Task
 	// materialised. Mirrors AuditFilter.JobID above.
 	JobID              string
 	State              *jobs.JobState
 	RequesterAccountID string
 	Operation          string
 	RiskClass          *jobs.RiskClass
-	// OnBehalfOf is the ASSERTED lane's exact match — never a prefix and
+	// OnBehalfOf is the asserted lane's exact match — never a prefix and
 	// never a LIKE, mirroring AuditFilter.OnBehalfOf and jobs.JobQuery's.
 	OnBehalfOf   string
 	Since, Until time.Time
@@ -190,20 +173,10 @@ type JobSummary struct {
 	RequesterAccountID string
 	RequesterKind      string
 
-	// OnBehalfOf, ApprovalID, GrantID, Args and RawExecArgv join from the
-	// same per-Job dispatch aggregate as the three fields above, and are
-	// empty for the same in-flight reason — see jobs.JobSummary's doc
-	// comment for why MIN over a Job's dispatch rows is exact rather than a
-	// sample. They are here so that "who asked, FOR WHOM, WHO APPROVED, what
-	// happened" is ONE query rather than one query plus a per-row lookup:
-	// every read-lane call appends a record to the append-only trail
-	// (readlane.go), so a 25-row page enriched row by row would append 25
-	// read records to render one screen.
-	//
-	// Nothing added here is output. As with AuditRow above (see its doc
-	// comment), **JobSummary has NO Stdout/Stderr/Truncated field** and must
-	// never grow one: the SELECT behind it names no BLOB column either, so
-	// there is nothing on this seam to redact.
+	// OnBehalfOf, ApprovalID, GrantID, Args and RawExecArgv join from the same per-Job
+	// dispatch aggregate as Selector, and are empty for the same in-flight reason. They are
+	// here so one query answers "who asked, for whom, who approved", since every read appends
+	// a record. Like AuditRow, JobSummary has no output field and must never grow one.
 	OnBehalfOf  string
 	ApprovalID  string
 	GrantID     string
@@ -219,17 +192,11 @@ type JobSummary struct {
 	Recording jobs.JobRecording
 }
 
-// OutcomeUnrecorded reports "intent recorded, outcome unknown": the Job is
-// finished, yet the trail holds its dispatch intent with none, or only some,
-// of its per-Node outcome rows. This is the single definition (invariant 10):
-// adapters render it and never decide it.
-//
-// A Job still Running is never reported, because Running already says the
-// outcome is pending. That leaves one case it cannot see: a crash before
-// dispatch reached every Task leaves Pending survivors, which ADR-0004 says
-// are never run, so the Job stays Running with Recording == IntentOnly and
-// this is false. The read lane still reports Recording; the store has no
-// restart epoch, so a surface cannot tell that Job from a live run.
+// OutcomeUnrecorded reports "intent recorded, outcome unknown": a finished Job whose trail
+// holds its intent with none or only some of its outcome rows. The single definition
+// (invariant 10). A Running Job is never reported, so a Job stranded Running by a crash
+// before dispatch (Pending survivors are never run) reads false here, and the store has no
+// restart epoch to tell it from a live run.
 func (s JobSummary) OutcomeUnrecorded() bool {
 	return s.State == jobs.JobStateComplete &&
 		(s.Recording == jobs.JobRecordingIntentOnly || s.Recording == jobs.JobRecordingOutcomePartial)
@@ -254,25 +221,10 @@ type TaskFilter struct {
 	Outcome *jobs.Outcome
 }
 
-// TaskRow is one row of a Job's Task list — capability's mirror of
-// jobs.TaskSummary.
-//
-// Stdout, Stderr, and RiskClass ARE present here — unlike AuditRow. D3 (a
-// decision deliberately flagged for human review): job detail clusters Tasks by
-// identical output and renders the deny rule verbatim, which needs the captured
-// bytes for mutate-class Tasks, and the tasks table already stores them.
-// RiskClass is what lets readlane.go strip output before a TaskRow ever leaves
-// this package for every Task EXCEPT one whose RiskClass is explicitly
-// RiskClassMutate — see QueryTasks in readlane.go for exactly where and why the
-// condition is "!= Mutate" and not "== Read" (F3, cycle-2 security review:
-// output retention must fail safe toward STRIPPING, the opposite of this
-// codebase's usual Unspecified-means-mutate guardrail default). If a reviewer
-// reads "a read-class query never returns read output" as covering the Task
-// lane too, the alternative is an output-free TaskRow with job detail kept on
-// the existing JobReader for output instead — that reversal touches only this
-// struct and readlane.go's QueryTasks.
-// Truncated is deliberately ABSENT — see jobs.TaskSummary's doc comment: the
-// tasks table has no truncated column, and this seam does not invent one.
+// TaskRow is one row of a Job's Task list, capability's mirror of jobs.TaskSummary. Unlike
+// AuditRow it carries Stdout and Stderr, for mutate-class Tasks only: QueryTasks strips them
+// unless RiskClass is explicitly mutate, failing safe toward stripping
+// (docs/specs/audit-and-read-lane.md). Truncated is absent: the tasks table has none.
 type TaskRow struct {
 	TaskID   string
 	NodeID   string
@@ -327,7 +279,7 @@ var ErrInvalidCursor = errors.New("capability: invalid pagination cursor")
 var ErrQueriesUnavailable = errors.New("capability: audit/Job queries are not configured on this Relay")
 
 // validate checks f before it reaches any seam. Caller-controlled inputs are
-// bounded HERE, not just at the store: a query filter reaches an append-only
+// bounded here, not just at the store: a query filter reaches an append-only
 // table by way of the read-audit record readlane.go writes for every call
 // (the unbounded-field lesson audit/attribution.go's
 // MaxAssertedFieldBytes states — the same reasoning applies to a filter that
@@ -338,7 +290,7 @@ func (f AuditFilter) validate() error {
 	}
 	// The same bound JobFilter and TaskFilter carry (readlane.go's
 	// validateJobID). All three land in the read record — this one in its
-	// job_id COLUMN, not merely in the summary — so bounding two of the three
+	// job_id column, not merely in the summary — so bounding two of the three
 	// would leave the bound in place only where it was cheapest to add.
 	if err := validateJobID(f.JobID); err != nil {
 		return err
@@ -357,13 +309,8 @@ func (f AuditFilter) validate() error {
 			return fmt.Errorf("%w: kind %q exceeds 64 bytes", ErrInvalidFilter, k)
 		}
 	}
-	// Operations is capped exactly as Kinds is (F2, cycle-2 security
-	// review): buildAuditWhere emits one bound placeholder per entry, and an
-	// uncapped list is an asymmetric caller-driven allocation on a request
-	// path — confirmed empirically to fail SQLite's "too many SQL variables"
-	// limit at 60,000 entries. It fails closed rather than injecting, but
-	// refusing it here means the caller gets a legible error instead of a
-	// driver error from three layers down.
+	// Operations is capped as Kinds is: the query binds one placeholder per entry, so an
+	// uncapped list is a caller-driven allocation, and the caller gets a legible refusal.
 	if len(f.Operations) > 32 {
 		return fmt.Errorf("%w: %d operations requested, max 32", ErrInvalidFilter, len(f.Operations))
 	}
@@ -383,21 +330,14 @@ func (f AuditFilter) validate() error {
 	return nil
 }
 
-// MaxAggregateWindow bounds Since..Until on the AGGREGATE paths — AuditCounts
-// and AuditReach — validated by validateWindow (F1, cycle-2 security
-// review). Unlike QueryAudit, neither aggregate paginates: AuditCounts has
-// no LIMIT and AuditReach returns one row computed over every matching
-// Record, so an unbounded window is an unbounded scan/allocation reachable
-// from any authenticated caller with AuditFilter{}. 90 days covers a
-// quarterly trend view with room to spare.
+// MaxAggregateWindow bounds Since..Until on the aggregate paths, AuditCounts and AuditReach
+// (validateWindow). Neither paginates, so an unbounded window is an unbounded scan any
+// authenticated caller could request. 90 days covers a quarterly trend view.
 const MaxAggregateWindow = 90 * 24 * time.Hour
 
-// MinAuditBucket floors AuditCounts' caller-supplied bucket width (F1): with
-// no floor, a caller-chosen 1-second bucket over the maximum window
-// materialises one PrincipalBucket per (account, second) — on a large trail,
-// tens of millions of rows and gigabytes of heap, in one request, repeatable.
-// A bucket below the floor is clamped up to it, never refused — the same
-// "clamp, don't reject" convention clampPage uses for Limit.
+// MinAuditBucket floors AuditCounts' caller-supplied bucket width: a 1-second bucket over the
+// maximum window would materialise tens of millions of rows. A smaller bucket is clamped up,
+// never refused, as clampPage clamps Limit.
 const MinAuditBucket = 60 * time.Second
 
 // validateWindow checks f is safe to hand to an aggregate path (AuditCounts,
@@ -450,15 +390,9 @@ func validArgKey(s string) bool {
 // reasoning as every other caller-controlled audit field.
 const maxFilterSummaryBytes = 256
 
-// filterSummary accumulates a filter's "name=value" pairs, joined by ';',
-// for the read record's selector.
-//
-// One builder for both filters, and it ESCAPES ';' and '=' inside a value.
-// stripControl removes control characters and nothing else, so without this a
-// caller-controlled field could forge the summary's own structure: a Job ID
-// of `x;requester=admin;op=raw_exec` would be recorded as a selector no human
-// reading the trail could tell from a genuine multi-field filter. The trail is
-// evidence, and evidence whose structure the subject can write is not.
+// filterSummary accumulates a filter's "name=value" pairs, joined by ';', for the read
+// record's selector. It escapes ';' and '=' inside a value, so a caller-controlled field such
+// as a Job ID of `x;requester=admin` cannot forge the summary's structure in the trail.
 type filterSummary struct{ b strings.Builder }
 
 func (s *filterSummary) field(name, value string) {
@@ -479,15 +413,9 @@ func (s *filterSummary) String() string {
 	return truncateBytes(stripControl(s.b.String()), maxFilterSummaryBytes)
 }
 
-// wouldTruncate reports whether String() would shorten the accumulated
-// summary — that is, whether the caller needs to ask the question BEFORE
-// writing, rather than discover it only after a record already understates
-// the filter. String() itself cannot answer this after the fact: a
-// pre-truncation length of exactly maxFilterSummaryBytes and one well over
-// it both render as a maxFilterSummaryBytes-byte string, so the check has to
-// run on the untruncated length. canonicalEventKinds (readlane.go) is the
-// first caller that needs to REFUSE rather than silently accept a
-// truncation.
+// wouldTruncate reports whether String() would shorten the summary, so a caller can refuse
+// before a record understates the filter. It must check the untruncated length: String()
+// cannot tell an exact fit from an overflow.
 func (s *filterSummary) wouldTruncate() bool {
 	return len(stripControl(s.b.String())) > maxFilterSummaryBytes
 }

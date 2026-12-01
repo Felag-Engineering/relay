@@ -79,7 +79,7 @@ func (r *Recorder) recordRefusal(ctx context.Context, p Principal, sel Selector,
 //
 // It is recordRefusal's sibling for the acts that carry no Selector and no
 // Action: nothing was resolved, nothing was dispatched, and there is no
-// fan-out to describe — only who was refused and why. It goes to the SAME
+// fan-out to describe — only who was refused and why. It goes to the same
 // AuditKindRefusal the dispatch path uses, so "show me everything this
 // Account was refused" stays one query rather than two (invariant 10 applied
 // to the trail, not only to the code path).

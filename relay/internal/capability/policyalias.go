@@ -11,15 +11,11 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 )
 
-// policyalias.go is the Policy alias capability: the admin-only audited write
-// (PolicyAliasAdmin) and the recorded read (ReadLane.PolicyAliases).
-//
-// A Policy alias is a display name the Relay holds for a Policy fingerprint. It
-// is not Policy and never leaves the Relay (invariant 2): it is not a Selector
-// term, not part of a Plan, and not sent to a Node. It attaches to a
-// fingerprint and nothing else (invariant 9). The decision — who may write,
-// what a name may be, that one name names one fingerprint, that every change is
-// on the trail — is made here and never per interface (invariant 10).
+// The Policy alias capability: the admin-only audited write (PolicyAliasAdmin) and the
+// recorded read (ReadLane.PolicyAliases). An alias is a display name for a Policy
+// fingerprint: not Policy, never a Selector term, never sent to a Node (invariants 2, 9). Who
+// may write, what a name may be, and that every change is on the trail are decided here and
+// never per interface (invariant 10).
 
 // toolListPolicyAliases is the read record's tool name.
 const toolListPolicyAliases = "list_policy_aliases"

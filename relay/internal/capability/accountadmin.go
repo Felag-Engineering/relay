@@ -8,41 +8,14 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/accounts"
 )
 
-// accountadmin.go is Account and API-Token administration: the eight
-// ControlActions floored at admin (authz.RoleGate's requiredControlRole),
-// each authorized, acted on, and — for a write — audited through the same
-// capability pipeline as every other administrative act (EngageFreeze,
-// CancelJob).
+// Account and API-Token administration: the eight ControlActions floored at admin, authorized
+// and (for a write) audited here so every surface inherits one answer (invariant 10).
 //
-// It lives HERE, in the capability layer, rather than behind an adapter of
-// its own, because invariant 10 requires MCP, the Control API, and the
-// Console to inherit one answer to "who may administer Accounts" — and
-// because docs/specs/accounts-and-access.md names today's per-route check as
-// "a gap to close, not an accepted adapter split". Before this file, the
-// Control API declared its own AccountManager/APITokenService interfaces
-// bound straight to accounts.Repository/TokenService and gated role in its
-// own handlers (requireAdmin); that is the second control path this file
-// closes.
+// The last-enabled-admin guard is deliberately not here: it is a count over the whole table,
+// and a check-then-write above the store would race. The store enforces it in one guarded
+// UPDATE (as it does the role compare-and-set); it surfaces here as accounts.ErrLastAdmin.
 //
-// WHICH RULE IS DELIBERATELY NOT HERE: the last-enabled-admin guard. That
-// rule is a COUNT over the whole accounts table, not a property this layer
-// can decide from the one row a caller named, and a check-then-write above
-// the store would race another writer between the count and the write —
-// exactly the argument internal/store/accounts.go already makes for
-// ErrNameTaken (see its insert, and SetRole/SetEnabled's doc comments in
-// internal/accounts/accounts.go). It is enforced in one guarded UPDATE, in
-// the store, and surfaces here only as accounts.ErrLastAdmin bubbling up
-// from SetAccountRole/SetAccountEnabled. The role compare-and-set is
-// the same kind of thing: a clause of the store's one UPDATE, not a check in
-// this layer.
-//
-// READS RECORD NOTHING. Accounts, Account, and APITokens are authorized and
-// answered, but write no audit row on success — matching the Control API's
-// behaviour before this issue. A REFUSED read is still recorded, through the
-// same refuseControl every write's refusal goes through; only a successful
-// read is silent. This is load-bearing for the Control API's own audit-trail
-// tests, which expect a create/mint to be the only rows a read-only session
-// produces.
+// A successful read records nothing; a refused read is recorded through refuseControl.
 
 // AccountAdmin is Account and API-Token administration: the eight
 // ControlActions above, authorized by the Control's Authorizer and recorded on
@@ -53,19 +26,11 @@ type AccountAdmin struct {
 	tokens       APITokenStore
 }
 
-// NewAccountAdmin returns an AccountAdmin over control and the two stores. All
-// three are required together — an Account store with no Token store can
-// create identities with no way to issue them a credential, and a Token store
-// with no Account store cannot resolve whose credential it is minting or
-// revoking; passing an incomplete set is a composition-root bug, so it panics
-// rather than degrading.
-//
-// It also requires a real Authorizer AND a real AuditSink, read through
-// control: an un-floored Account-administration surface is a fail-open no less
-// serious than an un-floored dispatch — every role would pass
-// account_role/account_disable/api_token_mint — and an unaudited one means
-// "who created this Account" is unanswerable after a compromise, exactly what
-// ADR-0025 forbids for the read lane.
+// NewAccountAdmin returns an AccountAdmin over control and the two stores, all required: an
+// incomplete set is a composition-root bug, so it panics rather than degrading. It also
+// panics without a real Authorizer and a real AuditSink: an un-floored surface would let
+// every role mint tokens and re-role Accounts, and an unaudited one leaves "who created this
+// Account" unanswerable after a compromise.
 func NewAccountAdmin(control *Control, accountStore AccountStore, tokens APITokenStore) *AccountAdmin {
 	if control == nil {
 		panic("capability: NewAccountAdmin: control must not be nil")
@@ -92,23 +57,14 @@ func newAccountAdmin(control *Control, accountStore AccountStore, tokens APIToke
 	return &AccountAdmin{control: control, accountStore: accountStore, tokens: tokens}
 }
 
-// ErrAccountsUnavailable is returned by every method in this file on an
-// AccountAdmin assembled with no store (unreachable through NewAccountAdmin) —
-// mirrors ErrQueriesUnavailable (readlane.go): never an empty slice or a zero
-// Account, either of which would be a claim about state this AccountAdmin has
-// not actually looked at.
+// ErrAccountsUnavailable is returned on an AccountAdmin assembled with no store (unreachable
+// through NewAccountAdmin): never an empty slice or a zero Account, either of which would be
+// a claim about state it has not looked at.
 var ErrAccountsUnavailable = errors.New("capability: account administration is not configured on this Relay")
 
-// ErrSelfTargeted is returned by SetAccountRole and by SetAccountEnabled(id,
-// false) when the acting Principal names itself: "an Account cannot change
-// its own role or disable itself". This is the ONLY rule in this file that
-// needs the ACTING Principal, which is why it lives here rather than in the
-// store: accounts.Repository has no notion of who is asking, only what is
-// being asked.
-//
-// Exported and typed like ErrJobNotRequestedByCaller, so a surface recognizes
-// it via errors.Is without string-matching. The refusal is audited via
-// refuseControl exactly like a role-floor denial.
+// ErrSelfTargeted is returned by SetAccountRole and by SetAccountEnabled(id, false) when the
+// acting Principal names itself. It lives here, not in the store, because only this layer
+// knows who is asking. The refusal is audited like a role-floor denial.
 var ErrSelfTargeted = errors.New("capability: an account cannot change its own role or disable itself")
 
 // SelfTargeted reports whether accountID names the acting Principal itself — the one test
@@ -120,7 +76,7 @@ func SelfTargeted(p Principal, accountID string) bool {
 }
 
 // RoleChangeCouldGrant reports whether changing an Account's role from `from` to `to` could
-// increase what that Account may do. It decides about the TARGET Account's own old and new
+// increase what that Account may do. It decides about the target Account's own old and new
 // role, never the caller's. Exported so a surface consumes the rule (for example to decide
 // whether a role change needs step-up) rather than re-derive it (invariant 10).
 //
@@ -187,19 +143,11 @@ func (a *AccountAdmin) CreateAccount(ctx context.Context, p Principal, acct acco
 	return created, nil
 }
 
-// SetAccountRole changes id's role. Authorized at ControlAccountRole;
-// refused with ErrSelfTargeted if the acting Principal names itself
-// (invariant: an Account cannot elevate itself); refused with
-// accounts.ErrLastAdmin if it would demote the last enabled admin (enforced
-// in the store, not here — see this file's header). The change is audited
-// (AccountAdminRole) with the new role.
-//
-// "Unconditional" for a caller that decided nothing from the current role
-// (the Control API). The store write is still a compare-and-set, against the
-// role this method reads just after authorizing, so ErrRoleChanged is
-// possible only if another writer lands between that read and the UPDATE; the
-// caller may simply retry. A surface whose own decision depended on the role
-// it read uses SetAccountRoleFrom.
+// SetAccountRole changes id's role. Authorized at ControlAccountRole; refused with
+// ErrSelfTargeted on itself and accounts.ErrLastAdmin (from the store) on the last enabled
+// admin; audited (AccountAdminRole). The write is a compare-and-set against the role read
+// just after authorizing, so ErrRoleChanged means another writer raced and the caller may
+// retry. A surface whose decision depended on the role it read uses SetAccountRoleFrom.
 func (a *AccountAdmin) SetAccountRole(ctx context.Context, p Principal, id string, role accounts.Role) error {
 	if a.accountStore == nil {
 		return ErrAccountsUnavailable
@@ -211,8 +159,7 @@ func (a *AccountAdmin) SetAccountRole(ctx context.Context, p Principal, id strin
 		return a.control.rec.refuseControl(ctx, p, ErrSelfTargeted)
 	}
 
-	// Validate before the read so an invalid role is a 400 whether or not
-	// the Account exists, as it was before the read was added.
+	// Validate before the read so an invalid role is a 400 whether or not the Account exists.
 	if !role.Valid() {
 		return accounts.ErrInvalidRole
 	}
@@ -262,14 +209,10 @@ func (a *AccountAdmin) setAccountRole(ctx context.Context, p Principal, id strin
 	return nil
 }
 
-// SetAccountEnabled enables or disables id. Authorized at
-// ControlAccountEnable/ControlAccountDisable depending on enabled; a disable
-// is refused with ErrSelfTargeted if the acting Principal names itself, and
-// with accounts.ErrLastAdmin if it would disable the last enabled admin
-// (enforced in the store). Enabling is never self-targeting-refused: this
-// mirrors the Control API's own rule that only self-DISABLE and self-
-// re-role are lockout risks. The change is audited (AccountAdminEnable/
-// AccountAdminDisable).
+// SetAccountEnabled enables or disables id. Authorized at ControlAccountEnable or
+// ControlAccountDisable; a disable is refused with ErrSelfTargeted on itself and
+// accounts.ErrLastAdmin (from the store) on the last enabled admin. Enabling is never
+// self-refused: only self-disable is a lockout risk. Audited (AccountAdminEnable/Disable).
 func (a *AccountAdmin) SetAccountEnabled(ctx context.Context, p Principal, id string, enabled bool) error {
 	if a.accountStore == nil {
 		return ErrAccountsUnavailable
@@ -313,12 +256,9 @@ func (a *AccountAdmin) APITokens(ctx context.Context, p Principal, accountID str
 	return a.tokens.List(ctx, accountID)
 }
 
-// MintAPIToken issues a new credential for accountID. Authorized at
-// ControlAPITokenMint. The audit event carries TokenID only — never the
-// returned Plaintext, which this method passes back to its caller untouched:
-// no log line, no audit field, no error-string interpolation ("the mint
-// audit row has no field a Plaintext could occupy", enforced structurally by
-// AccountAdminEvent's shape).
+// MintAPIToken issues a new credential for accountID. Authorized at ControlAPITokenMint. The
+// audit event carries TokenID only; the Plaintext goes back to the caller untouched, never
+// into a log line, audit field or error string (AccountAdminEvent has no field for it).
 func (a *AccountAdmin) MintAPIToken(ctx context.Context, p Principal, accountID, name string, lifetime APITokenLifetime) (accounts.APIToken, accounts.Plaintext, error) {
 	if a.tokens == nil || a.accountStore == nil {
 		return accounts.APIToken{}, accounts.Plaintext{}, ErrAccountsUnavailable

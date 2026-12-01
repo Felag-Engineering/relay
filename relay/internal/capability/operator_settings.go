@@ -42,18 +42,11 @@ type OperatorSettings struct {
 	MaxNodes int
 }
 
-// OperatorSettingsSource supplies the current OperatorSettings. It is the
-// settings seam: the composition root backs it with the live configuration
-// snapshot (RC-21) and RC-29 will back it with the store. No adapter holds
-// one (invariants 10 and 11).
-//
-// OperatorSettings must be safe for concurrent use and cheap: it is called
-// per request.
-//
-// Implementations must be pointer types (or otherwise comparable):
-// NewExecution compares sources by identity to refuse a split layer, and a
-// non-comparable dynamic type would panic with a runtime comparison error
-// instead of the intended message.
+// OperatorSettingsSource supplies the current OperatorSettings: the composition root backs it
+// with the live configuration snapshot (RC-21). No adapter holds one (invariants 10 and 11).
+// OperatorSettings must be cheap and safe for concurrent use; it is called per request.
+// Implementations must be comparable (pointer types): NewExecution compares sources by
+// identity to refuse a split layer.
 type OperatorSettingsSource interface {
 	OperatorSettings() OperatorSettings
 }

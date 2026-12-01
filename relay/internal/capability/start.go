@@ -10,21 +10,12 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// Start is Run's non-blocking sibling: the same pipeline, returning as
-// soon as the Job's Tasks and its dispatch intent are committed. The fan-out and
-// the post-dispatch accounting (metrics, the KindDispatch audit record) finish
-// in a background goroutine the Execution tracks (Drain). A surface that wants the
-// outcomes reads the Job back, or waits on StartedJob.Done.
-//
-// With an idempotency key, a call re-issued after a lost response is answered
-// with the Job the first call created and dispatches nothing. Whether a keyed
-// Job is persisted, still being created, or was never created is decided here,
-// never by an adapter: the adapter only renders what comes back.
-//
-// An error is a refusal, a park (*ParkedError) or a failure before the Job was
-// persisted. On the persisting engine path this call then dispatched nothing; a
-// dispatcher without that path (a test spy) runs the call whole, so an error from
-// the accounting after it can follow a dispatch.
+// Start is Run's non-blocking sibling: the same pipeline, returning once the Job's Tasks and
+// dispatch intent are committed; fan-out and accounting finish in a tracked background
+// goroutine (Drain). With an idempotency key, a re-issued call gets the first call's Job and
+// dispatches nothing; what became of a keyed Job is decided here, never by an adapter. An
+// error is a refusal, a park (*ParkedError) or a failure before the Job was persisted, after
+// which nothing was dispatched (except under a test dispatcher that runs the call whole).
 func (s *Execution) Start(ctx context.Context, p Principal, sel Selector, act jobs.Action, o StartOptions) (StartedJob, error) {
 	if !s.bgAcquire() {
 		return StartedJob{}, s.recordRefusal(ctx, p, sel, act, RefusalInternal, ErrDraining)
@@ -107,17 +98,11 @@ func closedChan() <-chan struct{} {
 	return c
 }
 
-// Drain waits for every background Job Start launched, or for ctx. It
-// dispatches nothing and changes no Job. Once it has been called Start refuses,
-// so a late call can never add work after Drain's Wait began, whatever the
-// transport does with an in-flight request.
-//
-// The composition root calls Drain on SIGTERM or SIGINT, under a fixed bound,
-// so a clean shutdown writes each finished Job's outcome record (EX-11) and
-// records any failed write on the Job (EX-66). A Job still running when ctx
-// ends is not cancelled; if the process then exits, its outcome record is lost,
-// but its dispatch intent was persisted before any Task was sent (EX-29) and
-// the daemon dedups by Task ID (invariant 4).
+// Drain waits for every background Job Start launched, or for ctx, changing nothing; once
+// called, Start refuses. The composition root calls it on shutdown under a fixed bound, so
+// finished Jobs get their outcome records (EX-11, EX-66). A Job still running is not
+// cancelled; if the process exits its outcome record is lost, but its intent was persisted
+// first (EX-29) and the daemon dedups by Task ID (invariant 4).
 func (s *Execution) Drain(ctx context.Context) error {
 	s.bgMu.Lock()
 	s.draining = true

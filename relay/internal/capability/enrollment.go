@@ -217,15 +217,10 @@ func (e *EnrollmentTokens) MintEnrollmentTokenFromForm(ctx context.Context, p Pr
 	return e.mint(ctx, p, EnrollmentMint{MaxUses: f.Nodes, TTL: f.TTL, InitialTags: f.InitialTags}, true)
 }
 
-// mint is the core under both entries.
-//
-// Authorization runs first, at ControlMintEnrollmentToken, so a refused caller
-// learns nothing about the input rules; a refusal is audited (invariant 10,
-// ADR-0032 decision 5, kept by ADR-0048). The form's count, the use limit and
-// the expiry bounds are refused unaudited. The token rules for initial tags are
-// the issuer's (ADR-0050); a machine Account naming one is an audited refusal.
-// When the mint cannot be recorded the token is withdrawn and nothing is
-// returned: no record names it and nobody will hold its join string. If the
+// mint is the core under both entries. Authorization runs first, so a refused caller learns
+// nothing about the input rules, and a refusal is audited (ADR-0032 decision 5); bound
+// violations are refused unaudited, and a machine Account naming an initial tag is an audited
+// refusal (ADR-0050). A mint that cannot be recorded is withdrawn and returns nothing; if the
 // withdrawal fails too the error is an *EnrollmentTokenLiveError naming the token.
 func (e *EnrollmentTokens) mint(ctx context.Context, p Principal, req EnrollmentMint, form bool) (MintedEnrollmentToken, error) {
 	if e.issuer == nil || e.rec == nil {
