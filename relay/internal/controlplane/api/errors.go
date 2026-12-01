@@ -43,25 +43,12 @@ const jsonMediaType = "application/json"
 
 // decodeJSON decodes r's body into dst, capped at maxRequestBodyBytes,
 // requiring the body to be declared application/json, and rejecting unknown
-// fields. Any error (an undeclared or wrong media type, malformed JSON, an
-// oversized body, or an unknown field) is returned as-is; every caller in this
-// package treats a non-nil error the same way: render a 400 problem response.
-//
-// # Why the media type is checked at all
-//
-// Without it, a body sent as text/plain still decoded — and text/plain is one
-// of the three media types an HTML form can POST with no CORS preflight. That
-// made every mutating route on this surface reachable by a cross-origin form
-// submission that carried whatever ambient credential the browser held, which
-// on an internal deployment is a sibling host away. DisallowUnknownFields
-// raised the bar (the form field name has to be a real field) but did not
-// close it: a form encodes as `name=value`, and for POST /api/v1/raw-exec the
-// `=` simply parks inside an argv element that is still a valid command.
-//
-// Requiring the header is the fail-closed direction, and it is the shape of
-// the hole that is closed rather than one credential's use of it — a request
-// that cannot declare a media type cannot be a form post, whatever credential
-// it presents.
+// fields. Any error is returned as-is; every caller renders it as a 400.
+// The media-type check is a CSRF guard: text/plain is a type an HTML form can
+// POST cross-origin with no CORS preflight, carrying the browser's ambient
+// credential, and a `name=value` form body can still decode into a valid argv
+// for POST /api/v1/raw-exec. A request that must declare application/json
+// cannot be a form post.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if got := mediaType(r.Header.Get("Content-Type")); got != jsonMediaType {
 		return fmt.Errorf("Content-Type must be %s, got %q", jsonMediaType, r.Header.Get("Content-Type"))

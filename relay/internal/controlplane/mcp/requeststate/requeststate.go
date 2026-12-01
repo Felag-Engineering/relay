@@ -1,64 +1,20 @@
-// Package requeststate seals and opens the MRTR requestState: an opaque
-// token an MCP client carries between the moment a mutate call is parked for
-// approval and the moment it answers, that the server can trust without
-// looking anything up.
+// Package requeststate seals and opens the MRTR requestState: an opaque token
+// an MCP client carries from a parked mutate call to its answer, which the
+// server trusts without a lookup (spec approval.md AP-65; ADR-0029).
 //
-// # What it binds and why the seal is load-bearing
+// A sealed state binds a format version, the Account ID, the approval Request
+// ID, the plan hash the approver saw, the tool name, an argument digest and an
+// expiry. The HMAC plus [State.Bind] is the only thing binding an answer to its
+// request; the plan hash itself is checked by approval.Request.Decide.
+// The key is 32 bytes from crypto/rand, minted per process, with no config,
+// flag, environment variable or file (invariant 11); a restart invalidates
+// every outstanding state, fail-closed (threat-model R27).
 //
-// A sealed state binds a format version, the calling Account's ID, the
-// approval Request's ID, the plan hash the approver saw, the tool name, a
-// canonical digest of the call's arguments, and an absolute expiry. At
-// decision time the seal — the HMAC plus [State.Bind] — is the ONLY thing
-// binding an answer to the request it purports to answer: a tampered state, a
-// state carried over from another request, another Account, another tool, or
-// different arguments is refused by the seal alone, never by a database
-// lookup. The plan hash travels inside the seal so the decision can be
-// checked against the plan the approver actually saw, by
-// approval.Request.Decide's ErrPlanChanged — this package does not compare it
-// itself; see [State.Bind]. Spec: docs/specs/approval.md AP-65. Owner
-// decisions: ADR-0029 decisions 5 and 6.
-//
-// # The key is process-lifetime, by construction
-//
-// A Sealer is keyed with 32 bytes from crypto/rand, minted once for the
-// process's lifetime — the same shape as consoleauth's CSRF pepper. There is
-// no config key, flag, environment variable or file for it: nothing on the
-// wire can reach it, so invariant 11 (the security floor) holds by
-// construction rather than by discipline. A restart, or a retry landing on a
-// replica with a different key, invalidates every outstanding state; Open
-// refuses it with ErrTampered, fail-closed. That cost is accepted, not
-// solved, here: threat-model R27 records it, with two candidate fixes and
-// neither chosen.
-//
-// # Replay is by design
-//
-// A seal is deterministic and carries no nonce: sealing the same fields under
-// the same key twice produces the same state, and a state opens as many
-// times as asked until its sealed expiry passes. Single use is enforced by
-// the caller's own controls, not here, in two places: approval.Request.Decide
-// refuses a second decision once the Request it names is no longer pending;
-// and, for a Request whose required approval count is greater than one —
-// where the Request stays pending after a first approval so a replayed state
-// still opens — Decide separately refuses a second decision from the same,
-// already-verified Account ID (the duplicate-decider check). That check
-// relies on Seal having refused to seal a state with an empty AccountID, so
-// the identity it compares against always came from a real seal, never a
-// zero value.
-//
-// # Holding a Sealer
-//
-// Callers obtain a *Sealer from [New] or [Mint] and hold the pointer, never
-// a Sealer value kept independently; the zero Sealer is not usable, and Seal
-// and Open on one refuse with ErrInvalidKey rather than sealing or opening
-// under an empty key. See the Sealer type's doc for precisely what redacts
-// the key, and why.
-//
-// # Import boundary
-//
-// This package must never import its parent package (mcp), approval, or
-// capability: a crypto primitive that seals and opens bytes decides nothing,
-// and every decision stays in the one file ADR-0029 decision 5 names.
-// .golangci.yml's requeststate-imports rule pins this.
+// Replay is by design: a seal is deterministic and opens until it expires.
+// Single use is the caller's: Decide refuses a decision on a non-pending
+// Request, and a second decision from the same Account, which relies on Seal
+// refusing an empty AccountID. This package decides nothing and must never
+// import mcp, approval or capability (.golangci.yml requeststate-imports).
 package requeststate
 
 import (
@@ -100,41 +56,22 @@ const macLabel = "relay-requeststate-v1\x00"
 const MaxFieldBytes = 256
 
 // MaxEncodedBytes bounds a sealed state Open will consider, checked before
-// any decode or MAC work.
-//
-// Arithmetic (proven by TestSeal_StaysUnderClientRequestStateLimit, not only
-// asserted here): the four string fields are restricted to the byte alphabet
-// fieldByteOK accepts, none of which encoding/json escapes, so each field's
-// JSON form is exactly its byte length plus two quote bytes. The payload
-// marshals as `{"v":1,"a":"...","r":"...","p":"...","t":"...","d":"...","e":...}`;
-// worst case:
-//
-//	1                            "{"
-//	+ 5                          "v":1
-//	+ 4 x (4 + MaxFieldBytes+2)  "a":"...", "r":"...", "p":"...", "t":"..." = 1048
-//	+ 70                         "d":"...", the hex ArgsDigest (64 hex + 2 quotes + `"d":`)
-//	+ 24                         "e":..., an int64 with a sign (20 digits) + `"e":`
-//	+ 6                          the six commas between the seven fields
-//	+ 1                          "}"
-//	                                                              body     = 1155
-//
-// + 32 MAC bytes = 1187. Base64 (RawURLEncoding) expands that to
-// ceil(1187*4/3) = 1583, + the 4-byte prefix = 1587 — comfortably under
-// MaxEncodedBytes, and far under Gleipnir's 16 KiB requestState limit.
+// any decode or MAC work. The worst-case sealed state is 1587 bytes: four
+// fields of at most MaxFieldBytes from fieldByteOK's unescaped alphabet, the
+// hex digest and an int64 expiry make a 1155-byte JSON body, plus a 32-byte
+// MAC, base64url-encoded, plus the prefix
+// (TestSeal_StaysUnderClientRequestStateLimit). That is far under Gleipnir's
+// 16 KiB requestState limit.
 const MaxEncodedBytes = 2048
 
 // macLen is the length, in bytes, of an HMAC-SHA256 tag.
 const macLen = sha256.Size
 
 // base64URLByteOK reports whether b is a byte of unpadded base64url
-// (RFC 4648 §5): A-Z, a-z, 0-9, '-' or '_'. Open checks every byte of the
-// encoded remainder against this before decoding it, because
-// base64.Encoding's decoder silently skips CR and LF rather than rejecting
-// them (kept, upstream, for compatibility with PEM-wrapped input): without
-// this check, "rs1.AB\r\nCD..." decodes to the exact same bytes as the
-// canonical "rs1.ABCD...", so the encoded string would not uniquely
-// determine the sealed state. TestOpen_RefusesTamperedState proves the
-// rejection.
+// (RFC 4648 §5). Open checks every encoded byte against it before decoding,
+// because the base64 decoder silently skips CR and LF, so without the check
+// the encoded string would not uniquely determine the sealed state
+// (TestOpen_RefusesTamperedState).
 func base64URLByteOK(b byte) bool {
 	switch {
 	case b >= 'A' && b <= 'Z', b >= 'a' && b <= 'z', b >= '0' && b <= '9':
@@ -281,43 +218,12 @@ var (
 const redactedKey = "requeststate.Sealer{mac:REDACTED}"
 
 // Sealer seals and opens request states under one process-lifetime key.
-// Construct with New or Mint; callers hold only the returned *Sealer, never
-// a dereferenced Sealer value they keep around independently. The zero
-// Sealer is not usable: Seal and Open on it refuse with ErrInvalidKey rather
-// than operating under an empty key.
-//
-// The key is held only inside a closure (mac func([]byte) []byte, computing
-// the MAC over its argument under the key it closes over), never as a
-// byte-shaped field, because a closure is what redacts it under every fmt
-// verb — not only the ones this type's own String/GoString/LogValue
-// methods intercept.
-//
-// An earlier version held the key behind a single pointer
-// (key *[KeyBytes]byte), reasoning that fmt and slog cannot invoke a
-// value's String, GoString or LogValue method through an unexported struct
-// field (reflect.Value.Interface panics on a value reached that way), so
-// they fall back to printing the field's raw representation, and a
-// pointer's raw representation is only its address. That holds for %v, %+v
-// and %#v, but not for a verb a pointer doesn't support (%s, %q, %x, %d):
-// fmt's bad-verb path re-renders the offending value from scratch with %v
-// at depth 0 (see fmt's badVerb), which re-triggers the pointer-to-array
-// auto-dereference fmt normally reserves for a verb's own top-level
-// argument — printing the key as a decimal byte list even though the
-// pointer sat several levels deep inside an unexported field. A
-// double-indirected key (**[KeyBytes]byte) defeats that specific
-// depth-reset path too (the auto-dereference only fires when the pointer's
-// immediate element is an array, slice, struct or map, and *[KeyBytes]byte
-// is none of those), but it depends on fmt's internal, undocumented
-// behaviour rather than on a documented guarantee. A closure has no
-// byte-shaped representation for any fallback path to fall back to:
-// reflect cannot inspect a func value's closed-over variables under any
-// verb, at any depth, full stop — so the closure is the more structurally
-// robust of the two fixes, and the one this type uses.
-//
-// String, GoString and LogValue are declared on the value receiver too, so
-// that a Sealer or *Sealer formatted directly (not reached through another
-// struct's unexported field) also redacts explicitly rather than relying on
-// the closure alone.
+// Construct with New or Mint and hold only the returned *Sealer; the zero
+// Sealer refuses Seal and Open with ErrInvalidKey. The key lives only inside
+// the mac closure, never in a byte-shaped field: fmt's bad-verb path can
+// re-render a pointer-to-array key reached through an unexported field as its
+// bytes, but reflect cannot inspect a func's closed-over variables under any
+// verb. String, GoString and LogValue also redact a Sealer formatted directly.
 type Sealer struct {
 	mac func(msg []byte) []byte
 }
@@ -383,16 +289,10 @@ func isAllZero(b []byte) bool {
 }
 
 // fieldByteOK reports whether b is allowed in AccountID, RequestID, PlanHash
-// or Tool: printable ASCII (0x21..0x7E) excluding double quote, backslash,
-// less-than, greater-than and ampersand — the bytes encoding/json escapes
-// (the latter three only under its default HTML-escaping). Every real value
-// already fits this set: hex request and plan-hash strings, "acct-" plus hex
-// Account IDs, and snake_case MCP tool names. Restricting to it makes each
-// field's JSON form exactly its byte length plus two quotes, which is what
-// makes MaxEncodedBytes' bound closed-form and the round trip exact — an
-// escaped byte would need the decoder to unescape it, and invalid UTF-8 or
-// U+2028/U+2029 (which encoding/json also escapes) are excluded structurally
-// rather than by a separate UTF-8 check.
+// or Tool: printable ASCII (0x21..0x7E) except the bytes encoding/json escapes
+// (double quote, backslash, <, > and &). Every real value fits. It makes each
+// field's JSON form exactly its length plus two quotes, so MaxEncodedBytes is
+// closed-form and the round trip exact, and excludes invalid UTF-8 structurally.
 func fieldByteOK(b byte) bool {
 	if b < 0x21 || b > 0x7E {
 		return false
@@ -489,17 +389,10 @@ func (s *Sealer) Seal(st State) (string, error) {
 }
 
 // Open validates and decodes state, sealed by Seal under the same key, as of
-// now. now must be the caller's current time; a zero now is refused with
-// ErrExpired rather than treated as "always valid". Every error path returns
-// the zero State.
-//
-// Open alone does not check that the opened State belongs to the current
-// caller, request or call — that is [State.Bind]'s job, and skipping it
-// fails open on a cross-account, cross-request, wrong-tool or wrong-args
-// state. Open stays exported for callers that need the opened State before
-// deciding how to bind it (and for this package's own tests); the answer
-// path itself must use [Sealer.OpenFor], which never returns an unbound
-// State.
+// now; a zero now is refused with ErrExpired. Every error returns the zero
+// State. Open does not check that the State belongs to the current caller,
+// request or call: that is [State.Bind]'s job, so the answer path must use
+// [Sealer.OpenFor], which never returns an unbound State.
 func (s *Sealer) Open(state string, now time.Time) (State, error) {
 	if err := s.usable(); err != nil {
 		return State{}, err

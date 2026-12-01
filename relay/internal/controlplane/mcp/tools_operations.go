@@ -87,7 +87,7 @@ func templatePurpose(t nodevocab.Template) string {
 // "type, required/optional. constraint prose." shape opvocab uses for native
 // arguments, so a model reads both kinds of entry the same way. Every slot is
 // required (the daemon's engine has no optional slots today) and the charsets
-// mirror daemon/src/operations/template.rs's SlotType::validate.
+// mirror daemon/crates/relay-ops/src/operations/template.rs's SlotType::validate.
 func slotConstraintProse(sl nodevocab.Slot) string {
 	switch sl.Type {
 	case "identifier":
@@ -146,10 +146,8 @@ func registerOperationTools(srv *sdkmcp.Server, ops OperationLister, lane ReadLa
 			case errors.Is(err, capability.ErrNodeNotFound):
 				return nil, ListOperationsOutput{}, fmt.Errorf("node %q not found", in.NodeID)
 			case errors.Is(err, capability.ErrInvalidFilter):
-				// The lane's before-any-record bound on an oversized node_id
-				// renders "capability: invalid query filter: …", the same
-				// internal-prefix leak fixed for describe_node — mapped the
-				// same way (security review, cycle 2, LOW 5).
+				// The lane's bound on an oversized node_id carries an internal package prefix
+				// that must not reach the caller, so it is mapped as in describe_node.
 				return nil, ListOperationsOutput{}, errors.New("invalid node_id: must be 1-256 bytes")
 			}
 			return nil, ListOperationsOutput{}, err

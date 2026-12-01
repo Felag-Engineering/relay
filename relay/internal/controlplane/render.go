@@ -9,17 +9,12 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// The renderers below turn what the capability layer already decided — a
-// capability.PlanResult, a Job's persisted Tasks — into the values both
-// execution surfaces put on the wire. They are pure presentation: nothing
-// here dispatches, evaluates Policy, or chooses an outcome (invariant 10).
-//
-// Each surface keeps its own tagged output structs, because the two wire
-// contracts differ in omitempty and schema annotations. The Rendered* types
-// carry no tags and list the same fields, in the same order and of the same
-// types, as those surface structs, so a surface converts with a plain Go
-// struct conversion (tags are ignored by it). A field added to one side but
-// not the other stops compiling rather than silently drifting.
+// The renderers below turn what the capability layer already decided (a
+// capability.PlanResult, a Job's persisted Tasks) into the values both
+// execution surfaces put on the wire. They are pure presentation (invariant 10).
+// The Rendered* types are untagged and list the same fields, in the same order
+// and types, as each surface's tagged structs, so a surface converts with a
+// plain struct conversion and a field added to one side alone stops compiling.
 
 // MapSlice renders each element of in through f, in order. The result is never
 // nil, so an empty input encodes as a JSON array rather than null.
@@ -121,17 +116,12 @@ type RenderedPlan struct {
 }
 
 // ExitCode returns the exit_code to render for task, or nil when no real
-// process exit status exists — the did-not-run disambiguation (see
-// each surface's per-Node result doc comment). A real status exists only when
-// the Task actually resolved as success/failure AND the daemon reported a
-// non-negative code: the daemon's -1 "no exit status" sentinel (spawn failure,
-// wait failure, signal-kill, timeout/cancel kill, denied-before-spawn — a real
-// Unix exit status is always 0-255), the Relay's synthesized zero value
-// (unreachable, version_refused), and the Relay's own -1 on a
-// failure row whose daemon report the wire boundary refused as a protocol
-// violation (it may well have executed; what happened is unknown) all render
-// as no exit_code at all. This is pure presentation — the stored jobs.Task
-// and the wire contract (/proto) are untouched.
+// process exit status exists. A real status exists only when the Task resolved
+// as success or failure and the daemon reported a non-negative code; the
+// daemon's -1 sentinel, the Relay's synthesized zero (unreachable,
+// version_refused) and the Relay's -1 on a report refused as a protocol
+// violation all render as no exit_code. Presentation only: the stored jobs.Task
+// and /proto are untouched.
 func ExitCode(task jobs.Task) *int32 {
 	switch task.Outcome {
 	case jobs.OutcomeSuccess, jobs.OutcomeFailure:
@@ -226,20 +216,12 @@ func RenderJobResult(job jobs.Job, tasks []jobs.Task) RenderedJob {
 	return out
 }
 
-// RenderPlan renders a capability.PlanResult: verdicts sorted by NodeID for a
-// stable response, and WouldBeRejected derived from pr.NoNodesMatched (reason
-// "no_nodes_matched"), else pr.CapExceeded (reason "exceeds_cap"), else
-// pr.Frozen (reason "frozen"). A zero match is reported first because
-// Verdicts is empty and nothing would dispatch even after a Freeze lifted —
-// the same "the reason nothing was asked" rule that already puts exceeds_cap
-// ahead of frozen. Zero-match and over-cap cannot occur together under
-// BlastCap, whose caps are clamped positive. A Plan can otherwise be both
-// over-cap and Frozen at once (Execution.Plan computes Frozen before the cap
-// check); the over-cap report takes priority there since it is the reason the
-// query fan-out never even ran (Verdicts is empty in that case too).
-//
-// The ordering reports decisions the capability layer already made; it
-// decides nothing itself.
+// RenderPlan renders a capability.PlanResult: verdicts sorted by NodeID, and
+// WouldBeRejected from pr.NoNodesMatched ("no_nodes_matched"), else
+// pr.CapExceeded ("exceeds_cap"), else pr.Frozen ("frozen"). The order puts
+// first the reason nothing was asked: on zero match or over-cap Verdicts is
+// empty and nothing would dispatch even once a Freeze lifted. It reports
+// decisions the capability layer already made and decides nothing itself.
 func RenderPlan(pr capability.PlanResult) RenderedPlan {
 	verdicts := make([]RenderedVerdict, 0, len(pr.Verdicts))
 	for _, v := range pr.Verdicts {

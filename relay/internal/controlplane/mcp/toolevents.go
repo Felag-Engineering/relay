@@ -11,27 +11,14 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/textbound"
 )
 
-// Tool-call observability (D9 in docs/design/console/99-open-decisions.md).
-//
-// The audit trail (readaudit.go) and this seam answer different
-// questions: readaudit is a durable, append-only record of the four
-// non-dispatching read tools; this is a best-effort, in-process feed for the
-// Admin Console's live view, covering EVERY tool call — read and execution
-// alike, including run_operation/raw_exec — through one choke point (the
-// receiving middleware below) rather than a call site per tool.
-//
-// **Arguments only, never results.** A ToolCallEvent says who called which
-// tool with what arguments — file paths, Selectors, and for raw_exec the
-// full argv, which is the entire point of this publisher — and never what
-// came back. Adding a result/output/content field to ToolCallEvent is
-// precisely the failure internal/events' no_read_output_test.go (and this
-// package's own TestToolCallEventHasNoResultField, no_dispatch_test.go)
-// exist to catch structurally, not just by convention (ADR-0025).
-//
-// Mirrors readaudit.go's shape exactly: a data struct, a write-only
-// interface, and a helper — naming no capability identifier, so this file
-// is STRICT under no_dispatch_test.go even though it sits
-// on the execution tools' call path too.
+// Tool-call observability (D9 in docs/design/console/99-open-decisions.md): a
+// best-effort, in-process feed for the Admin Console's live view of every tool
+// call, read and execution alike, through one choke point (the receiving
+// middleware below). Unlike readaudit.go's durable audit record, it carries
+// arguments only, never results (ADR-0025): TestToolCallEventHasNoResultField
+// and internal/events' no_read_output_test.go guard that structurally. It
+// names no capability identifier, so this file is strict under
+// no_dispatch_test.go.
 
 // ToolCallEvent is one MCP tools/call invocation. toolCallMiddleware
 // publishes it before calling the handler, by convention (see that
@@ -39,11 +26,9 @@ import (
 // the field allowlist below is what actually guarantees a result can never
 // be stored on it.
 type ToolCallEvent struct {
-	// Tool is the MCP tool name, e.g. "raw_exec", capped at
-	// maxToolNameBytes by boundedToolName — this is observed BEFORE the SDK
-	// has validated params.Name against the registered tool set, so an
-	// unbounded caller-supplied name must never reach it (or, in turn, any
-	// consumer that logs or renders it, e.g. cmd/relay's toolCallObserver).
+	// Tool is the MCP tool name, e.g. "raw_exec", capped at maxToolNameBytes:
+	// it is observed before the SDK validates params.Name against the registered
+	// tools, so an unbounded caller-supplied name must never reach a consumer.
 	Tool string
 
 	// Arguments renders each top-level argument as compact JSON text
@@ -70,11 +55,9 @@ type ToolCallObserver interface {
 }
 
 // maxArgumentsBytes bounds the total rendered size of one ToolCallEvent's
-// Arguments — KEYS as well as values (S2, review-feedback.md cycle 2): a
-// budget that only charged rendered values let a caller send many huge keys
-// with empty values and retain unbounded bytes while reporting
-// truncated=false. Bounding matters: the event bus's ring holds 1,000 of
-// these, and raw_exec's argv is caller-controlled.
+// Arguments, keys as well as values: charging values alone would let many
+// huge keys with empty values retain unbounded bytes untruncated. The event
+// bus's ring holds 1,000 of these, and raw_exec's argv is caller-controlled.
 const maxArgumentsBytes = 4096
 
 // maxArgumentEntries caps the number of Arguments entries published per
@@ -83,26 +66,17 @@ const maxArgumentsBytes = 4096
 // still costs one map entry apiece.
 const maxArgumentEntries = 64
 
-// maxToolNameBytes bounds the published MCP tool name. This middleware
-// observes the call BEFORE the SDK has validated that params.Name names a
-// registered tool, so an unbounded caller-supplied string must not reach
-// the bus unchecked.
+// maxToolNameBytes bounds the published MCP tool name: the middleware observes
+// the call before the SDK has validated that params.Name names a registered
+// tool.
 const maxToolNameBytes = 128
 
 // toolCallMiddleware returns a receiving middleware that publishes a
-// ToolCallEvent for every "tools/call" request (the SDK's unexported
-// methodCallTool literal — sdkmcp does not export the constant, so this
-// compares against the literal method name directly) and nothing else, then
-// calls next.
-//
-// Publishing BEFORE next runs backstops internal/events' stdlib-only import
-// and ToolCallEvent's closed field set, but — unlike those two, which the
-// AST guards in no_read_output_test.go/no_dispatch_test.go actually
-// enforce — it is a convention held in this one function body, not
-// something the guards verify (S4, review-feedback.md cycle 2): this
-// closure DOES receive next's return value below, so a future edit could
-// move the o.ToolCall call after it. What stops a result being stored even
-// then is ToolCallEvent's closed field set, which has nowhere to put one.
+// ToolCallEvent for every "tools/call" request (sdkmcp does not export the
+// method constant, so the literal is compared) and nothing else, then calls
+// next. Publishing before next runs is a convention of this function body, not
+// something the AST guards verify; ToolCallEvent's closed field set is what
+// stops a result being stored even if the call moved after next.
 func toolCallMiddleware(o ToolCallObserver) sdkmcp.Middleware {
 	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
 		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
@@ -121,21 +95,12 @@ func toolCallMiddleware(o ToolCallObserver) sdkmcp.Middleware {
 	}
 }
 
-// argumentsFromRaw unmarshals raw (a tools/call request's raw JSON
-// arguments object) into a flat map of rendered values: a JSON string value
-// is unquoted, everything else (number, bool, object, array, null) is
-// rendered as compact JSON text.
-//
-// Keys are visited in sorted order so the budget below truncates
-// deterministically. The budget charges BOTH the key and the rendered
-// value against maxArgumentsBytes — charging values alone let a caller
-// send many huge keys with empty values and retain unbounded bytes while
-// truncated stayed false (S2, review-feedback.md cycle 2). Once adding an
-// entry would exceed maxArgumentsBytes, or maxArgumentEntries entries have
-// already been added, that entry (and every one after it, in sorted order)
-// is dropped and truncated is reported true — an entry large enough to
-// blow the budget by itself (raw_exec's argv, most plausibly) is dropped
-// whole rather than emitted as a partial, possibly-malformed JSON fragment.
+// argumentsFromRaw unmarshals a tools/call request's raw JSON arguments into a
+// flat map: a JSON string is unquoted, anything else rendered as compact JSON.
+// Keys are visited in sorted order so truncation is deterministic. Each key and
+// value is charged against maxArgumentsBytes; once an entry would exceed it, or
+// maxArgumentEntries is reached, that entry and every later one is dropped
+// whole (never a partial JSON fragment) and truncated is true.
 func argumentsFromRaw(raw json.RawMessage) (args map[string]string, truncated bool) {
 	if len(raw) == 0 {
 		return nil, false

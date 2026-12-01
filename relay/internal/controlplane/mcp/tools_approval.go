@@ -16,52 +16,14 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/controlplane/mcp/requeststate"
 )
 
-// tools_approval.go accepts an MRTR answer to a parked approval (ADR-0029
-// decision 6) and renders the outcome of the answered retry.
-//
-// It records the answer only through the capability layer's single in-band
-// entry point (AnswerElicited), which sets the channel itself, so this file,
-// like every file in the package, names no decision identifier and no channel
-// (ADR-0047 decision 4). no_decision_test.go scans it. The channel it renders
-// is the one the capability layer recorded for the answer, read back from the
-// returned Request.
-//
-// # What this file may and may not assume
-//
-// It may hand an answer to the capability layer. It may NOT decide what an
-// answer means: the eligibility rules (machine self-decision, plan binding,
-// expiry, the first Decision ending a request) all live in package approval and are
-// enforced by Request.Decide on the way to the store. This file supplies three
-// facts and nothing else: WHO was authenticated, WHAT they answered, and which
-// sealed request and plan the answer is for.
-//
-// # Why the approver is asserted, never verified
-//
-// The retried call arrives on the requesting session's credential. Relay
-// therefore knows which Account made the call and cannot know whether a human
-// answered, only that the client says one did. So the responder travels in the
-// ASSERTED attribution lane (capability.Assertions.OnBehalfOf), which is masked
-// from authorization by construction and lands in the audit trail's asserted
-// columns. `approved_by` stays the verified Account; `on_behalf_of` carries
-// the claim. An auditor can always tell the two apart, which is the entire
-// point of recording them separately (ADR-0029 decision 2).
-//
-// What a responder assertion means turns on the session, by the capability
-// layer's one rule (capability.ElicitedResponderRule): on a signed-in human
-// session any answered retry is that human's own verified in-band decision
-// and a present responder is ignored, never written to the asserted lane
-// (AP-79); on an API-token session the responder is optional, and recorded as
-// asserted when present (AP-87); on every other session a responder assertion
-// with gate permission is required, otherwise the retry is refused as a
-// machine self-decision (AP-87). Acceptance never reads the declared client
-// name (AP-86); whether a client is asked at all turns on its advertising
-// elicitation, in elicit.go's clientCanBeAsked, which isAnsweredRetry also
-// applies.
-//
-// tools_execution.go's run_operation and raw_exec are the only callers of
-// acceptElicitedAnswer: a retry carrying requestState/inputResponses is
-// accepted here first, and tools_execution.go's answerThenDispatch then
-// re-enters the whole dispatch pipeline once.
+// tools_approval.go accepts an MRTR answer to a parked approval (ADR-0029)
+// and renders the outcome of the answered retry. It records the answer only
+// through the capability layer's in-band entry point (AnswerElicited), which
+// sets the channel, so it names no decision identifier and no channel
+// (ADR-0047; no_decision_test.go). It supplies only who was authenticated,
+// what they answered, and which sealed request and plan the answer is for; the
+// eligibility rules are package approval's. The responder is asserted, never
+// verified (capability.ElicitedResponderRule, AP-79, AP-87; ADR-0029).
 
 // ApprovalAnswerer records an elicited answer to a parked approval Request.
 //
@@ -112,25 +74,11 @@ func (noNamedApproverError) Unwrap() error { return approval.ErrMachineSelfDecis
 var errNoNamedApprover error = noNamedApproverError{}
 
 // assertedApprover validates and trims a caller-asserted approver identity,
-// the answered retry's responder username (ADR-0029 decision 2).
-//
-// Order is load-bearing:
-//
-//  1. Blank after trimming (including a lone tab, CR, or nothing at all) is
-//     read as NO assertion — a machine self-decision — not a malformed value.
-//  2. Everything else is validated on the UNTRIMMED raw value against
-//     audit.ValidateAsserted's rule (at most audit.MaxAssertedFieldBytes
-//     bytes, no control characters), reusing that rule rather than
-//     reimplementing it. This is deliberate: strings.TrimSpace strips
-//     leading/trailing tab, LF, VT, FF, CR and U+0085, which are themselves
-//     control characters, so validating the TRIMMED value would silently
-//     remove them — truncation by another name. Validating raw refuses
-//     "alice\r\n", "alice"+U+0085, and "\talice" outright. The 256-byte bound
-//     also applies to the raw value as received: a value whose raw length
-//     exceeds the bound is refused even if trimming would bring it under.
-//  3. The value RETURNED is trimmed: surrounding ASCII spaces (not control
-//     characters) still pass validation and are trimmed from what gets
-//     recorded ("  alice  " -> "alice").
+// the answered retry's responder username (ADR-0029). Order is load-bearing:
+// blank after trimming is no assertion (a machine self-decision); otherwise the
+// untrimmed value is validated by audit.ValidateAsserted, because TrimSpace
+// would silently strip control characters (and a raw value over the bound is
+// refused even if trimming would fit it); the trimmed value is what is returned.
 func assertedApprover(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -233,16 +181,10 @@ type responderAssertion struct {
 }
 
 // recognisedResponder reads meta[responderMetaKey] as a responderAssertion,
-// or reports ok=false if it is absent, not an object, or missing either
-// field as a string.
-//
-// Deliberately exact-key map lookups with .(string) assertions rather than a
-// JSON round-trip into a tagged struct: encoding/json matches field names
-// CASE-INSENSITIVELY when no exact match exists, so an object keyed "Gate",
-// or one carrying both "gate":"information" and "GATE":"permission", would
-// be ambiguous on a security gate. Only the exact lowercase keys "gate" and
-// "username" count; a case-variant key is unrecognised, not merely
-// differently-cased.
+// or reports ok=false if it is absent, not an object, or missing either field
+// as a string. Exact-key lookups, not a JSON round-trip into a tagged struct:
+// encoding/json matches field names case-insensitively, which would make
+// "Gate" or a "gate"/"GATE" pair ambiguous on a security gate.
 func recognisedResponder(meta sdkmcp.Meta) (responderAssertion, bool) {
 	v, ok := meta[responderMetaKey]
 	if !ok {
@@ -286,49 +228,14 @@ const (
 	elicitedLapsed
 )
 
-// elicitedAnswerResult is acceptElicitedAnswer's return value.
-//
-// It holds NO approval.Request and NO approval.Decision, deliberately: a
-// refused decision's Request can carry OTHER approvers' identities and
-// reasons (DecideApproval, which AnswerElicited delegates to, returns it
-// whatever the caller's eligibility turned out to be — see requestOnRefusal),
-// so from a refusal only State, JobID and ExpiresAt are copied here, and
-// nothing that renders
-// this type can reach Decisions, RequestedBy, Summary or Require.
-//
-// Err nil means this answer was recorded AND audited. A non-nil Err does NOT
-// by itself mean nothing was recorded: a non-domain error — the audit write
-// failing after the decision was already made durable — can follow a
-// recorded decision. Such an Err is still classified elicitedRefused with no
-// state copied, and a caller rendering it must not claim the answer was
-// ignored; it must say the decision may have been recorded and point at
-// the Control API's approval read to confirm. Every refusal THIS FILE
-// makes before the answerer is even called (an unbound state, a malformed
-// responder, a machine self-decision) records nothing, full stop.
-//
-// A decline never yields elicitedApproved. A human's "no" that capability
-// refuses because the Request was already approved out of band (a different
-// approver, a different channel) is classified elicitedRefused with Err kept
-// and State/JobID/ExpiresAt copied, so a caller can say "your decline was
-// not recorded; the request was already approved" without dispatching on the
-// decliner's behalf. The one exception is an approved Request with a Job
-// already bound: that stays elicitedApprovedJobBound for EITHER answer,
-// because re-attaching to an existing Job (AP-67) dispatches nothing new.
-//
-// Callers branch on Outcome alone, never on whether Err is nil: Err is not a
-// "did this fail" flag. elicitedApproved and elicitedApprovedJobBound can
-// both carry a non-nil Err (ErrNotPending, the
-// requestOnRefusal shape above) when the Request had already moved before
-// this answer landed — that is a recorded decision, not a failure, and the
-// Outcome says so. elicitedApprovedJobBound returned for a DECLINE means
-// THIS decline was never recorded: a Job was already bound by another
-// approver's answer before this one arrived. A caller must render that as
-// "your decline was not recorded; the request was already approved and
-// dispatched" — never as if the decliner had approved it — even though
-// re-attaching to the existing Job (AP-67) is still safe, because it
-// dispatches nothing new.
-//
-// This type must never be widened to carry the Request or its Decisions.
+// elicitedAnswerResult is acceptElicitedAnswer's return value. It holds no
+// approval.Request or Decision: a refused Request can carry other approvers'
+// identities and reasons, so only State, JobID and ExpiresAt are copied. It
+// must never be widened to carry them. Callers branch on Outcome alone, never
+// on Err: Err nil means recorded and audited, but a non-nil Err can follow a
+// recorded decision (an audit write failing after it was durable), and a
+// decline that finds the Request already approved, or a Job already bound,
+// was not recorded and must never render as the decliner's approval.
 type elicitedAnswerResult struct {
 	Outcome elicitedOutcome
 	// RequestID and PlanHash are read from the verified SEAL, never from the
@@ -339,15 +246,10 @@ type elicitedAnswerResult struct {
 	State     approval.State
 	JobID     string
 	ExpiresAt time.Time
-	// stateReported is true only where State/JobID/ExpiresAt were actually
-	// copied from capability's Request: classifyElicitedDecision's err == nil
-	// branch, and its ErrNotPending branch when req.ID !=
-	// "". approval.StatePending is the zero value, so a zero State does not
-	// by itself mean "unknown" — without this flag, a refusal made before the
-	// answerer was even called (an unbound state, a malformed responder), or a
-	// non-domain failure, would render as state "pending", which may be
-	// untrue. A caller rendering a refusal (refusalOutput) must copy
-	// State/JobID/ExpiresAt only when this is true.
+	// stateReported is true only where State, JobID and ExpiresAt were copied
+	// from capability's Request. approval.StatePending is the zero value, so
+	// without it a refusal made before the answerer ran would render as
+	// "pending"; refusalOutput copies the state only when this is true.
 	stateReported bool
 	// Channel is the recorded Decision's channel, copied as a string, set only
 	// when Err is nil. One string copied from one Decision is not the Decisions.
@@ -385,49 +287,22 @@ type elicitedAnswer struct {
 	CallMeta sdkmcp.Meta
 	// Tool is the retried call's params.name.
 	Tool string
-	// ArgsDigest must be computed EXACTLY as emission computes it:
-	// requeststate.DigestArgs(json.Marshal(the handler's TYPED input value —
-	// runOperationInput or rawExecInput)), the same computation elicit.go's
-	// callArgsDigest performs when the tool handler parks the dispatch and
-	// seals the state. NEVER over the raw wire bytes of
-	// params.arguments: a retry's arguments can reorder keys, add
-	// whitespace, or otherwise differ byte-for-byte from what was
-	// originally sent while still decoding to an identical typed value, and
-	// only digesting the re-marshalled typed value survives that. Supplying
-	// this digest on the retried call is the caller wiring's job, not this
-	// function's — a caller that digests a different
-	// representation (e.g. the raw bytes) makes every answer refuse (fail
-	// closed, but a functional bug, not a security one). This function never
-	// digests arguments itself.
+	// ArgsDigest must be computed exactly as emission computes it:
+	// requeststate.DigestArgs over json.Marshal of the handler's typed input,
+	// never the raw wire bytes, which a retry may reorder while decoding to the
+	// same value. A different representation makes every answer refuse (fail
+	// closed). This function never digests arguments itself.
 	ArgsDigest requeststate.Digest
 }
 
 // acceptElicitedAnswer verifies and records one MRTR answer to a parked
-// approval, returning a classification the caller can render without
-// re-deciding anything.
-//
-// AP-87 and AP-79 govern which approver gets recorded, by
-// capability.ElicitedResponderRule: on a signed-in human session any answered
-// retry is that human's own verified decision, whatever the declared client
-// name and whatever any responder assertion says — a present one is ignored,
-// and nothing is written to the asserted lane (AP-79). On an API-token session
-// a responder is optional, but a present one must be a valid permission
-// answer, and is recorded as asserted (AP-87). On every other session a
-// responder assertion with gate permission is required (AP-87).
-//
-// open and now are parameters rather than server fields so this function
-// stays testable in isolation and so this issue does not have to touch
-// mcp.go. open is the questioner's binding-checked stateOpener (elicit.go,
-// questioner.opener) — never the Sealer itself: key custody stays in
-// elicit.go's newQuestioner, and this file can only open a state bound to
-// the call it is given, never unbound. tools_execution.go's answerThenDispatch
-// wires this function into run_operation/raw_exec's retry path.
-//
-// The machine-self-decision refusal (errNoNamedApprover) must be rendered
-// AS-IS by the caller, never through renderApprovalError (AP-87).
-//
-// Every failure before the answerer is called returns elicitedRefused with Err
-// set and the answerer NOT called — nothing is recorded.
+// approval, returning a classification the caller renders without re-deciding
+// anything. Which approver is recorded follows capability.ElicitedResponderRule
+// (AP-79, AP-87). open is the questioner's binding-checked stateOpener, never
+// the Sealer, so this file can open only a state bound to the given call. The
+// machine-self-decision refusal (errNoNamedApprover) is rendered as-is, never
+// through renderApprovalError (AP-87). Every failure before the answerer is
+// called returns elicitedRefused with nothing recorded.
 func acceptElicitedAnswer(ctx context.Context, answerer ApprovalAnswerer, open stateOpener, now time.Time, p capability.Principal, in elicitedAnswer) elicitedAnswerResult {
 	if answerer == nil {
 		return elicitedAnswerResult{Outcome: elicitedRefused, Err: capability.ErrApprovalUnavailable}
@@ -582,16 +457,10 @@ func recordedIdentification(req approval.Request, accountID string) string {
 }
 
 // classifyElicitedDecision turns what capability.Approvals.AnswerElicited
-// returned into an elicitedOutcome, deciding nothing itself: it only reads
-// the state the domain already decided.
-//
-// req is the Request AnswerElicited returned; err is its error, or nil. On
-// ErrNotPending capability returns the Request as it
-// now stands (requestOnRefusal); on every other domain refusal, and on a
-// non-domain (store/audit) failure, req is the zero value. approve is the
-// answer THAT WAS SENT (Action == "accept"), passed in rather than read off
-// req so the decline rule below is decided in exactly one place and directly
-// testable.
+// returned into an elicitedOutcome, deciding nothing itself. req is the
+// returned Request: the current one on ErrNotPending (requestOnRefusal), the
+// zero value on any other refusal or failure. approve is the answer that was
+// sent, passed in so the decline rule is decided in one place.
 func classifyElicitedDecision(req approval.Request, err error, approve bool, now time.Time) elicitedAnswerResult {
 	if err == nil {
 		out := elicitedAnswerResult{
@@ -633,10 +502,8 @@ func classifyElicitedDecision(req approval.Request, err error, approve bool, now
 
 	if errors.Is(err, approval.ErrNotPending) {
 		if req.ID == "" {
-			// Eligibility (machine self-decision) is checked AFTER
-			// Terminal/Expired inside the domain, so this sentinel can also
-			// fire with no Request read at all (capability.Approval itself failed). See
-			// capability.requestOnRefusal.
+			// Eligibility is checked after Terminal/Expired inside the domain, so this
+			// sentinel can fire with no Request read at all (capability.requestOnRefusal).
 			return elicitedAnswerResult{Outcome: elicitedRefused, Err: err}
 		}
 		out := elicitedAnswerResult{State: req.State, JobID: req.JobID, ExpiresAt: req.ExpiresAt, Err: err, stateReported: true}
@@ -660,11 +527,9 @@ func classifyElicitedDecision(req approval.Request, err error, approve bool, now
 		case req.State == approval.StateExpired:
 			out.Outcome = elicitedLapsed
 		case req.State == approval.StatePending:
-			// capability refuses a Pending Request as not pending ONLY
-			// because its own clock found the deadline passed — so a Pending
-			// Request that is not yet past the deadline by THIS clock is
-			// clock skew between the two reads, and the Request is lapsed
-			// either way.
+			// capability refuses a Pending Request as not pending only because its own
+			// clock found the deadline passed, so a Pending Request here is clock skew
+			// and lapsed either way.
 			out.Outcome = elicitedLapsed
 		}
 		return out
@@ -693,7 +558,7 @@ var (
 
 	// errUnusableAnswer is the refusal of an answer the Relay cannot read on an
 	// API-token session (AP-87): cancelled, empty, replayed, or carrying a
-	// responder that is not a permission answer naming a user. It does NOT wrap
+	// responder that is not a permission answer naming a user. It does not wrap
 	// approval.ErrMachineSelfDecision: on an API-token session a machine
 	// self-decision is accepted, so saying one was refused would be false.
 	errUnusableAnswer = errors.New("mcp: the elicited answer is refused: it was cancelled or " +
@@ -958,21 +823,11 @@ func (r elicitedAnswerResult) refusalOutput() *AnswerRefusalOutput {
 		out.Reason = fmt.Sprintf("this answer was not recorded: %v. The request, if any, can still be decided "+
 			"on the Control API's decision endpoint.", r.Err)
 	default:
-		// A non-domain failure reaching us AFTER the answerer was called: the
-		// decision may already be durable (e.g. an audit write that failed
-		// afterwards — see DecideApproval, which AnswerElicited delegates to).
-		// This must never claim the answer was ignored, and the NextStep must
-		// not say the request is unchanged either.
-		//
-		// One case in this arm never actually recorded anything: an
-		// ApprovalAuthorizer refusal (the AuthorizeApprovalDecision step of
-		// DecideApproval, which AnswerElicited delegates to, e.g.
-		// authz.RoleGate) fires before any decision is attempted. This file has no capability-level
-		// sentinel to distinguish that from a post-recording failure without
-		// coupling to a specific ApprovalAuthorizer implementation, so the
-		// text stays the safe over-approximation: telling a caller who was
-		// never recorded to confirm the request's state is redundant, never
-		// wrong — unlike the reverse.
+		// A non-domain failure after the answerer was called: the decision may
+		// already be durable (an audit write failing afterwards), so this never
+		// claims the answer was ignored or the request unchanged. An authorizer
+		// refusal also lands here without recording anything; telling that caller to
+		// confirm the request's state is redundant, never wrong.
 		out.Reason = fmt.Sprintf("the answer may have been recorded, but recording or auditing it failed: %v. "+
 			"Confirm the request's state by reading it back — GET /api/v1/approvals/{id} on the Control API — "+
 			"before acting.", r.Err)
@@ -982,14 +837,11 @@ func (r elicitedAnswerResult) refusalOutput() *AnswerRefusalOutput {
 	return out
 }
 
-// dispatchError wraps an error dispatch() returned AFTER this answer was
-// already taken. It is deliberately
-// neutral about whether anything ran: Execution.Run can return per-Node
-// results together with an error (a failed dispatch audit write, or a
-// failed BindJob), and dispatch() also returns an error when renderJob fails
-// AFTER a successful Run — in both cases a Job may already exist, so the
-// text must never say nothing ran, nothing was dispatched, or that the
-// dispatch "was refused" as a fact.
+// dispatchError wraps an error dispatch() returned after this answer was
+// taken. It is neutral about whether anything ran: Execution.Run can return
+// results with an error, and a renderJob failure follows a successful Run, so
+// a Job may exist and the text never says nothing ran or the dispatch was
+// refused.
 func (r elicitedAnswerResult) dispatchError(err error) error {
 	recorded := "no"
 	if r.Err == nil {

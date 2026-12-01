@@ -13,35 +13,13 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// approvals.go is the OUT-OF-BAND DECISION CHANNEL (ADR-0027) — the
-// universal path, and the only one that is a guarantee rather than a delivery
-// convenience.
-//
-// The security property is where the decision arrives, not what it says. A
-// gated dispatch is proposed over one channel (an AI-agent's MCP session, an
-// IaC pipeline's API call) and answered over this one, which requires an
-// Account credential the requesting session does not hold. That is what puts
-// the proposing AI-agent structurally outside the trust path: a jailbroken harness
-// can ask for anything and cannot answer for anybody.
-//
-// Three consequences are load-bearing and are enforced elsewhere on purpose:
-//
-//   - **The MCP surface may surface a pending approval and must never accept a
-//     decision.** Guarded structurally by mcp/no_decision_test.go, not by this
-//     file's existence.
-//   - **The role floor and every eligibility rule live below this handler** —
-//     in capability.Approvals.DecideApproval and the approval domain. This file
-//     decodes, calls, and renders; it decides nothing, so the Console's
-//     approval queue (v0.7.0) and the MCP elicitation envelope ([5/6]) inherit
-//     one answer rather than each re-deriving it (invariant 10).
-//   - **Channel strength is set here, not by the caller.** Every decision this
-//     file records is ChannelOutOfBand because of the door it came through. A
-//     channel a request body could name is a channel a request body could
-//     upgrade.
-//
-// Deciding does not dispatch. Satisfying a requirement lets the SAME Plan
-// proceed the next time it is driven, matched by plan hash — which is why
-// registry drift re-parks with no drift detector anywhere.
+// approvals.go is the Control API decision endpoint (ADR-0027, spec approval.md
+// AP-80): the decision arrives over a channel that needs an Account credential
+// the requesting session does not hold. It decodes, calls and renders; the role
+// floor and every eligibility rule live in the capability layer (invariant 10).
+// Every decision recorded here is ChannelOutOfBand because of the door it came
+// through; a request body cannot name a channel (AP-12). Deciding does not
+// dispatch: the same Plan proceeds when next driven, matched by plan hash.
 
 // ApprovalService is the capability-layer entry point the approval routes use,
 // declared locally so this package never names *capability.Approvals (mirroring
@@ -121,15 +99,9 @@ type listApprovalsResponse struct {
 }
 
 // decideApprovalRequest is POST /api/v1/approvals/{id}/decision's body.
-//
-// PlanHash is REQUIRED, not optional. An approval binds to a content-addressed
-// Plan, so a decision that did not cite one would be an answer to "whatever
-// this request means now" — and the whole point of the binding is that a
-// decider commits to the Operation, its arguments, and the resolved fan-out
-// they were shown. A client that read a stale queue entry is told its view
-// moved rather than silently approving today's version.
-//
-// There is deliberately NO channel field: see this file's header.
+// PlanHash is required: a decider commits to the Plan they were shown, so a
+// client that read a stale queue entry is told its view moved rather than
+// approving today's version. There is deliberately no channel field (AP-12).
 type decideApprovalRequest struct {
 	Approve  bool   `json:"approve"`
 	PlanHash string `json:"plan_hash"`
@@ -181,17 +153,9 @@ func renderApproval(r approval.Request) approvalResponse {
 // -----------------------------------------------------------------------
 
 // handleListApprovals implements GET /api/v1/approvals: the queue of parked
-// dispatches still awaiting a decision.
-//
-// Any authenticated caller may read it. The role floor restricts who may
-// DECIDE, not who may see that a decision is owed — narrowing the queue would
-// hide pending fleet state from the operators watching it, and every entry is a
-// Relay-authored summary of an action the same caller can already read in the
-// audit trail.
-//
-// Not audited as a read (ADR-0025): this returns no captured Task output. It is
-// the same posture list_nodes has — fleet shape, not somebody else's command
-// results.
+// dispatches still awaiting a decision. Any authenticated caller may read it:
+// the role floor restricts who may decide, not who may see that a decision is
+// owed. Not audited as a read (ADR-0025): it returns no captured Task output.
 func handleListApprovals(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := principal(w, r); !ok {
@@ -240,14 +204,10 @@ func handleGetApproval(d Deps) http.HandlerFunc {
 }
 
 // handleDecideApproval implements POST /api/v1/approvals/{id}/decision: the
-// authenticated out-of-band answer.
-//
-// This handler enforces exactly two things — that a plan hash was cited and
-// that the reason is bounded — and delegates everything that decides anything.
-// The role floor (deciding requires the role the Action would have needed to be
-// requested), the machine-self-decision rule, the first-Decision-ends-it rule
-// and the audit record are all below the capability layer's door, where the
-// Console and the MCP envelope reach them too.
+// authenticated out-of-band answer. It enforces only that a plan hash is cited
+// and the reason is bounded; the role floor, the machine-self-decision rule,
+// the first-Decision-ends-it rule and the audit record live in the capability
+// layer.
 func handleDecideApproval(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -303,19 +263,10 @@ func writeApprovalsUnavailable(w http.ResponseWriter) {
 }
 
 // writeApprovalError maps a capability/domain error onto the status that
-// describes it truthfully.
-//
-// Every eligibility refusal is a 409 Conflict rather than a 403: the caller's
-// credential is fine and the route is theirs to call — it is the REQUEST'S
-// state (already decided, expired, bound to a different Plan) that refuses. A
-// 403 would tell an approver to go find a bigger token, which is the wrong
-// lesson. The one genuine authorization failure, the role floor, renders as
-// 403.
-//
-// Detail carries the domain error's own text in every case. These are rule
-// statements: which role is required, that the plan moved. None of them is a
-// secret, and an approver who cannot tell WHY their answer bounced will
-// eventually stop answering.
+// describes it truthfully. An eligibility refusal (already decided, expired,
+// bound to a different Plan) is a 409: the request's state refuses, not the
+// credential. Only the role floor renders as 403. Detail carries the domain
+// error's text, which states a rule and holds no secret.
 func writeApprovalError(w http.ResponseWriter, id string, err error) {
 	switch {
 	case errors.Is(err, approval.ErrNotFound):

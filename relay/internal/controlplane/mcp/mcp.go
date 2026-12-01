@@ -1,50 +1,21 @@
-// Package mcp is the Relay's MCP surface (ADR-0003): three READ meta-tools —
-// list_nodes, describe_node, list_operations — plus the
-// execution meta-tools — run_operation, raw_exec, cancel_job, get_job — all
-// thin adapters over the same control-plane capability layer (invariant 10).
-// The read tools adapt ONE audited seam, ReadLane, and hold no
-// registry or cache of their own — every registry, Policy-view,
-// Template-vocabulary and Job-result read goes through the capability read
-// lane, which records it before returning content and fails closed (QRY-28).
-// The execution tools adapt an injected Executor (Service.Start/CancelJob's
-// exact shape) and JobResultReader (per-Job Task read-back for rendering a
-// dispatch's own per-Node results).
+// Package mcp is the Relay's MCP surface (ADR-0003): the read meta-tools
+// (list_nodes, describe_node, list_operations) and the execution meta-tools
+// (run_operation, raw_exec, cancel_job, get_job), all thin adapters over the
+// control-plane capability layer (invariant 10). The read tools adapt one
+// audited seam, ReadLane, and hold no registry or cache of their own: every
+// read goes through the capability read lane, which records it before
+// returning content and fails closed (QRY-28). The execution tools adapt an
+// injected Executor and JobResultReader.
 //
-// Every file here except the execution tools (tools_execution.go,
-// tools_jobs.go, tools_approval.go, elicit.go) is a strict file: its
-// non-test source names no capability identifier outside
-// capabilityReadAllowlist (e.g. capability.StateEval, needed for
-// NodeListing/NodeDescription's Eval field), and never capability.Principal.
-// ReadLane below is a read-only, Principal-free interface — the Principal is
-// resolved on the composition root's side of the seam (the ReadAuditor
-// precedent, readaudit.go) — so a read tool structurally cannot reach the
-// execution path. The execution tools are relaxed: they may reference
-// capability.Principal/Selector/NodeResult/FrozenError/CapExceededError
-// (needed for Executor's signature and error rendering). no_dispatch_test.go
-// AST-guards that split, strict by default so a new file is guarded the
-// moment it exists. No file here, strict or relaxed, may name a concrete
-// capability service or its constructor, a display-only cache or
-// registry.Repository, nor import the store, the wire protocol or the
-// dispatcher: .golangci.yml enforces those by resolved package path.
-//
-// Wiring note (RB1, plan review): New's Executor/JobResultReader parameters
-// are narrowed via execAdapter/jobResultReaderAdapter below New, mirroring
-// readLaneAdapter/operationListerAdapter for the read inputs. execAdapter
-// itself is defined in tools_execution.go (an exec file, since its method
-// bodies must spell capability.Principal/Selector/NodeResult) — New wires it
-// here with an UNQUALIFIED composite literal (`execAdapter{r: exec}`) so
-// this file never names capability.Principal, the allowlist exclusion that
-// is still load-bearing for the Principal-free ReadLane.
-//
-// The narrow interfaces here are a compile-time guarantee, not a runtime one
-// on their own: composition roots pass concrete values (e.g. a
-// *capability.Execution-backed adapter) whose dynamic type could be wider than
-// the interface. Without more, a value read through ReadLane could still be
-// type-asserted back to something wider. New immediately re-wraps every
-// input in an unexported adapter (readLaneAdapter / operationListerAdapter /
-// execAdapter / jobResultReaderAdapter) whose ONLY dynamic type exposes the
-// narrow method set — so such a type assertion fails at runtime too, not
-// just at the interface boundary.
+// Every file except the execution files (tools_execution.go, tools_jobs.go,
+// tools_approval.go, elicit.go) is strict: it names no capability identifier
+// outside capabilityReadAllowlist and never capability.Principal, so a read
+// tool structurally cannot reach the execution path. no_dispatch_test.go
+// AST-guards that split, strict by default; .golangci.yml keeps every file
+// from naming a concrete capability service, the store, the wire protocol or
+// the dispatcher. New re-wraps every input in an unexported adapter whose only
+// dynamic type is the narrow method set, so a type assertion back to the wider
+// concrete value fails at runtime too.
 package mcp
 
 import (
@@ -74,12 +45,11 @@ type NodeListing struct {
 	Eval  capability.StateEval
 }
 
-// NodeDescription is describe_node's result, as ReadLane returns it: the
-// Node plus its DISPLAY-ONLY Policy and Template views. PolicyReported/
-// TemplatesReported=false is the ONLY "nothing captured yet" signal — never
-// an empty Policy or vocabulary (QRY-7). Deliberately omits PolicyPeers/
-// TemplatePeers: MCP does not report peer counts today (QRY-5, Future work),
-// and this type must not make that claim untrue by carrying them anyway.
+// NodeDescription is describe_node's result, as ReadLane returns it: the Node
+// plus its display-only Policy and Template views. PolicyReported or
+// TemplatesReported false is the only "nothing captured yet" signal, never an
+// empty Policy or vocabulary (QRY-7). It omits peer counts: MCP does not report
+// them (QRY-5).
 type NodeDescription struct {
 	Node              registry.Node
 	Eval              capability.StateEval
@@ -129,16 +99,10 @@ type OperationLister interface {
 	Operations() []opvocab.Descriptor
 }
 
-// JobResultReader is the read-only view over a Job's persisted Tasks the
-// execution tools use to render per-Node results (exit code, output,
-// duration) — run_operation/raw_exec's own result and the answered retry's
-// re-attach go through it (tools_execution.go's renderJob). get_job does not:
-// it reads through ReadLane.
-// It is satisfied by a tiny jobs.JobRepository+TaskRepository adapter the
-// composition root builds (cmd/relay/main.go). jobs.* identifiers are not
-// gated by no_dispatch_test.go's capability/registry guard, so this
-// interface (and its adapter below) live here alongside the read-only
-// interfaces even though JobResultReader backs the execution tools.
+// JobResultReader is the read-only view over a Job's persisted Tasks that the
+// execution tools use to render per-Node results (run_operation and raw_exec's
+// own result, the answered retry's re-attach); get_job reads through ReadLane
+// instead. The composition root supplies a small jobs repository adapter.
 type JobResultReader interface {
 	GetJob(ctx context.Context, id string) (jobs.Job, error)
 	TasksByJob(ctx context.Context, jobID string) ([]jobs.Task, error)
@@ -207,28 +171,7 @@ func (a jobResultReaderAdapter) TasksByJob(ctx context.Context, jobID string) ([
 // to signal a breaking change to clients.
 const serverVersion = "0.1.0"
 
-// New builds the Relay's MCP server, registers the read tools against
-// lane/ops and the execution tools against exec/results, and
-// returns it as a plain http.Handler (the SDK's StreamableHTTPHandler) —
-// mountable directly on controlplane.Server.Mux() behind the existing
-// Authenticator.Middleware (invariant 10: one control path, auth inherited
-// from the mux, not reimplemented here).
-//
-// exec is typically a *capability.Execution (which satisfies Executor
-// structurally); results is typically a tiny jobs.JobRepository+
-// TaskRepository adapter built by the composition root. An Execution always
-// carries the real Job engine; whether production dispatch is on is the
-// composition root's ControlEnabled call.
-//
-// A nil lane is legal only for a server whose read tools (list_nodes,
-// describe_node, list_operations) are never called — e.g. a golden-file
-// fixture exercising only the execution tools; a stray read-tool call
-// through a nil lane panics rather than failing legibly, except get_job,
-// which is refused.
-// Option configures a server built by New — WithClock overrides the
-// clock, WithApprovalAnswerer wires acceptance of an elicited answer,
-// WithApprovalElicitation turns on the in-band MRTR question path, and
-// WithToolCallObserver attaches the tool-call event publisher.
+// Option configures a server built by New.
 type Option func(*serverOptions)
 
 type serverOptions struct {
@@ -268,6 +211,12 @@ func WithToolCallObserver(o ToolCallObserver) Option {
 	return func(cfg *serverOptions) { cfg.toolCalls = o }
 }
 
+// New builds the Relay's MCP server, registers the read tools against lane
+// and ops and the execution tools against exec and results, and returns the
+// SDK's StreamableHTTPHandler, mounted behind the control plane's existing
+// Authenticator.Middleware (invariant 10: auth inherited, not reimplemented).
+// A nil lane is legal only for a server whose read tools are never called; a
+// stray read-tool call through it panics, except get_job, which is refused.
 func New(lane ReadLane, ops OperationLister, exec Executor, results JobResultReader, reads ReadAuditor, opts ...Option) http.Handler {
 	cfg := serverOptions{now: func() time.Time { return time.Now().UTC() }}
 	for _, o := range opts {
@@ -297,17 +246,11 @@ func New(lane ReadLane, ops OperationLister, exec Executor, results JobResultRea
 		srv.AddReceivingMiddleware(toolCallMiddleware(cfg.toolCalls))
 	}
 
-	// ask is the in-band MRTR question path (elicit.go), and the same nil
-	// check that gates emission also gates the answered-retry path (isAnsweredRetry, tools_execution.go): a nil ask
-	// means no question was ever asked, so no retry could ever be answering
-	// one either. It is wired only when the caller both turned the option on
-	// AND wired an answerer — an unwired answerer leaves ask nil, so the
-	// emission path is absent rather than a disabled branch, and no question
-	// could ever be answered anyway. The seal key it mints (requeststate.Mint,
-	// crypto/rand) is process-lifetime and never configuration (invariant 11
-	// by construction) — minted here, once per New, once per process in
-	// production; the restart/replica cost that follows is recorded as
-	// threat-model R27.
+	// ask is the in-band MRTR question path (elicit.go). It is wired only when the
+	// option is on and an answerer is wired; a nil ask also disables the
+	// answered-retry path, since no question was asked. Its seal key
+	// (requeststate.Mint, crypto/rand) is per process and never configuration
+	// (invariant 11); the restart and replica cost is threat-model R27.
 	var ask *questioner
 	if cfg.elicitApprovals && cfg.approvals != nil {
 		ask = newQuestioner(cfg.log)

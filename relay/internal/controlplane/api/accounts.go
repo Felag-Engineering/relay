@@ -136,18 +136,11 @@ const maxAPITokenNameLen = 128
 // -----------------------------------------------------------------------
 
 // requireAccountAdmin resolves the acting Principal and refuses with a bare
-// 500 if d.AccountAdmin is unwired — the same unwired-gate posture
-// TestAdministrativeRoutes_RefuseWithoutAGate pins for the enrollment/
-// revocation routes: an unwired administration surface must be loud and
-// closed, never quietly ungated.
-//
-// This does NOT decide role. The floor — admin, in full — and the
-// self-targeting and last-enabled-admin refusals all live inside the
-// capability layer (capability.AccountAdmin.Accounts/CreateAccount/
-// SetAccountRole/...), reached through d.AccountAdmin below; this surface
-// renders whatever it answers and re-derives nothing
-// (role_floor_test.go's TestCapabilityFlooredRoutesDoNotReachASurfaceGate
-// pins that as a mechanical fact).
+// 500 if d.AccountAdmin is unwired: an unwired administration surface is loud
+// and closed, never quietly ungated (TestAdministrativeRoutes_RefuseWithoutAGate).
+// It does not decide role. The admin floor and the self-targeting and
+// last-enabled-admin refusals live in the capability layer; this surface renders
+// its answer and re-derives nothing (TestCapabilityFlooredRoutesDoNotReachASurfaceGate).
 func requireAccountAdmin(w http.ResponseWriter, r *http.Request, d Deps) (capability.Principal, bool) {
 	p, ok := principal(w, r)
 	if !ok {
@@ -183,16 +176,8 @@ func requireAccountAdminAndID(w http.ResponseWriter, r *http.Request, d Deps, pa
 // writeAccountError maps a domain or capability-layer error onto an HTTP
 // problem response. Unrecognized errors become a bare 500 with no detail: an
 // unexpected failure must not spill store internals onto the wire.
-//
-// selfTargetVerb names the act being refused ("re-role", "disable") for the
-// ErrSelfTargeted title, so the two callers that can actually produce it
-// (handleSetAccountRole, handleSetAccountEnabled) render a specific title
-// ("cannot re-role your own account" / "cannot disable your own account")
-// rather than a generic one.
-// Every other caller passes "" — they cannot reach this branch, since
-// SetAccountRole/SetAccountEnabled are the only two capability methods that
-// return ErrSelfTargeted — and "" would only ever render if that stopped
-// being true, which is itself worth noticing.
+// selfTargetVerb ("re-role", "disable") names the act in the ErrSelfTargeted
+// title; callers that cannot produce ErrSelfTargeted pass "".
 func writeAccountError(w http.ResponseWriter, err error, title, selfTargetVerb string) {
 	switch {
 	case errors.Is(err, authz.ErrUnauthorized):
@@ -370,14 +355,10 @@ func writeUpdatedAccount(w http.ResponseWriter, r *http.Request, d Deps, p capab
 
 // handleMintAPIToken implements POST /api/v1/accounts/{id}/tokens: mint a
 // credential for an Account and return its plaintext exactly once (201).
-//
-// Request validation (decodeJSON, the ttl_seconds bounds, the name length)
-// runs BEFORE the capability call, and so before AuthorizeControl inside it
-// — see TestIdentityAPI_AuthorizationIsCheckedAfterRequestValidation. Every
-// check here validates only the CALLER'S OWN INPUT and touches no store, so
-// a caller refused at the floor learns nothing about any Account: they get
-// exactly the same 400 a caller who would have been PERMITTED gets for the
-// same malformed body.
+// Request validation runs before the capability call and touches no store, so a
+// caller refused at the floor gets the same 400 a permitted caller would and
+// learns nothing about any Account
+// (TestIdentityAPI_AuthorizationIsCheckedAfterRequestValidation).
 func handleMintAPIToken(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, accountID, ok := requireAccountAdminAndID(w, r, d, "id", "account id")

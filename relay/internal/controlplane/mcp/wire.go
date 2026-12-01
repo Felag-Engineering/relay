@@ -1,17 +1,10 @@
 package mcp
 
 // This file is the single source of truth for every MCP tool's JSON output
-// shape. The structs below are exported so every test package that
-// unmarshals a tool's response — the external mcp_test package and
-// cmd/relay's own e2e suite — uses the real type rather than a hand-copied
-// "JSON mirror" struct, so drift is a compile error instead of a silent gap.
-//
-// Render funcs (renderJob, renderPlan, perNodeResultFromTask, …) stay in
-// tools_execution.go/tools_nodes.go/tools_operations.go — this file is pure
-// data, no methods, no capability.*/newDispatch references (a strict file
-// under no_dispatch_test.go). Input types (runOperationInput,
-// rawExecInput, describeNodeInput, …) stay unexported: tests never unmarshal
-// INTO them, only out of these output types.
+// shape. The structs are exported so every test package that unmarshals a
+// tool's response uses the real type, making drift a compile error. It is pure
+// data, a strict file under no_dispatch_test.go; render funcs live with the
+// tools, and input types stay unexported.
 
 // FactsOutput mirrors registry.Facts for MCP tool output — a proto-free
 // domain type rendered straight to wire JSON, no proto dependency.
@@ -74,15 +67,11 @@ type ListNodesOutput struct {
 
 // OperationRuleOutput is one [[operation]] allow rule, mirrored verbatim
 // from the daemon's loaded Policy (policyview.OperationRule; ADR-0002).
-// AllowedArgs[i] is the permitted-value set at argv position i, with "*" as
-// the explicit per-position wildcard. AllowedArgs is ALWAYS a JSON array,
-// never null: an empty array means the Operation is allowed with
-// zero arguments — an empty set of argv positions, not an absent constraint
-// ("any value" is only ever spelled as the explicit "*"). A policyview rule
-// whose AllowedArgs arrived as nil (proto empty repeated) means exactly the
-// same zero-argument set, so the renderer (tools_nodes.go) normalizes nil to
-// [] rather than making consumers branch on two spellings. Display-only:
-// the Relay never evaluates these (ADR-0011).
+// AllowedArgs[i] is the permitted-value set at argv position i, "*" the
+// explicit wildcard. AllowedArgs is always a JSON array, never null: an empty
+// array allows the Operation with zero arguments, and a nil from proto is
+// normalized to [] by the renderer. Display-only: the Relay never evaluates
+// these (ADR-0011).
 type OperationRuleOutput struct {
 	Name        string     `json:"name"`
 	AllowedArgs [][]string `json:"allowed_args" jsonschema:"Always an array, never null. allowed_args[i] is the permitted-value set at argv position i ('*' is the explicit any-value wildcard for that position); an empty array means the Operation is allowed with zero arguments only."`
@@ -90,7 +79,7 @@ type OperationRuleOutput struct {
 
 // DenyRuleOutput is one [[deny]] rule, mirrored verbatim from the daemon's
 // loaded Policy (policyview.DenyRule; ADR-0002). Args[i] is the denied-value
-// set at argv position i. Args is ALWAYS a JSON array, never null
+// set at argv position i. Args is always a JSON array, never null
 // (same normalization as OperationRuleOutput.AllowedArgs): an
 // empty array denies the whole Operation regardless of arguments.
 // Display-only: the Relay never evaluates these (ADR-0011).
@@ -115,7 +104,7 @@ type EffectivePolicyOutput struct {
 	// OperationRules and DenyRules are raw mirrors of the daemon's loaded
 	// Policy file (every [[operation]]/[[deny]] block, in file order; no
 	// dedup, no evaluation) — see the OperationRuleOutput/DenyRuleOutput
-	// doc comments. Both are ALWAYS JSON arrays, never null:
+	// doc comments. Both are always JSON arrays, never null:
 	// empty when the reported Policy has no operation/deny blocks, and also
 	// when Reported is false — Reported is the only "no data yet" signal,
 	// never a null here.
@@ -254,7 +243,7 @@ type OperationItem struct {
 // ListOperationsOutput is list_operations' result shape. NodeID and
 // TemplateSetFingerprint are populated only when the caller asked about a
 // specific Node; TemplatesReported then says whether that Node's template
-// vocabulary was actually captured (false = not reported yet, NOT "no
+// vocabulary was actually captured (false = not reported yet, not "no
 // templates").
 type ListOperationsOutput struct {
 	Operations             []OperationItem `json:"operations"`
@@ -263,29 +252,14 @@ type ListOperationsOutput struct {
 	TemplateSetFingerprint string          `json:"template_set_fingerprint,omitempty"`
 }
 
-// PerNodeResult is one Node's rendered Task outcome — exit code, size-capped
-// output, and duration — the shape run_operation/raw_exec/get_job all
-// render (renderJob, tools_execution.go). Outcome/denied_by_policy come
-// straight off the Task the daemon resolved: this package never evaluates
-// Policy itself (invariant 12).
-//
-// ExitCode is a pointer so a Task with no real process exit status renders
-// with NO exit_code key at all: the daemon's -1 "no exit status"
-// sentinel (spawn failure, timeout/cancel kill, signal-kill,
-// denied_by_policy), the Relay's synthesized zero value (unreachable,
-// version_refused), and the Relay's own -1 on a Task whose
-// daemon report the wire boundary refused as a protocol violation (it may
-// well have executed; what happened is unknown) all read as plausible real
-// exit codes, which is exactly the ambiguity ADR-0001/0003's legibility
-// posture forbids. Present iff a process actually ran and exited with a
-// status (controlplane.ExitCode); Outcome is always the
-// authoritative did-it-run state.
-//
-// RefusalExplanation carries a second author on a denied_by_policy row: stderr
-// stays the Node's own verbatim reason, and RefusalExplanation is the Relay's
-// framing of the boundary that reason belongs to. On a version_refused row the
-// Relay authored both, so RefusalExplanation repeats stderr. Never infer the
-// two agree, and never infer they differ.
+// PerNodeResult is one Node's rendered Task outcome (exit code, size-capped
+// output, duration), the shape run_operation, raw_exec and get_job render.
+// Outcome comes straight off the Task the daemon resolved (invariant 12).
+// ExitCode is a pointer so a Task with no real exit status has no exit_code
+// key at all (controlplane.ExitCode); Outcome is the authoritative did-it-run
+// state. On a denied_by_policy row stderr is the Node's verbatim reason and
+// RefusalExplanation the Relay's framing of it; on version_refused the Relay
+// authored both. Never infer that the two agree or differ.
 type PerNodeResult struct {
 	NodeID             string `json:"node_id"`
 	Outcome            string `json:"outcome"`
@@ -329,15 +303,10 @@ type OutcomeAuditFailureOutput struct {
 }
 
 // PerNodeVerdict is one matched Node's Plan-mode result (ADR-0011):
-// "allow"/"deny"/"unknown", with DecidingRule set only on deny and Reason
-// (e.g. "offline") set only on unknown — mirrors PerNodeResult's per-Node
-// shape but for a verdict, never an executed outcome.
-//
-// RefusalExplanation is the Relay's framing of the boundary a deny verdict
-// belongs to; DecidingRule remains the daemon's rule text, verbatim — two
-// different authors on the same verdict, exactly as on PerNodeResult. Pass,
-// RuleSection, RuleIndex, RuleLine and MatchedOn are likewise the daemon's
-// answer, verbatim and display-only (invariant 12).
+// "allow", "deny" or "unknown", with DecidingRule set only on deny and Reason
+// (e.g. "offline") only on unknown. RefusalExplanation is the Relay's framing
+// of a deny; DecidingRule, Pass, RuleSection, RuleIndex, RuleLine and MatchedOn
+// are the daemon's answer, verbatim and display-only (invariant 12).
 type PerNodeVerdict struct {
 	NodeID             string `json:"node_id"`
 	Verdict            string `json:"verdict"`
@@ -381,16 +350,12 @@ type PlanOutput struct {
 	Advisory        string           `json:"advisory"`
 }
 
-// RunOrPlanOutput is run_operation/raw_exec's shared result shape:
-// additive over ExecutionOutput. JobID carries omitempty: it is present exactly
-// when a Job was created, and absent on a plan=true response (a Plan
-// executes nothing — an empty "job_id" read as a missing/failed id) and on
-// a parked dispatch (nothing was dispatched, so there is no Job to read
-// back yet). A zero-match dispatch is refused as no_nodes_matched and never
-// produces this shape at all. An absent job_id therefore always means
-// "nothing was dispatched", never a failed id. Results is always an array —
-// empty, never null, when nothing was dispatched (plan=true or a parked
-// dispatch). Plan is omitempty, populated only when plan=true.
+// RunOrPlanOutput is run_operation/raw_exec's shared result shape, additive
+// over ExecutionOutput. JobID is present exactly when a Job was created or
+// re-attached: absent on plan=true and on a parked dispatch, so an absent
+// job_id always means nothing was dispatched (zero matches is refused as
+// no_nodes_matched). Results is always an array, never null. Plan is
+// populated only when plan=true.
 type RunOrPlanOutput struct {
 	JobID   string          `json:"job_id,omitempty" jsonschema:"Present only when a Job was created (every dispatch that ran; a Selector matching no Nodes is refused as no_nodes_matched and creates no Job); use it with get_job/cancel_job. Absent on plan=true and pending_approval responses — an absent job_id always means nothing was dispatched, never a failed id."`
 	Results []PerNodeResult `json:"results" jsonschema:"Always an array, never null: one entry per matched Node on a real dispatch, empty when nothing was dispatched (plan=true or a parked dispatch)."`
@@ -421,33 +386,20 @@ type RunOrPlanOutput struct {
 	Decision *ApprovalDecisionOutput `json:"decision,omitempty"`
 
 	// AnswerRefused is present only when an answered retry's answer was
-	// refused. Nothing was dispatched. Whether the request, if it exists, is
-	// unchanged by this call depends on WHEN the refusal happened: NextStep
-	// says so precisely (tools_approval.go's refusalOutput) — a refusal
-	// raised before the decider was ever reached leaves the request
-	// unchanged and answerable again, but a non-domain failure reaching this
-	// call AFTER the decider ran (for example an audit write failing once
-	// the decision was already durable) may mean the request already
-	// reflects this very answer, and NextStep tells the caller to confirm
-	// its state rather than assuming either way.
+	// refused; nothing was dispatched. Whether the request is unchanged depends on
+	// when the refusal happened, and NextStep says so: a refusal before the
+	// decider leaves it answerable again, but a failure after the decider ran (an
+	// audit write failing once the decision was durable) may mean it already
+	// reflects this answer.
 	AnswerRefused *AnswerRefusalOutput `json:"answer_refused,omitempty"`
 }
 
-// AnswerRefusalOutput is what an answered retry renders when its
-// answer was refused before or instead of reaching a decision: a tampered or
-// unbound requestState, a malformed responder assertion, a machine
-// self-decision, or a request the domain refuses for a reason
-// renderApprovalError already has a message for. See the NextStep field:
-// what to do about the refusal depends on whether the decider was ever
-// reached, and its text says so rather than always claiming the request is
-// unchanged.
-//
-// It holds only the state, the Job ID and the deadline from a refused
-// decision, never the Decisions: a
-// refused decision's Request may carry OTHER approvers' identities and
-// reasons, and this type is deliberately too narrow to reach any of that —
-// see elicitedAnswerResult (tools_approval.go), which is what it is built
-// from.
+// AnswerRefusalOutput is what an answered retry renders when its answer was
+// refused before or instead of reaching a decision (a tampered or unbound
+// requestState, a malformed responder assertion, a machine self-decision, a
+// domain refusal). It holds only the state, Job ID and deadline, never the
+// Decisions: a refused request may carry other approvers' identities and
+// reasons (see elicitedAnswerResult, tools_approval.go).
 type AnswerRefusalOutput struct {
 	RequestID string `json:"request_id,omitempty" jsonschema:"The request this answer aimed at, from the verified seal. Empty when the requestState never opened at all."`
 	Reason    string `json:"reason" jsonschema:"Why the answer was refused, and what to do about it."`
@@ -458,23 +410,12 @@ type AnswerRefusalOutput struct {
 }
 
 // PendingApprovalOutput is the Relay-authored description of a dispatch that
-// parked for human approval (ADR-0027) — the MCP twin of the Control API's
-// 202 `pending_approval` body.
-//
-// It is rendered as a successful tool RESULT, never as a tool error, and that
-// choice is security-relevant rather than cosmetic (ADR-0001/0003 legibility).
-// A park is neither a failure nor a completion: nothing was denied and nothing
-// ran. An AI-agent told "dispatch failed" learns the wrong lesson twice over —
-// it may retry the call in a loop against a gate that will park it every time,
-// and it may report to its operator that the fleet action errored when in fact
-// a human is being asked to approve it.
-//
-// What it deliberately does NOT carry is any way to answer. The decision lands
-// on the authenticated Control API endpoint, riding a credential this MCP
-// session does not hold (ADR-0027) — that separation is the entire guarantee,
-// and it is enforced structurally by no_decision_test.go. DecisionPath is
-// therefore a POINTER for a human to follow, not a capability the AI-agent can
-// exercise.
+// parked for human approval (ADR-0027), the MCP twin of the Control API's 202
+// `pending_approval` body. It is a successful tool result, never a tool error:
+// nothing was denied and nothing ran, and an AI-agent told "failed" retries in
+// a loop or misreports the action. It carries no way to answer: DecisionPath is
+// a pointer for a human to follow, on a credential this session does not hold
+// (TestMCPCannotAcceptAnApprovalDecision).
 type PendingApprovalOutput struct {
 	// Status is the constant "pending_approval", so a client branches on a
 	// stable value rather than on the presence of a sibling field.
@@ -496,15 +437,10 @@ type PendingApprovalOutput struct {
 	NextStep string `json:"next_step" jsonschema:"What to do next."`
 }
 
-// pendingApprovalNextStep is the fixed guidance every parked result carries.
-//
-// It is spelled out rather than left implicit because the failure mode it
-// prevents is specific and expensive: an AI-agent that reads a park as a
-// transient error retries, and each retry finds the SAME pending request by
-// plan hash (so it neither duplicates the request nor makes progress) while
-// burning the operator's attention. Telling the AI-agent plainly that waiting is
-// correct, and that re-driving is how an approved Plan proceeds, is cheaper
-// than any amount of inference.
+// pendingApprovalNextStep is the fixed guidance every parked result carries:
+// an AI-agent that reads a park as a transient error retries, finding the same
+// pending request by plan hash each time while burning the operator's
+// attention. Saying plainly that waiting is correct is cheaper than inference.
 const pendingApprovalNextStep = "Do not retry in a loop and do not treat this as an error. " +
 	"Tell the requesting human that approval is required, quoting summary and request_id verbatim. " +
 	"Once a human has approved it out-of-band, re-issue this same call unchanged to run it; " +

@@ -49,14 +49,10 @@ type Revocations interface {
 }
 
 // Freezer engages and releases the Relay-wide Freeze (ADR-0013).
-// *capability.Control satisfies this interface.
-//
-// Both methods are role-gated INSIDE the capability layer: engage
-// needs a human `operator`+, release needs `admin` and a reason, and the
-// refusal is audited there. This interface deliberately does not expose
-// capability.Control's EngageFreezeLocal/ReleaseFreezeLocal — the host-signal
-// lever is root-on-the-box authority (ADR-0013) and must not be reachable
-// from an HTTP route, so the narrow interface is what keeps it out of reach.
+// *capability.Control satisfies this interface. Both methods are role-gated
+// inside the capability layer. It deliberately omits EngageFreezeLocal and
+// ReleaseFreezeLocal: the host-signal lever is root-on-the-box authority
+// (ADR-0013) and must not be reachable from an HTTP route.
 type Freezer interface {
 	EngageFreeze(ctx context.Context, p capability.Principal) error
 	ReleaseFreeze(ctx context.Context, p capability.Principal, reason string) error
@@ -75,18 +71,11 @@ type ControlGate interface {
 	AuthorizeNodeRevoke(ctx context.Context, p capability.Principal) error
 }
 
-// AccountAdmin is Account and API-Token administration: the identity
-// routes' single collaborator, mirroring capability.AccountAdmin's own
-// accountadmin.go methods exactly (each takes the acting Principal, since
-// the role floor AND the self-targeting/last-admin refusals now live in the
-// capability layer, not here) — so *capability.AccountAdmin satisfies this
-// interface with no adapter, the same shape as Freezer/Executor/
-// ApprovalService above.
-//
-// Every method here is authorized, and self-targeting/last-admin refused,
-// inside the capability layer before this surface ever sees a result: a
-// surface that gated role itself would be a second control path invariant
-// 10 forbids.
+// AccountAdmin is Account and API-Token administration, mirroring
+// capability.AccountAdmin's methods so it satisfies this interface directly.
+// Every method is authorized, and self-targeting and last-admin refused, inside
+// the capability layer; a surface that gated role itself would be a second
+// control path (invariant 10).
 type AccountAdmin interface {
 	Accounts(ctx context.Context, p capability.Principal) ([]accounts.Account, error)
 	Account(ctx context.Context, p capability.Principal, id string) (accounts.Account, error)
@@ -136,22 +125,18 @@ type Deps struct {
 	// Tags is the capability layer's tag write, behind both tag routes. Nil
 	// answers them with a 500, on the same unwired-gate posture as AccountAdmin.
 	Tags TagWriter
-	// NodeReader is the capability read lane behind GET
-	// /api/v1/nodes/{node_id}: it is not a registry narrowing
-	// any more — it is the one door to the registry, which records the read
-	// before it answers (invariant 10, ADR-0025). Nil still 500s.
+	// NodeReader is the capability read lane behind GET /api/v1/nodes/{node_id}:
+	// the one door to the registry, which records the read before it answers
+	// (invariant 10, ADR-0025). Nil 500s.
 	NodeReader NodeReader
 	// JobReader is the capability read lane behind GET /api/v1/jobs/{id}: the
 	// one door to a Job's stored result, which records the read before it
 	// answers (invariant 10, ADR-0025). Nil 500s.
 	JobReader JobReader
-	// Exec and Jobs back the execution routes. Exec is the SAME
-	// capability layer the MCP surface dispatches through — never a second
-	// control path (invariant 10) — and Jobs is a read-only view used to render
-	// a dispatch's own per-Node results after it returns; the Job route does
-	// not use it. Neither carries a blast cap or
-	// any Relay configuration: the caps live inside the capability layer, above
-	// this surface's reach (invariant 11).
+	// Exec and Jobs back the execution routes. Exec is the same capability layer
+	// the MCP surface dispatches through, never a second control path (invariant
+	// 10); Jobs is a read-only view of a dispatch's own per-Node results. Neither
+	// carries a blast cap or any Relay configuration (invariant 11).
 	Exec Executor
 	Jobs JobResultReader
 	// Approvals backs the out-of-band decision channel (ADR-0027). It is
@@ -169,15 +154,8 @@ type Deps struct {
 
 // Route is one /api/v1 route: its HTTP method, its path (in net/http
 // ServeMux's `{name}` wildcard syntax), and the handler factory that binds it
-// to a Deps.
-//
-// The route table is exported as DATA (see [Routes]) rather than being a list
-// of mux.HandleFunc calls buried in Register, because the published OpenAPI
-// spec has to be checkable against what the server actually serves. With the
-// table as data, openapi_test.go compares the two mechanically and a route
-// added, renamed, or removed without a matching spec edit fails CI — instead of
-// the spec quietly becoming fiction, which is the normal fate of a hand-kept
-// API document.
+// to a Deps. The table is data (see [Routes]) so openapi_test.go can check the
+// published OpenAPI spec against what the server serves.
 type Route struct {
 	Method string
 	Path   string
@@ -258,25 +236,10 @@ func Routes() []Route {
 }
 
 // enableAccount adapts handleSetAccountEnabled's two-argument shape to the
-// Route.Handler signature, so the enable/disable pair stays in the table
-// alongside every other route rather than being a special case in Register.
-//
-// The go:noinline directive below is load-bearing, not a performance note:
-// role_floor_test.go's handlerFuncName resolves a Route's handler back to a
-// source-level function name via runtime.FuncForPC, and the Go compiler's
-// inliner folds this function's returned closure into Routes() at the call
-// site — which makes FuncForPC report the closure as belonging to Routes
-// itself. Routes' own body references literally every handler in the table
-// as a value, so a resolution of "Routes" makes the FORWARD guard
-// (TestGatedRoutesReachTheirOwnControlGate) trivially true for that route
-// regardless of what its own handler actually does — a SILENT false pass —
-// while the INVERSE guard (TestCapabilityFlooredRoutesDoNotReachASurfaceGate)
-// fails, but spuriously: loud, yet for the wrong reason, not because the
-// handler re-derives anything. handlerFuncName additionally fails the test
-// outright if it ever sees this resolution, so a future closure-built route
-// that forgets this directive cannot go silently vacuous either way. Keeping
-// this un-inlined is what keeps handlerFuncName resolving "enableAccount"
-// instead.
+// Route.Handler signature, so the enable/disable pair stays in the route table.
+// go:noinline is load-bearing: inlined, runtime.FuncForPC resolves the closure
+// to "Routes", which would make role_floor_test.go's route guards vacuous or
+// spuriously failing (handlerFuncName fails outright on that resolution).
 //
 //go:noinline
 func enableAccount(enabled bool) func(Deps) http.HandlerFunc {
@@ -309,13 +272,9 @@ func principal(w http.ResponseWriter, r *http.Request) (capability.Principal, bo
 
 // gateControl asks the capability layer whether p may perform one of the
 // administrative acts this surface performs outside a capability service, and
-// renders the answer. It decides nothing and records nothing: the layer has
-// already recorded the refusal. A refusal that could not be recorded arrives
-// joined with the record failure, which is logged and never shown.
-//
-// A nil Gate refuses with 500. That is the deliberate direction: an ungated
-// administrative route fails open and nothing says so, so an unwired gate
-// must be loud and closed rather than quiet and open.
+// renders the answer. It decides and records nothing; a refusal that could not
+// be recorded arrives joined with the record failure, which is logged, never
+// shown. A nil Gate refuses with 500: an unwired gate is loud and closed.
 func gateControl(w http.ResponseWriter, r *http.Request, d Deps, authorize func(ControlGate) error) bool {
 	if d.Gate == nil {
 		writeProblem(w, http.StatusInternalServerError, "authorization unavailable",

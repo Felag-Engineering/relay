@@ -12,40 +12,20 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// execution.go is the Control API's execution slice (ADR-0010): the REST
-// twin of the MCP execution tools, over the SAME capability layer.
-//
-// Every route here is a thin adapter — decode → parse Selector → build the
-// Action → Start (or Plan) through the injected Executor → wait → render. It
-// evaluates no Policy, checks no blast cap, and makes no authorization
-// decision of its own; each of those is the capability layer's, so both
-// surfaces inherit one answer (invariant 10). The structural half of that
-// promise is .golangci.yml's "adapter boundary" patterns and
-// no_dispatch_test.go in this package: a route that reached around the
-// Executor to a capability.Execution, capability.NewExecution, or newDispatch
-// fails one of them.
-//
-// **Raw Exec's admin gate is deliberately NOT re-implemented here.**
-// authz.RoleGate already maps jobs.ActionRawExec → RoleAdmin for every
-// surface, and package authz's own doc states the reason: "A surface that
-// gated Raw Exec itself would be a second control path, and the first one to
-// be forgotten." So handleRawExec dispatches and renders the refusal the
-// capability layer returns (403), rather than pre-checking the role. The
-// admin-only acceptance is proven against that path, not against a local copy
-// of the ladder.
+// execution.go is the Control API's execution slice (ADR-0010): the REST twin
+// of the MCP execution tools, over the same capability layer. Every route is a
+// thin adapter: decode, parse Selector, build the Action, Start or Plan through
+// the injected Executor, wait, render. It evaluates no Policy, checks no blast
+// cap and makes no authorization decision (invariant 10); .golangci.yml's
+// "adapter boundary" patterns and no_dispatch_test.go hold that structurally.
+// Raw Exec's admin gate is authz.RoleGate's for every surface, so handleRawExec
+// renders the capability layer's 403 rather than pre-checking the role.
 
 // Executor is the narrow capability-layer entry point the execution routes
-// dispatch through — capability.Execution's Start, Plan and CancelJob exact
-// shape, declared locally so this package never names *capability.Execution
-// itself (mirroring mcp.Executor, and TokenMinter/Freezer's style here).
-// *capability.Execution satisfies it structurally; the composition root passes
-// it in.
-//
-// Start returns once the Job's Tasks are persisted; this adapter chooses only
-// how long to wait for the Job afterwards (wait_seconds). CancelJob stays on
-// this one interface rather than a separate JobCanceller because the
-// composition root passes the one *capability.Execution for all three — one
-// capability layer, one seam (invariant 10).
+// dispatch through: capability.Execution's Start, Plan and CancelJob, declared
+// locally so this package never names *capability.Execution, which satisfies it
+// structurally. Start returns once the Job's Tasks are persisted; this adapter
+// chooses only how long to wait afterwards (wait_seconds).
 type Executor interface {
 	Start(ctx context.Context, p capability.Principal, sel capability.Selector, act jobs.Action, o capability.StartOptions) (capability.StartedJob, error)
 	Plan(ctx context.Context, p capability.Principal, sel capability.Selector, act jobs.Action) (capability.PlanResult, error)
@@ -80,8 +60,8 @@ type runOperationRequest struct {
 	Plan        bool  `json:"plan"`
 }
 
-// rawExecRequest is POST /api/v1/raw-exec's body: argv ONLY — no shell, no
-// client-side splitting, no string-command field (ADR-0001, invariant 1).
+// rawExecRequest is POST /api/v1/raw-exec's body: argv only, with no shell, no
+// client-side splitting and no string-command field (ADR-0001, invariant 1).
 // Always risk class mutate (ADR-0012), so it always takes the mutate-cap, and
 // it always requires the admin role via authz.RoleGate.
 type rawExecRequest struct {
@@ -100,22 +80,13 @@ type rawExecRequest struct {
 // ---------------------------------------------------------------------------
 
 // perNodeResult is one Node's Task outcome.
-//
-// ExitCode is a pointer so it is OMITTED whenever no real process exit status
-// exists: the daemon's -1 "no exit status" sentinel
-// (denied-before-spawn, spawn failure, signal-kill, timeout/cancel kill), the
-// Relay's synthesized zero value (unreachable, version_refused), and the
-// Relay's own -1 on a Task whose daemon report the wire boundary
-// refused as a protocol violation (it may well have executed; what happened
-// is unknown). Rendering any of these as a plausible `0` would let a caller
-// read "did not run" or "unknown" as "ran and succeeded"; Outcome is the
-// authoritative did-it-run state.
-//
-// RefusalExplanation carries a second author on a denied_by_policy row: stderr
-// stays the Node's own verbatim reason, and RefusalExplanation is the Relay's
-// framing of the boundary that reason belongs to. On a version_refused row the
-// Relay authored both, so RefusalExplanation repeats stderr. Never infer the
-// two agree, and never infer they differ.
+// ExitCode is a pointer so it is omitted whenever no real process exit status
+// exists (the daemon's -1 sentinel, the Relay's synthesized zero for
+// unreachable or version_refused, a report refused as a protocol violation):
+// rendering those as `0` would read "did not run" or "unknown" as success.
+// Outcome is the authoritative did-it-run state. On a denied_by_policy row
+// stderr is the Node's verbatim reason and RefusalExplanation is the Relay's
+// framing of it; never infer that the two agree or differ.
 type perNodeResult struct {
 	NodeID             string `json:"node_id"`
 	Outcome            string `json:"outcome"`
@@ -170,19 +141,11 @@ type planResponse struct {
 	Advisory        string           `json:"advisory"`
 }
 
-// pendingApprovalResponse is what a PARKED dispatch returns (ADR-0027).
-//
-// It is a 202, not an error, and the distinction is deliberate. Nothing was
-// denied and nothing ran: the dispatch is suspended awaiting a decision it may
-// well receive. Rendering a park as a failure teaches operators that the
-// approval mechanism is something breaking — which is how a safety feature gets
-// switched off — and rendering it as a 200 would let a caller read "waiting for
-// a human" as "done".
-//
-// There is no job_id and no results field at all, rather than empty ones: a
-// parked dispatch creates no Job, so there is nothing to poll and nothing to
-// read back. What the caller gets instead is everything needed to move it
-// along — who to point at what, and by when.
+// pendingApprovalResponse is what a parked dispatch returns (ADR-0027): a 202,
+// not an error and not a 200. Nothing was denied and nothing ran; a park shown
+// as a failure teaches operators to switch approval off, and a 200 would read
+// "waiting for a human" as "done". It has no job_id or results field at all:
+// a parked dispatch creates no Job.
 type pendingApprovalResponse struct {
 	// Status is the constant "pending_approval", so a client branches on a
 	// stable value rather than on the absence of other fields.
@@ -202,19 +165,12 @@ type pendingApprovalResponse struct {
 const statusPendingApproval = "pending_approval"
 
 // executionResponse is a real (plan=false) dispatch response: the Job once its
-// Tasks are stored (EX-57).
-//
-// JobID carries omitempty deliberately: it is present only when a
-// Job was actually created or re-attached, so an ABSENT job_id always means
-// nothing was dispatched, never a failed-but-created Job. A zero-match
-// dispatch is a 422 no_nodes_matched refusal, so every 200 dispatch carries a
-// job_id. JobStatus is controlplane.RenderJob's ("running" or "complete") and
-// is absent exactly when job_id is. Reattached is true when this call
-// dispatched nothing and returned the Job an earlier call created (the same
-// Idempotency-Key, or an approval already released, AP-77). The status is 200
-// whether the Job is running or complete; 202 is pendingApprovalResponse
-// alone. Results is always rendered as an array, never null. OutcomeAuditFailure
-// is present only when writing the Job's outcome to the audit trail failed (EX-66).
+// Tasks are stored (EX-57). An absent job_id always means nothing was
+// dispatched; every 200 carries one, since zero matches is a 422. Reattached is
+// true when this call returned a Job an earlier call created (the same
+// Idempotency-Key, or an approval already released, AP-77). Results is always
+// an array; OutcomeAuditFailure appears only when auditing the outcome failed
+// (EX-66).
 type executionResponse struct {
 	JobID      string          `json:"job_id,omitempty"`
 	JobStatus  string          `json:"job_status,omitempty"`
@@ -306,19 +262,10 @@ func handleRunOperation(d Deps) http.HandlerFunc {
 }
 
 // handleRawExec implements POST /api/v1/raw-exec: run an arbitrary argv
-// verbatim against a Selector's matched Nodes — ADR-0001's regex-gated escape
-// hatch, always risk class mutate (ADR-0012), always admin-only.
-//
-// The admin requirement is NOT checked here: authz.RoleGate answers it for
-// every surface (see this file's header). An operator's call therefore reaches
-// the capability layer and comes back as a 403 refusal, audited as a refusal
-// like any other — which is the behaviour the acceptance criterion pins.
-//
-// An empty or omitted argv is not refused here either: it reaches the
-// capability layer, which refuses it as a malformed call and audits it (EX-67),
-// and writeExecError renders that as 400 "invalid operation request". A
-// timeout_seconds outside 0-300 reaches it too: the layer refuses and audits it
-// (EX-59), and writeExecError renders it as 400 "invalid timeout_seconds".
+// verbatim against a Selector's matched Nodes, ADR-0001's regex-gated escape
+// hatch, always risk class mutate (ADR-0012), always admin-only. The admin
+// check, an empty argv (EX-67) and a timeout outside 0-300 (EX-59) are all
+// refused and audited by the capability layer, not here.
 func handleRawExec(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -419,9 +366,8 @@ func dispatchOrPlan(w http.ResponseWriter, r *http.Request, d Deps, p capability
 
 	sj, err := d.Exec.Start(ctx, p, sel, act, capability.StartOptions{IdempotencyKey: key})
 	if err != nil {
-		// A park is checked BEFORE writeExecError, because it is the one
-		// non-nil error here that is not a refusal — see
-		// pendingApprovalResponse.
+		// A park is checked before writeExecError: it is the one non-nil error here
+		// that is not a refusal (see pendingApprovalResponse).
 		var parked *capability.ParkedError
 		if errors.As(err, &parked) {
 			writeJSON(w, http.StatusAccepted, pendingApprovalResponse{
@@ -463,14 +409,12 @@ func dispatchOrPlan(w http.ResponseWriter, r *http.Request, d Deps, p capability
 }
 
 // abortIfCallerGone ends the exchange with nothing written once the request's
-// context is done, so a caller that has gone is not sent an error about its
-// own disconnect. The signal is exact only while nothing but the caller
-// cancels the request context: the control-plane server sets no read timeout,
-// base context or timeout handler, and a deadline added to any of them would
-// make this abort answer a connected caller with nothing. A plain return is
-// not enough, because net/http then writes an implicit 200;
-// http.ErrAbortHandler is its way to send nothing. The Job keeps running and
-// its Idempotency-Key re-attaches (EX-57, EX-58).
+// context is done, so a gone caller is not sent an error about its own
+// disconnect. This holds only while nothing but the caller cancels the request
+// context: a server read timeout, base context or timeout handler would make it
+// answer a connected caller with nothing. http.ErrAbortHandler stops net/http's
+// implicit 200. The Job keeps running and its Idempotency-Key re-attaches
+// (EX-57, EX-58).
 func abortIfCallerGone(ctx context.Context) {
 	if ctx.Err() != nil {
 		panic(http.ErrAbortHandler)
@@ -503,39 +447,13 @@ func buildOperationAction(name string, args map[string]string, timeoutSeconds in
 // ---------------------------------------------------------------------------
 
 // writeExecError maps an Executor error onto the HTTP status that describes it
-// truthfully. Every case is a refusal the capability layer already decided and
-// audited; this function only chooses how to say it.
-//
-//   - Freeze engaged  → 409 Conflict: the request is well-formed and the caller
-//     is entitled, but the Relay's state refuses all new dispatch (ADR-0013).
-//   - Blast cap       → 422 Unprocessable Content: well-formed and authorized,
-//     rejected by a guardrail on the resolved fan-out (ADR-0004/0012). The
-//     error text already states matched/cap/class.
-//   - No nodes matched → 422 Unprocessable Content: well-formed and
-//     authorized, refused on the resolved fan-out (zero Nodes) before any
-//     Job exists. Title "no nodes matched" is what distinguishes it from the
-//     cap's 422; detail carries no_nodes_matched and the canonical Selector.
-//   - Empty Selector  → 400 Bad Request: malformed input, the same class and
-//     title as an unparseable Selector; nothing resolved and no Job exists.
-//   - Idempotency key → 422 when the same key arrived with different
-//     arguments (EX-53); 400 when the key is malformed; 409 when an earlier
-//     call under the key is still pending, was released or was abandoned,
-//     told apart from each other and from the Freeze by title; 503 when this
-//     Relay cannot honour a key. The text is the capability layer's, says
-//     whether a new key is safe, and is identical to MCP's (its "Poll
-//     get_job" means GET /api/v1/jobs/{id}).
-//   - Unauthorized    → 403 Forbidden: the role ladder refused (authz.RoleGate)
-//     — an operator reaching for Raw Exec lands here.
-//   - Malformed call or unknown operation → 400 Bad Request, title "invalid
-//     operation request": a refusal the capability layer decided after
-//     authorization, never a Policy verdict.
-//   - Timeout outside 0-300 → 400 Bad Request, title "invalid
-//     timeout_seconds": the capability layer's refusal (EX-59), after
-//     authorization.
-//   - anything else   → 500.
-//
-// Detail carries the error's own text: these are rule statements (which role
-// is required, what the cap is), never secrets.
+// truthfully; the capability layer already decided and audited the refusal.
+// Freeze → 409 (ADR-0013). Blast cap → 422. No nodes matched → 422, told apart
+// by title. Empty Selector → 400. Idempotency key: 422 for changed arguments
+// (EX-53), 400 malformed, 409 pending/released/abandoned (by title), 503 when
+// unsupported. Role refusal → 403. Malformed call or unknown operation → 400
+// "invalid operation request"; timeout outside 0-300 → 400 (EX-59); else 500.
+// Detail carries the error's own text: rule statements, never secrets.
 func writeExecError(w http.ResponseWriter, err error) {
 	var frozenErr *capability.FrozenError
 	if errors.As(err, &frozenErr) {

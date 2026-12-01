@@ -53,14 +53,8 @@ type cancelJobResponse struct {
 // handleGetJob implements GET /api/v1/jobs/{id}: re-read a Job's per-Node
 // results through the capability read lane, which records the read under
 // get_job before it returns the Job and refuses the read if it cannot (ADR-0025).
-//
-// Any authenticated caller may read a Job. That is the same posture the MCP
-// get_job tool has, and it is deliberate rather than an omission: Jobs carry no
-// owner column (the jobs table is (job_id, created_at)), so there is no
-// per-Account scoping to enforce here and inventing one in this handler would
-// be a security boundary that only one surface honours. Per-Account visibility
-// is an open schema question — until it is settled, the honest
-// posture is "authenticated callers may read Jobs, and every read is audited".
+// Any authenticated caller may read a Job, as with MCP get_job: Jobs carry no
+// owner, and scoping invented here would be a boundary only one surface honours.
 func handleGetJob(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -109,24 +103,11 @@ func handleGetJob(d Deps) http.HandlerFunc {
 }
 
 // handleCancelJob implements POST /api/v1/jobs/{id}/cancel (ADR-0013):
-// undispatched Tasks are marked cancelled without ever being sent, in-flight
-// Tasks are asked to cancel over their Tunnels, and already-resolved Tasks keep
-// their truthful outcome.
-//
-// The ROLE floor is `operator`, decided by the capability layer's
-// AuthorizeControl(ControlCancelJob), not here (invariant 10). A
-// refused caller gets writeJobError's authz.ErrUnauthorized branch below,
-// before any existence check runs. The SCOPE is also decided in the
-// capability layer (owner decision 2026-09-17): a human Account may
-// cancel any Job; a machine Account may cancel only a Job it requested
-// itself, refused via capability.ErrJobNotRequestedByCaller otherwise.
-//
-// Best-effort for in-flight Tasks by design: a Task that completes before the
-// cancel reaches it reports its real outcome, never a fabricated `cancelled`.
-// Cancelling an already-finished Job is therefore a clean 200 no-op — every
-// Task is terminal and none is touched — while an unknown id is a 404, which
-// is the legible answer to "that Job does not exist" rather than pretending a
-// cancel succeeded.
+// undispatched Tasks are cancelled unsent, in-flight Tasks are asked to cancel
+// over their Tunnels, and resolved Tasks keep their truthful outcome. The
+// `operator` floor and the scope (a machine Account cancels only its own Jobs,
+// capability.ErrJobNotRequestedByCaller) are the capability layer's
+// (invariant 10). Cancelling a finished Job is a 200 no-op; an unknown id is 404.
 func handleCancelJob(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)

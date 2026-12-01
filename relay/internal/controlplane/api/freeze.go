@@ -21,18 +21,10 @@ type freezeResponse struct {
 }
 
 // handleFreezeEngage implements POST /api/v1/freeze/engage: engage the
-// Relay-wide Freeze via Freezer.EngageFreeze (ADR-0013 — cheap, no reason
-// required) and return 200. No request body. Freeze's audit trail
-// (KindFreezeEngage) is written intrinsically by capability.Control, so this
-// handler records nothing itself: a second record would double-audit the
-// same event.
-//
-// **The floor — a human `operator`+ — is NOT checked here.** It lives
-// in capability.Control.EngageFreeze, which consults the same authz.RoleGate
-// every other authorization answer comes from, and audits the refusal in the
-// same trail. This handler renders that refusal as 403; re-deriving the rule
-// here would be the second control path invariant 10 forbids, and the one
-// that would drift when the Console grows its own Freeze button.
+// Relay-wide Freeze (ADR-0013: cheap, no reason, no body) and return 200.
+// capability.Control writes the audit record and decides the human `operator`
+// floor; this handler renders that refusal as 403 and records nothing itself,
+// which would double-audit or become a second control path (invariant 10).
 func handleFreezeEngage(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -50,16 +42,10 @@ func handleFreezeEngage(d Deps) http.HandlerFunc {
 }
 
 // handleFreezeRelease implements POST /api/v1/freeze/release: release the
-// Relay-wide Freeze via Freezer.ReleaseFreeze. ADR-0013's asymmetric
-// activation requires a non-empty reason to release (engage is reason-free,
-// release is deliberate); an empty or absent reason is a 400. Freeze's audit
-// trail (KindFreezeRelease) is written intrinsically by capability.Control —
-// this handler records nothing itself (it would double-audit).
-//
-// **Requires `admin`, checked in the capability layer**, exactly as
-// engage's floor is — see handleFreezeEngage. The reason check below is kept
-// as an early, well-worded 400 for API callers; capability.ReleaseFreeze
-// enforces the same rule for every other surface.
+// Relay-wide Freeze. ADR-0013's asymmetric activation requires a non-empty
+// reason (400 otherwise); the check here is an early, well-worded 400, and
+// capability.ReleaseFreeze enforces the same rule and the `admin` floor for
+// every surface and writes the audit record.
 func handleFreezeRelease(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -88,16 +74,10 @@ func handleFreezeRelease(d Deps) http.HandlerFunc {
 }
 
 // writeFreezeError maps an error from the capability layer's Freeze methods
-// onto an HTTP problem response.
-//
-// A role or human-kind refusal unwraps to authz.ErrUnauthorized and
-// renders 403 with the gate's own reason — the same recognize-don't-re-decide
-// pattern execution.go uses, and the reason is safe to disclose because it
-// states only the public rule. capability.ErrFreezeReasonRequired renders 400
-// even though handleFreezeRelease already rejects an empty reason: the
-// capability layer is where the rule actually lives now, and a 500 for a rule
-// this surface agrees with would be a lie about whose fault it was. Anything
-// else is a bare 500 with no detail.
+// onto an HTTP problem response. A role or human-kind refusal renders 403 with
+// the gate's reason, which states only the public rule.
+// capability.ErrFreezeReasonRequired renders 400, since the rule lives in the
+// capability layer. Anything else is a bare 500 with no detail.
 func writeFreezeError(w http.ResponseWriter, err error, title string) {
 	switch {
 	case errors.Is(err, authz.ErrUnauthorized):
