@@ -12,8 +12,8 @@
 #              An absolute path is a runtime path and is not checked.
 #
 # Checked: tracked non-test Go under relay/ (generated *.pb.go excluded), and tracked Rust
-# under daemon/ outside tests/, benches/ and fuzz/, up to a file's first #[cfg(test)] or
-# #![cfg(test)]. Exempt from `issue`: `Deprecated:` lines. Test files may cite the issue
+# under daemon/ outside tests/, benches/ and fuzz/, less any `#[cfg(test)]` item and any
+# file under `#![cfg(test)]`. Exempt from `issue`: `Deprecated:` lines. Test files may cite the issue
 # they regress. With file arguments, only those files are checked.
 #
 # Exit 1 with file:line: rule for each finding; exit 0 when clean.
@@ -71,9 +71,21 @@ findings=$(awk -v maxblock=8 -v maxdoc=20 '
     }
   }
 
-  FNR == 1 { if (prevfile != "") { flush(""); }; prevfile = FILENAME; skip = 0; blen = 0; bdoc = 0 }
-  skip { next }
-  FILENAME ~ /\.rs$/ && /^#!?\[cfg\(test\)\]/ { flush(""); skip = 1; next }
+  FNR == 1 { if (prevfile != "") { flush(""); }; prevfile = FILENAME; skip = 0; pend = 0; blen = 0; bdoc = 0 }
+  skip == 2 { next }
+  skip == 1 { if (/^}/) skip = 0; next }
+
+  # Rust test code is skipped item by item: `#![cfg(test)]` skips the file, a top-level
+  # `#[cfg(test)]` skips the item under it (`mod x;`, or a block up to its closing `}` at
+  # column 0), so an early `#[cfg(test)] mod proptests;` hides nothing after it.
+  FILENAME ~ /\.rs$/ && /^#!\[cfg\(test\)\]/ { flush(""); skip = 2; next }
+  FILENAME ~ /\.rs$/ && /^#\[cfg\(test\)\]/ { flush(""); pend = 1; next }
+  pend {
+    if (/^#\[/) next
+    pend = 0
+    if (/\{[ \t]*$/) skip = 1
+    next
+  }
 
   {
     line = $0

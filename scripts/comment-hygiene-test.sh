@@ -77,6 +77,30 @@ $(comments 30 '    ')
 "
 expect "Rust test module is not checked" 0 "ok"
 
+fixture daemon/src/m.rs "#[cfg(test)]
+mod proptests;
+
+$(comments 9)
+fn f() {}
+"
+expect "code after an out-of-line test module is checked" 1 "m.rs:4: length"
+
+fixture daemon/src/m.rs "#[cfg(test)]
+#[allow(dead_code)]
+fn helper() {
+$(comments 30 '    ')
+}
+
+$(comments 9)
+fn f() {}
+"
+expect "code after a test item block is checked" 1 "m.rs:36: length"
+
+fixture daemon/src/m.rs "#![cfg(test)]
+$(comments 30)
+"
+expect "a file under #![cfg(test)] is not checked" 0 "ok"
+
 fixture relay/a.go "package a
 
 // See issue #123.
