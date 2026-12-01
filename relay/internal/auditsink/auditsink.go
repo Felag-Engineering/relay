@@ -1,54 +1,20 @@
-// Package auditsink is the real capability.AuditSink: an adapter that maps
-// capability.AuditEntry/capability.FreezeEvent onto the append-only
-// audit.Repository (internal/store's SQLite implementation).
+// Package auditsink is the real capability.AuditSink: it maps capability
+// audit entries onto the append-only audit.Repository. It is its own package
+// because capability's import allowlist (.golangci.yml) bars internal/audit
+// and audit must not depend on capability.
 //
-// It lives in its own package, not package capability or package audit,
-// because it must reference both: capability's non-test files are locked to
-// a small import allowlist (.golangci.yml's capability-imports rule) that
-// bars database/sql and internal/audit, and audit is deliberately a thin,
-// SQL-free domain package that must not depend on capability. auditsink is
-// the only place both meet.
+// Redaction: each recorder copies only the domain fields it names: the
+// attribution, the Selector as written, the Action, per-Node Outcome, and, for
+// a mutate-class Task, the captured output verbatim (ADR-0025). The sink never
+// scrubs output; preventing secret-emitting commands is Policy's job
+// (ADR-0002). Nothing is enriched from tokens, keys or other secrets. Records
+// of the Relay's own acts and of Node misbehaviour carry only Relay-authored
+// values, never Node-produced bytes.
 //
-// Redaction: Record/RecordFreeze copy ONLY the domain fields named below —
-// Principal's attribution string, the Selector as written, the Action's
-// kind/name/args/argv, per-Node Outcome, and (for a mutate-class Task, under
-// the full-output-always posture ADR-0025 amends) each NodeResult's captured
-// Stdout/Stderr and the daemon-side Truncated flag, copied verbatim — the
-// sink never scrubs or redacts them (Policy, ADR-0002, is where
-// secret-emitting commands are prevented, not here). Also copied verbatim
-// (ADR-0027 decision 10): PlanHash (every Kind that carries one) and, on
-// AuditKindApprovalDecided only,
-// ApprovalAnswer and DecisionChannel — the structured answer a decision
-// carries alongside its prose Reason. Nothing else is added: no enrichment
-// from tokens, keys, or other in-memory secrets the sink never even sees.
-// RecordIntent's dispatch_intent record copies the same domain fields, plus a
-// Relay-authored Reason built from closed vocabularies, counts and Relay-minted
-// Node IDs (intentReason); it never carries output. RecordProtocolViolation copies only Relay-authored fields and never any
-// Node-produced bytes, on any risk class; ConnectionRecorder's unsolicited-result
-// record copies only the Node ID and a count. RecordPolicyAlias copies only the
-// fingerprint and the old and new name, and records nothing unless the
-// repository can commit the change and the record together. RecordTagWrite
-// copies only the Node ID, the tag key and the old and new values, which a
-// human Account wrote and the allowlist has already bounded, and has the same
-// atomicity condition. The two revoke recorders copy only the Node IDs, the
-// validated reason and the token's public ID.
-//
-// Logging: Record additionally emits exactly one structured slog Info
-// "audit decision" line per call, for each of the three Kinds it persists
-// (dispatch, refusal, plan) — the store and the log are written from the
-// same call so they cannot drift. That line carries ONLY the kind,
-// Principal's attribution string, the Selector as written, the Action's
-// kind and (for a typed Operation) name, the job_id (dispatch, omitted when
-// empty), the aggregate matched count and per-outcome counts (dispatch), and
-// the refusal reason (refusal) — a decision's routing/attribution metadata,
-// never its content. It never logs an Action's OperationArgs or
-// RawExecArgv, any NodeResult's Stdout/Stderr/Truncated, or any token/key
-// material; the log is supplementary and never influences a decision.
-// RecordIntent logs the same way for dispatch_intent: the job_id and
-// the Node count, never the Node IDs or args. RecordFreeze and RecordCancel
-// are unchanged and remain unlogged. Errors
-// from Record/RecordFreeze/RecordCancel propagate up to Execution.Run, which
-// wraps but does not dump the entry's contents.
+// Logging: Record and RecordIntent each emit one "audit decision" line per
+// call carrying routing and attribution metadata only, never OperationArgs,
+// RawExecArgv, output or key material. The log never influences a decision.
+// Errors propagate to Execution.Run, which does not dump the entry.
 package auditsink
 
 import (
@@ -124,15 +90,9 @@ func WithLogger(l *slog.Logger) Option {
 
 // New returns a Sink backed by repo.
 func New(repo audit.Repository, opts ...Option) *Sink {
-	// newID defaults to audit.NewID: "audit-" plus 16 hex digits of the mint
-	// time in Unix nanoseconds and 16 hex digits of crypto/rand — the same
-	// 38-character shape as the older random ids, but MONOTONIC,
-	// so the trail's (ts, audit_id) tie-break orders rows by when they were
-	// appended. That matters most here: Record's dispatch fan-out copies one
-	// clock reading onto every per-Node Record, so a whole fan-out shares a ts
-	// and its order IS the id order. See audit.NewID for the properties and
-	// their bounds. Used unwrapped: audit.NewID already says "audit: generate
-	// record id: ...", and a wrap here would announce one failure twice.
+	// newID defaults to audit.NewID, whose ids are monotonic, so a dispatch
+	// fan-out sharing one ts orders by id (audit.NewID). Its error is used
+	// unwrapped: it already names itself.
 	s := &Sink{
 		repo:  repo,
 		newID: audit.NewID,
@@ -145,30 +105,13 @@ func New(repo audit.Repository, opts ...Option) *Sink {
 	return s
 }
 
-// Record implements capability.AuditSink. A Dispatch entry with Results
-// fans out to one audit.Record PER NodeResult (ADR-0004: Tasks are the audit
-// unit) so each is independently queryable by NodeID; a Dispatch entry with
-// no Results (a dispatcher that failed before producing any) still gets
-// exactly one job-level Record with an empty NodeID. A zero-match dispatch
-// is refused in capability.Execution.Run and arrives here as a Refusal entry.
-// A Refusal entry (authz-deny, cap-reject, or no_nodes_matched: the
-// dispatcher was never reached) gets exactly one Record with the refusal's
-// Reason, jobs.OutcomeUnspecified, no NodeID, and JobID copied verbatim from
-// e.JobID — empty for a role-floor refusal that
-// precedes any existence check (refuseControl), and set only when
-// Execution.CancelJob's machine-Account scoping refused after
-// resolving jobID to a real Job (refuseCancel/authorizeMachineCancel); never
-// caller-supplied text the Relay never validated. A Plan entry (ADR-0011:
-// a no-execution PolicyQuery probe)
-// gets exactly one Record, Principal+Selector+Action only — no JobID/NodeID/
-// Outcome, since a Plan never creates a Job or Task. Per-Record Append
-// failures are joined, not short-circuited, so one failing write does not
-// silently drop the rest.
-//
-// Record also emits exactly one structured "audit decision" log line per
-// call (see the package doc's Logging section), regardless of whether the
-// store Append below succeeds — the decision remains visible in logs even
-// if the SQLite write fails.
+// Record implements capability.AuditSink. A Dispatch entry fans out to one
+// audit.Record per NodeResult (ADR-0004), or one job-level Record when it has
+// no Results. A Refusal gets one Record with the reason, no NodeID, and JobID
+// only when the Relay itself resolved it to a real Job, never unvalidated
+// caller text. A Plan (ADR-0011) gets one Record with no Job, Node or Outcome.
+// Append failures are joined, not short-circuited. The "audit decision" log
+// line is emitted whether or not the store write succeeds.
 func (s *Sink) Record(ctx context.Context, e capability.AuditEntry) error {
 	// Without this the entry would fall through below and be recorded as a
 	// dispatch: an intent that never ran, rendered as an outcome.
@@ -177,15 +120,9 @@ func (s *Sink) Record(ctx context.Context, e capability.AuditEntry) error {
 	}
 	base := s.baseRecord(e.Principal, e.Asserted, e.Selector, e.Action)
 
-	// The approval link (ADR-0027), copied onto every Kind that can carry
-	// one: the park, the decision, and the dispatch the approval released.
-	//
-	// Set here rather than per-branch precisely because it must not be
-	// per-branch. "What ran under this approval" is only a truthful query if
-	// every row an approval touched carries it, and a branch added later that
-	// forgot to copy it would not fail — it would silently answer the question
-	// with a smaller set, which is the worst way for an audit query to be
-	// wrong.
+	// The approval link (ADR-0027), set here and not per branch: "what ran
+	// under this approval" is truthful only if every row an approval touched
+	// carries it, and a branch that forgot to copy it would fail silently.
 	base.ApprovalID = e.ApprovalID
 	base.PlanHash = e.PlanHash
 
@@ -271,17 +208,11 @@ func (s *Sink) recordDispatch(ctx context.Context, e capability.AuditEntry, base
 		return s.appendDecision(ctx, audit.KindDispatch, e, base)
 	}
 
-	// read-class Operations record WHAT was read, never what came back
-	// (ADR-0025). The Task row still carries the output for the caller
-	// to fetch; the audit trail — which outlives the Job — keeps only the
-	// access record.
-	//
-	// Keyed on risk class rather than on a name list, so a Template Operation
-	// inherits the posture from its declared class instead of needing to be
-	// remembered here — and keyed PER RESULT: a Template's Tasks each run
-	// under their own Node's reported class (ADR-0042), so one Node reporting
-	// mutate cannot cause another Node's read output to be retained. A result
-	// with no class of its own falls back to the dispatch's.
+	// Read-class Operations record what was read, never what came back
+	// (ADR-0025); the Task row still carries the output. Keyed per result on risk
+	// class, so a Template Task follows its own Node's reported class (ADR-0042)
+	// and one Node reporting mutate cannot retain another's read output. A result
+	// with no class falls back to the dispatch's.
 	var errs []error
 	for _, r := range e.Results {
 		class := r.RiskClass
@@ -360,17 +291,10 @@ func jobHaltReason(h jobs.Halt) string {
 }
 
 // intentReason renders a dispatch_intent record's Reason as space-separated
-// key=value text, in this order: risk_class (read or mutate), blast_cap=passed,
-// cap_cleared, excluded, node_count, node_ids.
-//
-// cap_cleared is the Nodes the blast cap cleared; some may later resolve
-// Unreachable or VersionRefused and never be sent. excluded is the Nodes
-// persisted pre-resolved because the Template is unsupported there — the only
-// excluded Nodes that get a Task. node_ids are Relay-minted enrollment IDs, in
-// Task order, so no Node-writable bytes enter the trail.
-//
-// The Reason deliberately has NO cap limit value (invariant 11; job.go's Plan
-// comment) and NO output (ADR-0025).
+// key=value text, in order: risk_class, blast_cap=passed, cap_cleared,
+// excluded (Nodes persisted pre-resolved because the Template is unsupported),
+// node_count, node_ids (Relay-minted, in Task order). No Node-writable bytes,
+// no cap limit value (invariant 11) and no output (ADR-0025).
 func intentReason(e capability.AuditEntry, tasks []jobs.Task) string {
 	ids := make([]string, len(tasks))
 	for i, t := range tasks {
@@ -380,17 +304,10 @@ func intentReason(e capability.AuditEntry, tasks []jobs.Task) string {
 		jobs.RiskClassName(e.Action.RiskClass), e.CapCleared, len(tasks)-e.CapCleared, len(tasks), strings.Join(ids, ","))
 }
 
-// RecordRead appends one metadata-only read-access record (ADR-0025):
-// who read, which tool, what they aimed it at, and when.
-//
-// It takes the Principal explicitly rather than reading a context, because the
-// caller (the MCP read surface's adapter) is the boundary that resolved it —
-// and because a value this sink invented itself would not be a verified
-// attribution.
-//
-// There is deliberately no result parameter. A read record that carried its
-// result would copy the material this decision exists to limit into a trail
-// that outlives the Job.
+// RecordRead appends one metadata-only read-access record (ADR-0025): who
+// read, which tool, what they aimed it at, and when. The Principal is explicit
+// because the caller's boundary resolved it. There is no result parameter:
+// a result would copy into the trail what ADR-0025 exists to limit.
 func (s *Sink) RecordRead(ctx context.Context, p capability.Principal, tool, selector, nodeID, jobID string) error {
 	return s.append(ctx, audit.Record{
 		Timestamp:     s.now(),
@@ -423,11 +340,8 @@ func (s *Sink) RecordFreeze(ctx context.Context, e capability.FreezeEvent) error
 	return s.append(ctx, rec)
 }
 
-// RecordCancel implements capability.AuditSink (v0.0.6 [5/8], owner DECISION
-// 2). It records exactly one audit.Record per cancel action: Kind is
-// KindJobCancel, Principal is p's attribution, JobID is jobID — no Selector/
-// NodeID/Action, since a cancel targets an existing Job by ID, not a fresh
-// dispatch (mirrors RecordFreeze's Relay-wide shape, minus the Reason field).
+// RecordCancel implements capability.AuditSink: one KindJobCancel Record per
+// cancel, with p's attribution and jobID, and no Selector, NodeID or Action.
 func (s *Sink) RecordCancel(ctx context.Context, p capability.Principal, jobID string) error {
 	rec := audit.Record{
 		Timestamp:   s.now(),
@@ -439,16 +353,11 @@ func (s *Sink) RecordCancel(ctx context.Context, p capability.Principal, jobID s
 	return s.append(ctx, rec)
 }
 
-// protocolViolationReason renders ev as the record's Reason: stable,
-// machine-greppable "key=value" fields, never prose. Every value comes
-// from a closed vocabulary or a Relay-minted id — a Node cannot write a
-// byte of it, which is what keeps an append-only table out of reach of
-// the subject it is evidence about.
+// protocolViolationReason renders ev as the record's Reason in key=value
+// fields from closed vocabularies and Relay-minted ids, so the Node the record
+// is evidence about cannot write a byte of it.
 //
 //	rule=<relay_only_outcome|unresolved_outcome|unknown_outcome> reported_outcome=<NAME|decimal> task_id=<id>
-//
-// reported_outcome is the enum name, or for unknown_outcome the Relay-rendered
-// decimal value, since the enum has no name for it.
 func protocolViolationReason(ev jobs.ProtocolViolationEvent) string {
 	name := ev.Violation.ReportedOutcome
 	if name == "" {
@@ -458,11 +367,8 @@ func protocolViolationReason(ev jobs.ProtocolViolationEvent) string {
 		ev.Violation.Rule, name, ev.TaskID)
 }
 
-// RecordProtocolViolation records a relay-daemon's wire-contract violation
-// as a KindProtocolViolation row: no Principal (no Account acted —
-// see the Kind's doc comment), no Outcome, no Stdout/Stderr/Truncated
-// (nothing to put in them — see the Kind's doc comment and this package's
-// Redaction paragraph).
+// RecordProtocolViolation records a relay-daemon's wire-contract violation as
+// a KindProtocolViolation row: no Principal, no Outcome and no output.
 func (s *Sink) RecordProtocolViolation(ctx context.Context, ev jobs.ProtocolViolationEvent) error {
 	return s.append(ctx, audit.Record{
 		Timestamp:     s.now(),
@@ -525,9 +431,7 @@ func (s *Sink) RecordResendLimitHalt(ctx context.Context, task jobs.Task, h jobs
 	})
 }
 
-// accountAdminReason renders e's Reason string, carrying the field names
-// the trail has always used for these actions, so existing trail queries
-// and dashboards built against those strings keep working:
+// accountAdminReason renders e's Reason with the trail's established fields:
 //
 //	account_create   account_id=… name=… kind=… role=…
 //	account_role     account_id=… role=…
@@ -552,10 +456,8 @@ func accountAdminReason(e capability.AccountAdminEvent) string {
 	}
 }
 
-// accountAdminAuditKind maps a capability.AccountAdminKind to the audit.Kind
-// string it is stored under, mirroring audit.KindAccount*/KindAPIToken*
-// (audit.go). An unrecognized kind maps to "" rather than panicking — see
-// RecordAccountAdmin's doc comment.
+// accountAdminAuditKind maps a capability.AccountAdminKind to its audit.Kind
+// string, or "" for an unrecognized kind (see RecordAccountAdmin).
 func accountAdminAuditKind(k capability.AccountAdminKind) string {
 	switch k {
 	case capability.AccountAdminCreate:
@@ -575,18 +477,11 @@ func accountAdminAuditKind(k capability.AccountAdminKind) string {
 	}
 }
 
-// RecordAccountAdmin implements capability.AuditSink: one Record per
-// Account/API-Token administration act, Principal-attributed exactly like
-// RecordCancel, with Reason carrying the same field-per-kind strings
-// recordLifecycle wrote directly before this surface moved into the
-// capability layer (accountAdminReason above).
-//
-// An unrecognized Kind (only possible if a future value is added here
-// without a matching case in accountAdminAuditKind/accountAdminReason) is
-// still recorded, under Kind "" rather than dropped — a silently-missing
-// administration record is worse than a wrongly-labelled one, and
-// TestSink_RecordAccountAdminMapsEveryKind pins every kind this package
-// knows about to a non-empty audit Kind.
+// RecordAccountAdmin implements capability.AuditSink: one Principal-attributed
+// Record per Account/API-Token administration act (accountAdminReason). An
+// unrecognized Kind is still recorded, under "": a missing administration
+// record is worse than a mislabelled one. TestSink_RecordAccountAdminMapsEveryKind
+// pins every known kind to a non-empty audit Kind.
 func (s *Sink) RecordAccountAdmin(ctx context.Context, p capability.Principal, e capability.AccountAdminEvent) error {
 	rec := audit.Record{
 		Timestamp:   s.now(),
@@ -606,13 +501,9 @@ func policyAliasReason(e capability.PolicyAliasEvent) string {
 	return fmt.Sprintf("fingerprint=%s old=%s new=%s", e.Fingerprint, strconv.Quote(e.Old), strconv.Quote(e.New))
 }
 
-// RecordPolicyAlias implements capability.PolicyAliasRecorder: the alias change
-// and its policy_alias record commit in one transaction, so a change whose
-// record cannot be written does not happen.
-//
-// A repository that cannot make the two atomic (it does not offer
-// audit.PolicyAliasAppender) refuses before an id is minted or the store is
-// touched.
+// RecordPolicyAlias implements capability.PolicyAliasRecorder: the alias
+// change and its record commit in one transaction. A repository that is not an
+// audit.PolicyAliasAppender refuses before anything is touched.
 func (s *Sink) RecordPolicyAlias(ctx context.Context, e capability.PolicyAliasEvent) error {
 	app, ok := s.repo.(audit.PolicyAliasAppender)
 	if !ok {
@@ -648,13 +539,9 @@ func (s *Sink) RecordPolicyAlias(ctx context.Context, e capability.PolicyAliasEv
 }
 
 // RecordTagWrite implements capability.TagWriteRecorder: the tag changes and
-// their tag_write records, one per change, commit in one transaction, so a
-// change whose record cannot be written does not happen.
-//
-// A repository that cannot make the two atomic (it does not offer
-// audit.TagWriteAppender) refuses before an id is minted or the store is
-// touched. The store's sentinels map onto the capability layer's, so the
-// capability layer handles only its own.
+// one tag_write record per change commit in one transaction. A repository that
+// is not an audit.TagWriteAppender refuses before anything is touched. Store
+// sentinels map onto the capability layer's.
 func (s *Sink) RecordTagWrite(ctx context.Context, e capability.TagWriteEvent) error {
 	app, ok := s.repo.(audit.TagWriteAppender)
 	if !ok {
@@ -776,21 +663,11 @@ func (s *Sink) baseRecord(p capability.Principal, a capability.Assertions, sel c
 	}
 }
 
-// approvalAnswer renders a capability.ApprovalAnswer as the string
-// audit.Record stores. The empty capability.ApprovalAnswerUnrecorded maps
-// to audit's own empty — both mean the same third state, "no answer was
-// recorded" (never collapsed into "denied").
-//
-// It WHITELISTS rather than casting, and the difference is not theoretical
-// even though no caller can trip it today. The column has no CHECK
-// constraint, and the two readers of it disagree about unknown values: the
-// Console's approvalStateChip whitelists and renders no chip, while the
-// Activity CSV export writes the stored string verbatim. A cast would let a
-// future producer put a value on the evidence export that the screen denies
-// exists — one record named two ways, which is the family of bug the structured
-// answer exists to end. Whitelisting here fails closed onto the well-tested
-// third state, so the two surfaces agree by construction rather than by both
-// remembering.
+// approvalAnswer renders a capability.ApprovalAnswer as the stored string;
+// ApprovalAnswerUnrecorded maps to empty, the "no answer recorded" state,
+// never "denied". It whitelists rather than casts: the column has no CHECK
+// constraint, and the Console chip and the Activity CSV export treat unknown
+// values differently, so an unknown value must fail closed to the empty state.
 func approvalAnswer(a capability.ApprovalAnswer) string {
 	switch a {
 	case capability.ApprovalAnswerApproved:
@@ -803,7 +680,7 @@ func approvalAnswer(a capability.ApprovalAnswer) string {
 }
 
 // decisionChannel renders an approval.Channel as the string audit.Record
-// stores. ChannelUnspecified maps to "" and NOT to "unspecified": the trail's
+// stores. ChannelUnspecified maps to "" and not to "unspecified": the trail's
 // empty means "not recorded", and "unspecified" would be a fourth value
 // nothing else understands.
 func decisionChannel(c approval.Channel) string {
@@ -813,14 +690,10 @@ func decisionChannel(c approval.Channel) string {
 	return c.String()
 }
 
-// logDecision emits exactly one structured slog Info "audit decision" line
-// for the Kind of decision e describes. It carries ONLY attribution/routing
-// metadata — never e.Action.OperationArgs, e.Action.RawExecArgv, or any
-// NodeResult's Stdout/Stderr/Truncated — so a decision line can never leak
-// request content or captured output, even though the store retains both.
-// matched and counts are dispatch-only (zero value/empty otherwise, and a
-// Dispatch entry with no Results passes matched=0 and an empty counts
-// string).
+// logDecision emits one structured "audit decision" line for e. It carries
+// only attribution and routing metadata, never OperationArgs, RawExecArgv or
+// output, so the line cannot leak request content even though the store keeps
+// it. matched and counts are dispatch-only.
 func (s *Sink) logDecision(kind string, e capability.AuditEntry, matched int, counts string) {
 	attrs := []any{
 		"kind", kind,
@@ -876,14 +749,10 @@ func outcomeCounts(results []capability.NodeResult) string {
 	return b.String()
 }
 
-// attribution maps the capability layer's verified Principal and
-// caller-asserted metadata onto the audit record's two lanes.
-//
-// This mapping is the only place the two representations meet, and it is
-// deliberately total: the verified fields come exclusively from the Principal
-// the authentication boundary produced, and the asserted fields exclusively
-// from what the caller supplied. There is no path by which a value can cross
-// from one lane to the other.
+// attribution maps the verified Principal and the caller-asserted metadata
+// onto the record's two lanes. It is the one place they meet: verified fields
+// come only from the Principal the authentication boundary produced, asserted
+// fields only from the caller, and no value crosses between lanes.
 func attribution(p capability.Principal, a capability.Assertions) audit.Attribution {
 	return audit.Attribution{
 		Verified: audit.Verified{
@@ -915,24 +784,12 @@ func (s *Sink) append(ctx context.Context, rec audit.Record) error {
 	return nil
 }
 
-// RecordLogin implements consoleauth.Auditor: one audit.Record per
-// authentication event on the Console's human lane (spec
-// docs/design/console/12-login.md).
-//
-// # Which lane each field lands in
-//
-// A SUCCESSFUL sign-in has a verified identity, so it fills the verified lane
-// exactly as any other authenticated act does. A FAILED or throttled SIGN-IN
-// has no verified identity at all — that is what failing means — so the
-// verified lane carries only the source, and what the caller claimed goes in
-// the ASSERTED lane, where unauthenticated claims belong. A step-up of any
-// outcome runs inside an authenticated session and fills the verified lane
-// with that session's Account.
-//
-// The asserted lane carries what consoleauth hands it. On a failed or
-// throttled sign-in that is the matched Account's name or nothing (D19),
-// decided in consoleauth when the attempt is recorded. Nothing a failed sign-in
-// carries lands in the verified lane.
+// RecordLogin implements consoleauth.Auditor: one Record per authentication
+// event on the Console's human lane. A successful sign-in fills the verified
+// lane. A failed or throttled sign-in has no verified identity, so the
+// verified lane carries only the source and the claimed name, the matched
+// Account's or none (D19), goes in the asserted lane. A step-up of any outcome
+// fills the verified lane with the session's Account.
 func (s *Sink) RecordLogin(ctx context.Context, e consoleauth.LoginEvent) error {
 	rec := audit.Record{
 		Timestamp: s.now(),
@@ -948,10 +805,8 @@ func (s *Sink) RecordLogin(ctx context.Context, e consoleauth.LoginEvent) error 
 				Source:      e.Source,
 			},
 			Asserted: audit.Asserted{
-				// Bounded like every other asserted field: a successful
-				// sign-in still records exactly what was typed, and the sink
-				// must not trust its caller to have bounded it (the
-				// unbounded-field lesson).
+				// Bounded like every other asserted field: the sink does not trust its
+				// caller to have bounded it.
 				OnBehalfOf: truncate(e.SubmittedName, audit.MaxAssertedFieldBytes),
 			},
 		},

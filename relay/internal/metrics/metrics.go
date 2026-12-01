@@ -1,28 +1,17 @@
-// Package metrics is the real capability.MetricsSink and enroll.
-// EnrollmentObserver: a minimal, hand-rolled Prometheus text exposition for
-// the Relay's control plane (v0.0.7).
+// Package metrics is the real capability.MetricsSink and
+// enroll.EnrollmentObserver: a minimal, hand-rolled Prometheus text exposition
+// for the Relay's control plane. It is its own package because capability's
+// import allowlist (.golangci.yml) bars it; it imports only capability and
+// jobs.
 //
-// It lives in its own package, not package capability, because capability's
-// non-test files are locked to a small import allowlist
-// (.golangci.yml's capability-imports rule) that bars a metrics package
-// import — mirroring internal/auditsink's own rationale. capability never
-// imports metrics; metrics imports capability (for RefusalKind) and jobs
-// (for Outcome) only, one-directional.
+// Every metric is aggregate-only: fixed, small-cardinality labels and
+// Relay-wide gauges. No metric carries a node_id, token, account, selector or
+// free-text reason, which would be unbounded cardinality and a secrets risk.
+// The package has no execution capability (invariant 10).
 //
-// Every exposed metric is aggregate-only: fixed, small-cardinality labels
-// (outcome/reason enums) and Relay-wide gauges. No metric here ever carries a
-// node_id, token, account, selector, or human-readable reason string — that
-// would be an unbounded-cardinality label and a secrets-in-metrics risk
-// (AGENTS.md). This package has no execution capability: it only reads
-// gauge-source closures and formats counters (invariant 10).
-//
-// relay_build_info is the one metric with free-form label values. It is
-// still bounded: its labels are this process's own build stamp, fixed for the
-// process's lifetime, so the series cardinality is exactly one per running
-// Relay — the standard Prometheus build-info idiom. The values are injected by
-// the composition root (main.go passes internal/version's linker-set
-// variables), which is why this package imports nothing from the Relay but
-// capability and jobs. Every label is a closed enum.
+// relay_build_info is the one metric with free-form label values, still one
+// series per process: its labels are this process's own build stamp,
+// injected by the composition root.
 package metrics
 
 import (
@@ -52,15 +41,11 @@ const nOutcomes = 9
 // series.
 const nRefusalKinds = int(capability.RefusalMalformed) + 1
 
-// nViolationRules is the number of relay_protocol_violations_total
-// series. Unlike dispatches and refusals, THE SLOT IS NOT THE
-// jobs.ViolationRule VALUE: there is no such thing as a violation whose
-// rule is ViolationNone, so slot 0 would be a series that can never
-// advance, and folding an unrecognised rule into it would label a real
-// violation "none" — the one lie this whole change is about.
-// violationSlot maps the vocabulary onto these five slots and is TOTAL;
-// anything it does not name, including a rule added to internal/jobs
-// later, lands in "other".
+// nViolationRules is the number of relay_protocol_violations_total series.
+// The slot is not the jobs.ViolationRule value: ViolationNone is never a
+// violation, and folding an unknown rule into it would label a real violation
+// "none". violationSlot is total; anything it does not name, including a rule
+// added later, lands in "other".
 const nViolationRules = 5
 
 const (
@@ -210,14 +195,9 @@ type GaugeSources struct {
 	// it never changes while the process runs. A zero Build (empty Version)
 	// omits the metric entirely, matching the nil-closure behaviour above.
 	Build BuildInfo
-	// LabelsDeclined returns the SQLite read-back label filter's live
-	// counters (internal/store's Store.LabelsDeclined): how many stored
-	// pairs have been declined so far this process, by namespace. A closure
-	// rather than an IncX method on Metrics, because the atomics it reads
-	// live in internal/store at the filter itself, not here — and plain
-	// int64s rather than a namespace type, so neither package needs to import
-	// the other's enum, exactly as Nodes above reads registry.Count without
-	// internal/registry importing this package. nil omits both series.
+	// LabelsDeclined returns the SQLite read-back label filter's live counters
+	// (Store.LabelsDeclined) by namespace. A closure of plain int64s, so neither
+	// package imports the other. nil omits both series.
 	LabelsDeclined func() (node, relay int64)
 	// ApprovalsWaiting returns the number of approval Requests waiting for an
 	// answer. An error omits the gauge, and so does nil.
@@ -285,7 +265,7 @@ func violationSlot(r jobs.ViolationRule) int {
 }
 
 // violationSlotLabel maps a violationSlot* constant to its Prometheus label
-// value. It must NOT call jobs.ViolationRule.String() — that returns
+// value. It must not call jobs.ViolationRule.String() — that returns
 // "unknown_violation_rule(N)" for an unrecognised value, which is an
 // unbounded label this package's doc comment forbids.
 func violationSlotLabel(slot int) string {
@@ -333,7 +313,7 @@ var refusalOrder = []capability.RefusalKind{
 
 // violationSlotOrder is the rendering order of the
 // relay_protocol_violations_total series — the fallback bucket ("other")
-// last and still RENDERED, exactly like outcomeOrder's "unspecified" (a
+// last and still rendered, exactly like outcomeOrder's "unspecified" (a
 // counted value nothing renders is silently dropped at scrape time).
 var violationSlotOrder = []int{violationSlotRelayOnly, violationSlotUnresolved, violationSlotUnknown, violationSlotUnsolicited, violationSlotOther}
 
@@ -368,10 +348,8 @@ func (m *Metrics) IncDispatch(o jobs.Outcome) {
 
 // IncRefusal records one dispatch refusal by kind (capability.MetricsSink).
 // Only kinds with their own series in refusalOrder get their own slot;
-// everything else — RefusalPendingApproval included, since a park is not a
-// refusal and is counted here only for today's accounting — folds into
-// RefusalInternal's slot. This keeps today's accounting for parks unchanged;
-// giving parks their own series is out of scope here.
+// everything else, RefusalPendingApproval included, folds into
+// RefusalInternal's slot. A park is not a refusal and has no series of its own.
 func (m *Metrics) IncRefusal(k capability.RefusalKind) {
 	idx := int(capability.RefusalInternal)
 	if slices.Contains(refusalOrder, k) {
@@ -408,7 +386,7 @@ func (m *Metrics) IncProtocolViolation(r jobs.ViolationRule) {
 // IncProtocolViolationUnrecorded records one protocol violation the audit
 // lane could not durably record. The wire boundary is fail-open by design
 // (internal/dispatch's recordViolation), so an unwritable store means the
-// trail is MISSING a violation it should contain. This counter is the only
+// trail is missing a violation it should contain. This counter is the only
 // aggregate that says so; an operator alerts on a non-zero increase, not on
 // grep.
 func (m *Metrics) IncProtocolViolationUnrecorded() {
@@ -609,21 +587,11 @@ func appendProtocolViolations(buf []byte, violations *[nViolationRules]atomic.In
 }
 
 // appendLabelsDeclined renders relay_labels_declined_total, one series per
-// namespace, node before relay (matching every other two-value enum's
-// render order in this file). Namespace label values are literals here
-// rather than a type this package owns — a closed two-value set, mirroring
-// listenerLabel — because internal/store's labelNamespace must not leak into
-// this package's API surface any more than its atomics do.
-//
-// HELP says "events, not distinct Labels" deliberately: this counter
-// advances once per DECLINED READ, not once per distinct stored Label, so an
-// operator reading a large number here has NOT necessarily found that many
-// broken Labels — a Node read or listed repeatedly re-advances the same
-// series. It is also traffic-driven: a flat counter can mean "clean" or
-// "nobody has read this Node since the fix", and only the one-shot startup
-// scan (internal/store's ScanDeclinedLabels) distinguishes the two. Still
-// monotonic despite being sourced from a closure rather than an internal
-// atomic.Int64: the underlying counters are add-only.
+// namespace, node before relay. The counter advances once per declined read,
+// not per distinct stored Label, so a Node read repeatedly re-advances it; and
+// a flat counter can mean clean or unread, which only the startup scan
+// (ScanDeclinedLabels) tells apart. It is monotonic: the underlying counters
+// are add-only.
 func appendLabelsDeclined(buf []byte, node, relay int64) []byte {
 	return appendLabelledCounter(buf, "relay_labels_declined_total",
 		"Total stored Label pairs declined at read-back as not well-formed (threat model R13), by namespace. Counts read-back events, not distinct Labels.",

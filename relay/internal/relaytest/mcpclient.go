@@ -53,7 +53,7 @@ func TryConnect(t *testing.T, base string, client *http.Client) (*sdkmcp.ClientS
 // zero value is exactly Connect.
 type ConnectOptions struct {
 	// Client is passed to sdkmcp.NewClient. This is the only way to reach
-	// options the SDK reads INSIDE NewClient itself — most notably
+	// options the SDK reads inside NewClient itself — most notably
 	// MultiRoundTrip, which installs the client's automatic input-fulfilment
 	// middleware in NewClient's body, before any post-construction hook could
 	// switch it off.
@@ -62,17 +62,12 @@ type ConnectOptions struct {
 	// 2026-07-28 request's `_meta` clientInfo. Relay never reads it to decide
 	// whether to ask (AP-86). Empty means "relaytest-client".
 	ClientName string
-	// Session is passed to the Connect call. ProtocolVersion lets a test build
-	// a client that negotiates an older protocol than 2026-07-28 (SEP-2322),
-	// which does not support multi-round-trip on the wire at all — useful for
-	// an AP-85 "cannot be asked" client. An empty value negotiates the latest.
-	//
-	// Such a client is NOT the same as one with MultiRoundTrip.Disabled: on an
-	// old protocol version the SDK server transparently fulfills an
-	// input-required result itself (serverMultiRoundTripMiddleware), sending
-	// elicitation/create straight to the client regardless of the client's own
-	// MultiRoundTrip setting — a client built this way must still be prepared
-	// to answer it (e.g. via ElicitationHandler) or the call will hang.
+	// Session is passed to the Connect call. Its ProtocolVersion can negotiate a
+	// protocol older than 2026-07-28 (SEP-2322), which has no multi-round-trip on
+	// the wire: an AP-85 "cannot be asked" client. Unlike MultiRoundTrip.Disabled,
+	// the SDK server then sends elicitation/create to the client itself, so such
+	// a client must still answer it (an ElicitationHandler) or the call hangs.
+	// An empty value negotiates the latest.
 	Session *sdkmcp.ClientSessionOptions
 }
 
@@ -95,15 +90,11 @@ func TryConnectWithOptions(t *testing.T, base string, client *http.Client, o Con
 	return tryConnect(t, base, client, o)
 }
 
-// ElicitingClientOptions returns ClientOptions for a client that CAN be asked
-// (advertises form elicitation) but answers nothing by itself (the SDK's
-// automatic multi-round-trip middleware is off), so an input-required result
-// reaches the test verbatim instead of being consumed by the client. Returns a
-// fresh value per call, so callers may mutate it freely (for example to add
-// URL elicitation or an ElicitationHandler) without affecting another test.
-//
-// A non-nil Capabilities also drops the SDK's default "roots" capability
-// advertisement — harmless here, since Relay never reads roots.
+// ElicitingClientOptions returns ClientOptions for a client that can be asked
+// (advertises form elicitation) but answers nothing by itself, so an
+// input-required result reaches the test verbatim. Each call returns a fresh
+// value callers may mutate. A non-nil Capabilities drops the SDK's default
+// "roots" advertisement, which Relay never reads.
 func ElicitingClientOptions() *sdkmcp.ClientOptions {
 	return &sdkmcp.ClientOptions{
 		Capabilities: &sdkmcp.ClientCapabilities{
@@ -155,12 +146,9 @@ func CallToolWith(t *testing.T, session *sdkmcp.ClientSession, params *sdkmcp.Ca
 
 // TryCallToolWith sends params as-is and returns the raw result and error. An
 // input-required result (res.NeedsInput()) is a normal return, never an
-// error — this is how a caller drives the MRTR happy path and its refusals
-// alike, without this package interpreting IsError or NeedsInput itself.
-//
-// The SDK fills a nil Arguments with an empty map and may copy params to
-// inject _meta (client.go's injectRequestMeta), so callers must not rely on
-// params being left untouched after the call.
+// error, so a caller drives the MRTR happy path and its refusals alike. The
+// SDK fills a nil Arguments and may copy params to inject _meta, so callers
+// must not rely on params being left untouched.
 func TryCallToolWith(t *testing.T, session *sdkmcp.ClientSession, params *sdkmcp.CallToolParams) (*sdkmcp.CallToolResult, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), callToolTimeout)
@@ -218,8 +206,8 @@ func ToolErrorText(t *testing.T, res *sdkmcp.CallToolResult) string {
 }
 
 // FactHostname extracts the "hostname=" value from a system.facts stdout
-// blob — the daemon's key=value stdout encoding (relay-daemon/src/dispatch.rs
-// format_facts_as_kv), NOT JSON — one line per fact, "hostname=..." first.
+// blob: the daemon's key=value encoding (daemon/src/dispatch.rs
+// format_facts_as_kv), not JSON, one line per fact, "hostname=..." first.
 func FactHostname(stdout string) string {
 	for _, line := range strings.Split(stdout, "\n") {
 		if v, ok := strings.CutPrefix(line, "hostname="); ok {

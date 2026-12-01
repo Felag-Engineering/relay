@@ -11,32 +11,13 @@ import (
 )
 
 // watchFreezeSignals is the local, host-side lever for the Relay-wide Freeze
-// (ADR-0013): SIGUSR1 engages, SIGUSR2 releases. Both are otherwise-unused
-// Unix signals reserved for this lever. SIGHUP is the configuration reload's
-// (reload_signal.go); the only other handler is relay init's password prompt,
-// for SIGINT and SIGTERM, and it exists only while the prompt does. SIGUSR1
-// and SIGUSR2 are chosen over a root-owned file so engage/release require
-// nothing more than an operator (or a monitoring system's alert action) with
-// process-signal privilege on the Relay host — no new config surface to write.
-//
-// ADR-0013's asymmetric-activation decision, implemented here: engaging is
-// cheap and immediate (SIGUSR1, no reason required — the priority during an
-// incident is stopping dispatch, not paperwork), while releasing is
-// deliberate and always carries an audited reason (SIGUSR2 +
-// RELAY_FREEZE_RELEASE_REASON). Both engage and release are attributed to
-// principal "local-host" and durably audited (RecordFreeze) via
-// capability.Control.EngageFreezeLocal/ReleaseFreezeLocal. The Control API
-// path for Freeze (remote engage/release, richer principals) lands in v0.0.6
-// — this is deliberately the local-only half.
-//
-// It calls the *Local methods, not the Principal-taking pair the Control API
-// uses. Those are role-gated — a human `operator`+ to engage, `admin`
-// to release — and "local-host" is not an Account and holds no role, so it
-// would fail a ladder it is deliberately outside of. ADR-0013 names this as a
-// second root of authority on purpose: when the distrusted thing may be the
-// API credential itself, root-on-the-box must still be able to pull the cord.
-// Signal privilege on the Relay host is strictly greater than any credential
-// the gate could check, so the split is honest rather than a bypass.
+// (ADR-0013): SIGUSR1 engages with no reason required; SIGUSR2 releases and
+// always carries an audited reason (RELAY_FREEZE_RELEASE_REASON). Both are
+// attributed to "local-host" and audited. It calls the *Local methods, not the
+// role-gated pair the Control API uses: "local-host" is not an Account and holds
+// no role. ADR-0013 makes host signal privilege a second root of authority on
+// purpose, so root on the box can pull the cord even when the API credential is
+// the thing distrusted.
 func watchFreezeSignals(ctx context.Context, ctl *capability.Control) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGUSR1, syscall.SIGUSR2)

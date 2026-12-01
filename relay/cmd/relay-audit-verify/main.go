@@ -1,34 +1,22 @@
-// Command relay-audit-verify walks the Relay's audit hash chain and
-// reports the first break.
+// Command relay-audit-verify walks the Relay's audit hash chain and reports
+// the first break. It is read-only, refuses a store that predates the chain,
+// and is its own binary, not a verb of "relay" (ADR-0030). Run it as the user
+// that owns the database: SQLite may create -shm and -wal files that a
+// root-owned copy would lock the Relay out of, so it refuses any other user.
 //
-// It is read-only and never migrates: it opens the database read-only, refuses
-// a store that predates the chain, and creates nothing. It is a separate
-// binary, not a verb of "relay" (ADR-0030): a check of a local file needs no
-// credential and no running Relay, and the "relay" binary does not grow verbs.
-//
-// Run it as the user that owns the database (normally the Relay's own). SQLite
-// may create the -shm and -wal files, and a root-owned one would stop the
-// Relay opening its own database; the command refuses to run as any other
-// user.
-//
-// Anchoring. The chain alone detects an edited row, a deleted middle row and a
-// row inserted outside it. Tail truncation and a re-chain from some row k are
-// detected only against an anchor: take the seq and hash from any
-// "audit chain checkpoint" log line the Relay wrote and pass them as
-//
-//	-expect SEQ:HASH
-//
-// Repeat the flag for every checkpoint you kept. More, and older, anchors give
-// stronger evidence: a rewrite is invisible only before the oldest anchor.
+// The chain alone detects an edited, deleted or inserted row. Tail truncation
+// and a re-chain are detected only against an anchor: pass the seq and hash
+// of each "audit chain checkpoint" log line kept, as -expect SEQ:HASH
+// (repeatable). A rewrite is invisible only before the oldest anchor.
 //
 // Exit status:
 //
 //	0  the chain is intact (and every -expect matched)
 //	1  tampered: a row, a sequence gap, a link or an anchor does not match
 //	2  usage, open, schema or user error: nothing was verified
-//	3  no break, but some rows have no chain position. A Relay that was rolled
-//	   back to a binary that predates audit chaining writes such rows. On a Relay
-//	   that never was, treat exit 3 as tampering.
+//	3  no break, but some rows have no chain position, as a rollback to a
+//	   pre-chaining binary writes. On a Relay never rolled back, treat it as
+//	   tampering.
 package main
 
 import (

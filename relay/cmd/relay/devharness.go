@@ -1,38 +1,23 @@
 //go:build devharness
 
-// Package main: devharness.go is the ENTIRE dev-harness dispatch/control
-// surface for the cross-binary CI tests, driving both raw dispatch and the
-// full capability pipeline (Selector -> authz -> blast-cap -> Job engine ->
-// dispatch -> audit, ADR-0009/0010) for the v0.0.5 fleet-semantics e2e suite.
-// It is a deliberate dev backdoor on an RCE control plane (it lets a local
-// unix-socket client mint an Enrollment Token, wait for a Node to register,
-// dispatch Tasks and Jobs, engage/inspect Freeze, and read registry/Job/audit
-// state) and MUST NOT exist in production builds.
+// Package main: devharness.go is the whole dev-harness dispatch and control
+// surface for the cross-binary CI tests. It is a deliberate dev backdoor on an
+// RCE control plane: a local unix-socket client can mint an Enrollment Token,
+// dispatch Tasks and Jobs, engage Freeze and read registry, Job and audit
+// state. It must not exist in production builds.
 //
 // Exclusion is structural, not a runtime flag:
 //   - All logic lives in this file, gated by the `devharness` build tag.
 //   - devharness_stub.go supplies the production no-op under `!devharness`.
 //   - Even in a devharness-tagged build, installDevHarness is inert unless
-//     RELAY_DEVHARNESS_SOCKET is explicitly set (defense in depth).
-//   - scripts/devharness-absent-check.sh mechanically asserts the untagged
-//     binary contains neither the serveDevHarnessSocket symbol nor the
-//     RELAY_DEVHARNESS_SOCKET string literal.
+//     RELAY_DEVHARNESS_SOCKET is set.
+//   - scripts/devharness-absent-check.sh asserts the untagged binary contains
+//     neither serveDevHarnessSocket nor the RELAY_DEVHARNESS_SOCKET literal.
 //
-// The control protocol is newline-delimited JSON over a unix domain socket
-// (not proto-on-the-wire): this file is the sole place that translates
-// to/from relayv1/jobs/capability, keeping the harness client trivial and
-// this file self-auditing.
-//
-// Capability-layer wiring: unlike the composition root (main.go),
-// which builds its Execution only under Config.ControlEnabled over the real
-// RoleGate, this file supplies its own allow-all devHarnessAuthorizer — a
-// type distinct from capability's own allowAllAuthorizer, so NewExecution's
-// fail-open guard is satisfied. Every op below is driven through execution
-// (invariant 10): this is what makes the audit
-// trail, blast-cap, and Freeze acceptance criteria real rather than faked at
-// the harness. The daemon's live Policy engine remains
-// the sole source of Policy verdicts (ADR-0002/0011) — nothing here
-// evaluates or mutates Policy.
+// The protocol is newline-delimited JSON over a unix socket. Every Job op goes
+// through capability.Execution (invariant 10) with the allow-all
+// devHarnessAuthorizer, so audit, blast cap and Freeze are real; Policy
+// verdicts come only from the daemon (ADR-0002, ADR-0011).
 package main
 
 import (
@@ -90,63 +75,46 @@ type harnessState struct {
 	execution *capability.Execution
 }
 
-// devHarnessAuthorizer is the integration harness's allow-all
-// Authorizer. It is a DISTINCT type from capability's own unexported
-// allowAllAuthorizer so capability.NewExecution's fail-open guard — "a real dispatcher
-// must never ride the package's own allow-all default" — is satisfied by
-// construction, not by convention. Real Grant-based authorization is
-// v0.0.6+ scope; this harness only proves the pipeline wiring, never a real
-// authz decision. It is allow-all for dispatch and Freeze and deny-all for
-// approval decisions (AuthorizeApprovalDecision, below).
+// devHarnessAuthorizer is the harness's allow-all Authorizer, a type distinct
+// from capability's own allowAllAuthorizer, so capability.NewExecution's
+// fail-open guard is satisfied by construction. It proves pipeline wiring,
+// never an authz decision. It is allow-all for dispatch and Freeze and
+// deny-all for approval decisions.
 type devHarnessAuthorizer struct{}
 
 func (devHarnessAuthorizer) Authorize(context.Context, capability.Principal, jobs.Action, capability.Selector) error {
 	return nil
 }
 
-// AuthorizeControl completes capability.Authorizer's administrative half.
-// Allow-all like its sibling, for the same reason and under the same
-// build tag: the harness's whole purpose is to drive the pipeline from a
-// local socket with no Account model behind it.
+// AuthorizeControl completes capability.Authorizer's administrative half,
+// allow-all like its sibling: the harness has no Account model behind it.
 func (devHarnessAuthorizer) AuthorizeControl(context.Context, capability.Principal, capability.ControlAction) error {
 	return nil
 }
 
-// AuthorizeApprovalDecision completes capability.ApprovalAuthorizer, and
-// DENIES EVERYTHING, unlike its allow-all siblings: the harness has no approval
-// op and an empty gate never parks, so a decision path here is never
-// legitimate.
+// AuthorizeApprovalDecision completes capability.ApprovalAuthorizer and
+// denies everything: the harness has no approval op and an empty gate never
+// parks, so a decision path here is never legitimate.
 func (devHarnessAuthorizer) AuthorizeApprovalDecision(context.Context, capability.Principal, jobs.ActionKind) error {
 	return errors.New("devharness: approval decisions are not available in the dev harness")
 }
 
 // installDevHarness wires the dev-harness control socket into deps, iff
-// RELAY_DEVHARNESS_SOCKET is set. If it is empty, this is a no-op — even a
-// devharness-tagged binary is inert by default (defense in depth).
-//
-// It builds the real dispatch transport (newDispatchStack, dispatch_wiring.go)
-// and sets deps.tunnel.sink to it BEFORE the socket starts serving, and
-// strictly before main's srv.Serve is called (installDevHarness runs between
-// newServer and Serve), so there is no concurrency with the tunnel handler at
-// the moment the sink is assigned. It then constructs an execution-wired
-// capability.Execution over the SAME Router, so run_job's
-// dispatch and the "dispatch" op's raw send share one Conduit and one set of
-// live connections.
+// RELAY_DEVHARNESS_SOCKET is set; otherwise it is a no-op. It sets
+// deps.tunnel.sink to a newDispatchStack Router before the socket serves and
+// before main calls srv.Serve, so no tunnel handler races the assignment, and
+// builds a capability.Execution over the same Router, so run_job and the raw
+// "dispatch" op share one Conduit.
 func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 	sockPath := os.Getenv("RELAY_DEVHARNESS_SOCKET")
 	if sockPath == "" {
 		return func() {}, nil
 	}
 
-	// Mutual exclusion (RB2, plan review): the production execution flip
-	// makes newServer itself set deps.tunnel.sink when
-	// Config.ControlEnabled, wiring its own capability.Execution around the
-	// SAME dispatch.Router assembly this function builds below. Installing
-	// the dev harness on top of that would silently orphan newServer's
-	// production sink/execution (split-brain: two Routers, two Executions, one
-	// Tunnel) — never enable the control plane and the dev harness together.
-	// This is a composition-root wiring bug, not a recoverable runtime
-	// condition, so it panics rather than silently overwriting the sink.
+	// newServer sets the sink itself when Config.ControlEnabled. Installing the
+	// harness on top would orphan the production sink (two Routers, one Tunnel),
+	// so the control plane and the dev harness are never enabled together. A
+	// composition bug, so it panics rather than overwrite the sink.
 	if deps.tunnel.sink != nil {
 		panic("devharness: installDevHarness: deps.tunnel.sink is already set — " +
 			"the control plane (Config.ControlEnabled) and the dev harness must never be enabled together")
@@ -169,11 +137,10 @@ func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 		return nil, fmt.Errorf("devharness: %w", err)
 	}
 	router, reconciler, sink := newDispatchStack(deps.tasks, violations, deps.logger, dispatch.WithResendLimitSettlement(deps.store.Jobs(), harnessAudit))
-	// reconciler is captured by router's onConnect closure (dispatch_wiring.go)
-	// and fires on every Node registration, including reconnects — this is
-	// what makes the crash-mid-Job test's restart reconciliation happen.
-	// ReconcileNode is not called directly from here. The start-up sweep runs
-	// first, as in newServer, so a failure leaves deps untouched.
+	// reconciler is captured by router's onConnect closure and fires on every
+	// Node registration, which is what makes the crash-mid-Job test's restart
+	// reconciliation happen. The start-up sweep runs first, as in newServer, so a
+	// failure leaves deps untouched.
 	if err := settleHaltedJobs(reconciler, deps.store.HaltedJobs(), harnessAudit, deps.logger); err != nil {
 		return nil, fmt.Errorf("devharness: %w", err)
 	}
@@ -225,13 +192,11 @@ func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 }
 
 // serveDevHarnessSocket accepts connections on lis and handles each with the
-// newline-delimited JSON control protocol. It returns when lis is closed
-// (installDevHarness's stop func).
+// newline-delimited JSON control protocol, returning when lis is closed.
 //
-// //go:noinline is load-bearing: this is the SOLE symbol
-// scripts/devharness-absent-check.sh greps for via `go tool nm` to prove the
-// gated surface is absent from production builds. Without it the compiler
-// could inline this small function away, making the check vacuous.
+// //go:noinline is load-bearing: scripts/devharness-absent-check.sh greps for
+// this symbol via `go tool nm`, and an inlined function would make the check
+// vacuous.
 //
 //go:noinline
 func serveDevHarnessSocket(lis net.Listener, st *harnessState) {
@@ -333,10 +298,8 @@ type harnessResponse struct {
 	// Connected is get_node's live-Tunnel bit (Router.Connected), so tests can
 	// poll for a Node going offline deterministically.
 	Connected bool `json:"connected,omitempty"`
-	// JobID/Results are run_job's success-path fields. Error, below, is
-	// INTENTIONALLY the refusal channel for run_job too (a CapExceededError,
-	// FrozenError, EmptySelectorError or NoNodesMatchedError populates Error
-	// with Results left empty) — refusal-expecting callers must use the harness
+	// JobID/Results are run_job's success-path fields. Error is also run_job's
+	// refusal channel (Results empty); refusal-expecting callers use the harness
 	// client's non-failing helper.
 	JobID   string              `json:"job_id,omitempty"`
 	Results []harnessNodeResult `json:"results,omitempty"`
@@ -414,13 +377,10 @@ func dispatchHarnessRequest(ctx context.Context, st *harnessState, req harnessRe
 }
 
 // harnessCreateToken mints an Enrollment Token through the composition root's
-// one enroll.Minter and returns its plaintext credential and the join string
-// carrying it, exactly as the Control API's mint response does. The request's
-// labels are the token's initial tags (tag:key=value), minted as a human admin
-// Account named devharness: that attribution exists only in this harness build.
-//
-// SECURITY: the plaintext token and the join string are returned to the socket
-// client but MUST NEVER be logged (AGENTS.md: never log secrets).
+// one enroll.Minter and returns its plaintext credential and join string, as
+// the Control API's mint does. The request's labels are the token's initial
+// tags, minted as a human admin Account named devharness, which exists only in
+// this harness build. The credential and join string are never logged.
 func harnessCreateToken(ctx context.Context, deps *appDeps, req harnessRequest) harnessResponse {
 	ttl := time.Duration(positiveOr(req.TTLSeconds, defaultTokenTTLSeconds)) * time.Second
 	// The harness asks for unlimited use so a cross-binary test can re-enroll with one token.
@@ -439,8 +399,7 @@ func harnessCreateToken(ctx context.Context, deps *appDeps, req harnessRequest) 
 }
 
 // harnessWaitNode blocks (up to timeout_seconds, default 30s) until a Node
-// completes Hello->Ping registration, mirroring the poll at
-// tunnel_dispatch_e2e_test.go:224-235.
+// completes Hello->Ping registration.
 func harnessWaitNode(st *harnessState, req harnessRequest) harnessResponse {
 	timeout := time.Duration(positiveOr(req.TimeoutSeconds, defaultWaitNodeTimeoutSeconds)) * time.Second
 	nodeID, err := st.router.WaitForAny(timeout)
@@ -450,12 +409,10 @@ func harnessWaitNode(st *harnessState, req harnessRequest) harnessResponse {
 	return harnessResponse{NodeID: nodeID}
 }
 
-// harnessDispatch builds and sends a single-Operation Task to node_id and
-// blocks (up to timeout_seconds, default 15s) for its Result, via
-// st.router.Dispatch directly — the raw-dispatch contract (explicit
-// task_id, single Node, raw result), bypassing the capability layer. It never evaluates Policy itself — the outcome (including
-// OUTCOME_DENIED_BY_POLICY) comes from the daemon's live engine over the real
-// wire (ADR-0011).
+// harnessDispatch sends a single-Operation Task to node_id via
+// st.router.Dispatch and blocks (up to timeout_seconds, default 15s) for its
+// Result: the raw-dispatch contract, bypassing the capability layer. The
+// outcome, including a Policy denial, comes from the daemon (ADR-0011).
 func harnessDispatch(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	if req.NodeID == "" || req.TaskID == "" || req.Operation == "" {
 		return harnessResponse{Error: "dispatch: node_id, task_id, and operation are required"}
@@ -491,11 +448,10 @@ func harnessDispatch(ctx context.Context, st *harnessState, req harnessRequest) 
 	}
 }
 
-// harnessGetNode reads the registry (registry.go:102) for node_id and
-// returns its Policy fingerprint, labels, and live-Tunnel connectivity. No
-// get_ca op exists (plan-review BLOCKING-1): the harness client reads the CA
-// bundle directly from <ca-dir>/ca-cert.pem, which ca.Open writes to disk
-// at startup (startup.Open), strictly before installDevHarness opens this socket.
+// harnessGetNode reads the registry for node_id and returns its Policy
+// fingerprint, labels, and live-Tunnel connectivity. There is no get_ca op:
+// the harness client reads <ca-dir>/ca-cert.pem, written at startup before
+// this socket opens.
 func harnessGetNode(st *harnessState, req harnessRequest) harnessResponse {
 	if req.NodeID == "" {
 		return harnessResponse{Error: "get_node: node_id is required"}
@@ -516,14 +472,9 @@ func harnessGetNode(st *harnessState, req harnessRequest) harnessResponse {
 }
 
 // harnessRunJob drives a Selector-targeted dispatch through the full
-// capability pipeline (Selector -> authz -> blast-cap -> Job engine ->
-// dispatch -> audit, ADR-0009/0010): the single entry point every real
-// surface (MCP, Control API) must also use (invariant 10). A refusal
-// (CapExceededError from the blast-radius cap, FrozenError from the
-// Relay-wide Freeze, EmptySelectorError from a Selector naming nothing, or
-// NoNodesMatchedError from a Selector that resolved to zero Nodes) is reported
-// on the response's Error field, not a transport error — callers that expect a
-// refusal must use the harness client's non-failing helper.
+// capability pipeline (invariant 10). A refusal (blast cap, Freeze, empty
+// Selector, no Nodes matched) is reported on the response's Error field, not
+// as a transport error.
 func harnessRunJob(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	sel, act, err := harnessJobTarget("run_job", req)
 	if err != nil {
@@ -591,10 +542,9 @@ func harnessJobTarget(op string, req harnessRequest) (capability.Selector, jobs.
 }
 
 // harnessRunJobAction builds run_job's Action: Raw Exec if raw_exec is
-// non-empty, otherwise the named Operation. Like every real surface it sets
-// NO risk class: the capability layer derives it (Native from opvocab, Raw
-// Exec as mutate, a Template from the Nodes' reports) and refuses an Action
-// that arrives classified (ADR-0012, ADR-0042, invariant 13).
+// non-empty, otherwise the named Operation. Like every real surface it sets no
+// risk class: the capability layer derives it and refuses an Action that
+// arrives classified (invariant 13, ADR-0042).
 func harnessRunJobAction(req harnessRequest) (jobs.Action, error) {
 	if len(req.RawExec) > 0 {
 		return jobs.Action{Kind: jobs.ActionRawExec, RawExecArgv: req.RawExec}, nil
@@ -606,17 +556,10 @@ func harnessRunJobAction(req harnessRequest) (jobs.Action, error) {
 }
 
 // harnessCancelJob stops job_id's Tasks (ADR-0013) via the capability
-// pipeline's CancelJob: undispatched Tasks are marked cancelled without ever
-// being sent, in-flight Tasks are asked to cancel over their Tunnels. Uses
-// the same devharness Principal as its sibling harnessRunJob (v0.0.6 [5/8],
-// owner DECISION 2: CancelJob now records who asked), but — unlike
-// harnessRunJob — Kind matters here: CancelJob's machine-Account scoping
-// (owner decision 2026-09-17) would otherwise treat an unset Kind as a
-// machine Account with no recorded requester and refuse every cancel. The
-// harness Principal stands in for an on-call operator driving the fleet by
-// hand, not an AI-agent, so it is Kind: PrincipalKindHuman — this is a
-// build-tag-excluded, already allow-all test harness, not a widening of the
-// capability check itself.
+// pipeline's CancelJob. Its Principal is Kind: PrincipalKindHuman, standing in
+// for an on-call operator: CancelJob's machine-Account scoping would refuse an
+// unset Kind with no recorded requester. This widens only this build-tagged,
+// allow-all harness, not the capability check.
 func harnessCancelJob(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	if req.JobID == "" {
 		return harnessResponse{Error: "cancel_job: job_id is required"}
@@ -662,15 +605,11 @@ func harnessQueryJob(ctx context.Context, st *harnessState, req harnessRequest) 
 	return harnessResponse{Tasks: harnessTaskInfos(tasks, false)}
 }
 
-// harnessListInFlight returns every Task currently Dispatched with no Result
-// yet (TaskRepository.InFlight — the same set a Relay restart reconciles,
-// ADR-0004), each carrying its JobID. Not in the original plan enumeration:
-// added because Execution.Run blocks until EVERY matched Node's Task reaches a
-// terminal state, so a caller can never learn a Job's ID from run_job's own
-// response while a long-running Task (e.g. a raw_exec sleep) is still
-// in-flight on another connection. list_inflight is the test's only way to
-// discover that Job's ID early enough to cancel it (or, after a Relay
-// restart, to keep polling the SAME Job across the crash-mid-Job test).
+// harnessListInFlight returns every Task Dispatched with no Result yet
+// (TaskRepository.InFlight, the set a restart reconciles), each with its
+// JobID. Execution.Run blocks until every Task is terminal, so this is how a
+// test learns a long-running Job's ID to cancel it or follow it across a
+// restart.
 func harnessListInFlight(ctx context.Context, st *harnessState) harnessResponse {
 	tasks, err := st.deps.tasks.InFlight(ctx)
 	if err != nil {

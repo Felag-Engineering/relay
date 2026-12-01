@@ -8,16 +8,11 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// query.go is the trail's READ LANE: a filtered, paginated,
-// aggregating query over the append-only table, distinct from Repository's
-// append+by-key surface. It exists as its own interface — QueryRepository,
-// not an extension of Repository — because a reader that also holds Append
-// is exactly the "not append-only" shape this package's doc comment (and
-// auditsink's) warns against: Query is read-only by construction, and a
-// caller that only imports this file cannot reach Append at all.
-//
-// Kept SQL-free like the rest of this package (.golangci.yml's domain-no-sql rule): the SQLite
-// implementation is internal/store/auditquery.go.
+// The trail's read lane: filtered, paginated, aggregating queries over the
+// append-only table. QueryRepository is separate from Repository so a reader
+// cannot reach Append. SQL-free like the rest of this package (.golangci.yml's
+// domain-no-sql rule); the SQLite implementation is
+// internal/store/auditquery.go.
 
 // Query is the trail's read filter. Every non-zero field ANDs; the zero
 // value means "no constraint" — Query{} matches every Record.
@@ -54,30 +49,22 @@ type Query struct {
 
 	// Since and Until bound Timestamp, half-open [Since, Until). Both the
 	// zero value means unbounded on that side. Comparison is second-granular
-	// and WIDENING — see internal/store/auditquery.go's doc comment for why:
+	// and widening — see internal/store/auditquery.go's doc comment for why:
 	// ts is RFC3339Nano text that trims trailing zeros, so sub-second text
 	// order is not chronological order, and a range bound has to widen to the
 	// enclosing second to stay correct.
 	Since, Until time.Time
 
-	// ArgKey and ArgValuePrefix filter on one key of the Args map, matching
-	// records whose Args[ArgKey] starts with ArgValuePrefix. ArgKey is
-	// validated against ^[a-z][a-z0-9_]*$ wherever ArgValuePrefix is set — see
-	// capability.AuditFilter.validate and the store implementation, both of
-	// which check it independently (defense in depth: the store trusts no
-	// caller).
+	// ArgKey and ArgValuePrefix match records whose Args[ArgKey] starts with
+	// ArgValuePrefix. ArgKey must match ^[a-z][a-z0-9_]*$ whenever ArgValuePrefix
+	// is set; capability.AuditFilter.validate and the store each check it.
 	ArgKey, ArgValuePrefix string
 }
 
-// Row is the projection QueryRepository.Query returns: audit.Record,
-// field-for-field, MINUS Stdout, Stderr, and Truncated.
-//
-// That absence is deliberate, not an oversight:
-// "a read-class query never returns read output — the seam has no field for
-// it." The SELECT in internal/store/auditquery.go does not name those columns
-// either, so the read lane never pulls a BLOB off disk — which is what makes
-// paginating the trail cheap, and what makes a reflect test on this struct a
-// meaningful guarantee rather than a convention someone could quietly drop.
+// Row is the projection QueryRepository.Query returns: audit.Record without
+// Stdout, Stderr, and Truncated. A read-class query never returns read output,
+// and the store's SELECT does not name those columns either, so paginating
+// stays cheap and a reflect test on this struct is a real guarantee.
 type Row struct {
 	ID          string
 	Timestamp   time.Time
@@ -132,12 +119,10 @@ type Reach struct {
 	DistinctNodes   int
 }
 
-// TargetArgKeys is the precedence order that names WHAT a read touched: the
-// first of these Args keys present on a Record is the read's target.
-// This is the one definition: console/vocab.go's readTargetName iterates this slice, and
-// internal/store/auditquery.go's reachTargetExpr builds its COALESCE from
-// it. A divergence would make the Console name a read target differently
-// from how the reach aggregate counts it.
+// TargetArgKeys is the precedence order that names what a read touched: the
+// first of these Args keys present is the target. The Console and the store's
+// reach aggregate both read this slice, so they cannot name a target
+// differently.
 var TargetArgKeys = []string{"path", "file", "unit", "service"}
 
 // ErrInvalidCursor is returned when a caller-supplied cursor cannot be
@@ -156,26 +141,13 @@ const DefaultPageSize = 50
 const MaxPageSize = 500
 
 // MaxCountBuckets bounds how many (account, bucket) groups
-// QueryRepository.CountsByPrincipal may materialise into Go structs in one
-// call. Independent of any caller-side
-// window/bucket bound: this is the store's own defense-in-depth, the same
-// "trust no caller, including one inside the same binary" reasoning
-// internal/store/auditquery.go states for re-validating ArgKey. Exceeding it
-// is ErrInvalidFilter, never a silent truncation — a caller that hits this
-// needs a coarser bucket or a narrower window, not a report that quietly
-// stopped partway through.
+// CountsByPrincipal may materialise in one call, whatever the caller bounded.
+// Exceeding it is ErrInvalidFilter, never a silent truncation.
 const MaxCountBuckets = 200_000
 
 // QueryRepository is the trail's read lane: filtered, paginated queries and
-// aggregations over the audit table.
-//
-// Deliberately separate from Repository (append+by-key): Repository is what
-// the dispatch/refusal/Freeze/read-record writers use, and a type that held
-// both Append and Query would be the "not append-only" shape auditsink's
-// package doc warns a reader-that-can-also-write becomes. Only
-// internal/store's implementation ever holds both, as two interfaces backed
-// by the same *sqliteAudit — never as one interface a caller could hold and
-// mistake for the whole trail.
+// aggregations. Separate from Repository so no type a caller holds can both
+// append and query; only internal/store backs both, as two interfaces.
 type QueryRepository interface {
 	// Query returns one page of Rows matching q, newest first (ORDER BY
 	// Timestamp DESC), each field of q ANDed together. limit <= 0 means

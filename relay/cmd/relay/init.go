@@ -1,23 +1,13 @@
 package main
 
-// init.go implements `relay init`, the binary's one local act (ADR-0030, amended
-// 2026-10-16; RC-28): it creates the first admin, or re-mints an API Token for an
-// enabled human admin who has lost theirs. Both exist only because no credential can
-// yet exist, or none is left, to do them over the wire; everything else is the Control
-// API's or the Console's.
-//
-// It runs as the Relay's own account, on the store the Relay created at its first
-// start, and loads the configuration file through the same start-time check as the
-// server, so it refuses to run as root (RC-15). It creates neither the CA nor the store.
-//
-// Every credential change it makes is in one store transaction with its audit records,
-// attributed to local-host rather than to any Account: a change the trail cannot show
-// is not made. On a terminal, --admin then also mints the first Enrollment Token through
-// the capability layer's mint form, as the new admin (EN-39, EN-46; ADR-0030).
-// Credentials go to stdout, each alone on its line: the API Token, then on a terminal
-// the join string. Every diagnostic goes to stderr. The password is read from the
-// terminal with echo off, or as one line from a stdin that is not a terminal, and
-// never from a flag or the environment (invariant 11).
+// init.go implements `relay init`, the binary's one local act (ADR-0030;
+// RC-28): it creates the first admin, or re-mints an API Token for an enabled
+// human admin who has lost theirs. It runs as the Relay's own account on the
+// store the Relay created, loading the configuration through the server's
+// start-time check, so it refuses to run as root (RC-15). Every credential
+// change commits with its audit records, attributed to local-host. On a
+// terminal, --admin also mints the first Enrollment Token (EN-39, EN-46).
+// Credentials go to stdout; the password never comes from a flag or env.
 
 import (
 	"bufio"

@@ -19,44 +19,13 @@ var riskClassConstants = map[string]bool{
 }
 
 // RiskClassViolations is the structural half of invariant 13 for an adapter
-// package (the Control API, the MCP surface, the Console; ADR-0012,
-// ADR-0042): no adapter sets an Action's risk class. Only the capability layer
-// derives it, and refuses an Action that arrives carrying one; this guard
-// makes "an adapter sets a class" fail `go test` rather than rely on that
-// refusal being the first anyone hears of it.
-//
-// The rules are mechanical, with J the file's local name for the jobs package
-// (resolved by import path, so an alias cannot dodge them):
-//
-//   - R0: a dot-import of jobs. It erases the qualifier every other rule
-//     matches on.
-//   - R1: a J.Action composite literal with a RiskClass key, WHATEVER THE
-//     VALUE (`RiskClass: d.Risk` names no constant), or any unkeyed element
-//     (which sets the class by position). Elided element types
-//     (`[]J.Action{{...}}`, a map value) are resolved from the enclosing
-//     array or map literal.
-//   - R2: an assignment whose left side is a selector ending in RiskClass.
-//     Syntactic: there is no type information here.
-//   - R3: a J.RiskClassRead, J.RiskClassMutate or J.RiskClassUnspecified
-//     selector, unless it is a direct operand of == or != (a comparison reads
-//     a class and cannot set one) or its enclosing top-level function is a
-//     key of allowed. A method's key is "Recv.Method". A constant at package
-//     scope has no function to allow and is a violation unless compared.
-//
-// Allowed without listing: the type J.RiskClass, the display function
-// J.RiskClassName, and a RiskClass key in a composite literal of any other
-// type (view models). allowed maps a function to the
-// reason it may name a class constant, so the allowlist documents itself; a
-// switch `case J.RiskClassRead:` is a false positive on purpose and belongs in
-// allowed, not in a widened rule.
-//
-// This closes the obvious doors, not every door: a local alias of a constant,
-// an Action built in a package this guard is not run over (the walks are
-// non-recursive, so controlplane/mcp/requeststate and the controlplane root
-// package are out of reach), or a value laundered through a helper would get
-// past it. The real bar is the capability layer's runtime refusal
-// (ClassPresetError, TemplateClassPresetError); this is defense in depth over
-// it, the same framing SeamHandsBackUnauditedRead uses.
+// package (ADR-0012, ADR-0042): no adapter sets an Action's risk class. With J
+// the jobs package's local name, it flags a dot-import of jobs, a J.Action
+// literal with a RiskClass key or an unkeyed element, an assignment to a
+// .RiskClass selector, and a J.RiskClass constant that is not an ==/!= operand
+// unless its function ("Recv.Method" for a method) is a key of allowed, whose
+// value records why. Defense in depth: the real bar is the capability layer's
+// ClassPresetError and TemplateClassPresetError.
 func RiskClassViolations(fileName string, file *ast.File, allowed map[string]string) []string {
 	var violations []string
 	add := func(format string, args ...any) {

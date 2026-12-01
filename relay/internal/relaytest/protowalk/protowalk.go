@@ -1,18 +1,12 @@
 // Package protowalk holds the descriptor-reflection helpers behind
 // TestWireCarriesNoCallerIdentity, the structural guard that the wire
 // contract carries no caller identity: the Node is never told which Account
-// or role asked, so the daemon's answer cannot depend on who asked
-// (ADR-0002).
+// or role asked, so the daemon's answer cannot depend on it (ADR-0002).
 //
-// That test is kept in two places deliberately — internal/dispatch, where the
-// wire conversion happens and which is on the security surface, and
-// cmd/relay, beside its sibling wire-immutability test — and each copy keeps
-// its own regex and exact-field-set allow-sets so a reviewer reads the whole
-// rule in either file. Only the walking and set-comparison machinery, which
-// was byte-identical in both, is shared here. internal/dispatch's
-// preflight_wire_test.go uses the same two helpers to prove the executing
-// message carries no preview flag and PolicyVerdict cannot express
-// "unknown" (PF-9, PF-22).
+// That test is kept in internal/dispatch and in cmd/relay, each with its own
+// regex and allow-sets so a reviewer reads the whole rule in either file; only
+// the walking and set comparison are shared. internal/dispatch's
+// preflight_wire_test.go uses the same helpers (PF-9, PF-22).
 //
 // Like its parent relaytest, protowalk links into no production binary: only
 // _test.go files import it.
@@ -25,22 +19,13 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// WalkReachableMessageFields performs a BFS from start's message descriptor
-// over every field reachable through a message-kind field — including oneof
-// members and map value types — tracking visited full names so recursion
-// terminates on any cycle. It calls visit once per reachable field
-// (including start's own top-level fields), and returns after exhausting the
-// message graph.
-//
-// Walking the descriptor graph is deliberate: a hand-built Go-side field list
-// is structurally blind to the real oneof, and that blindness would apply to
-// caller identity added inside a oneof payload (Operation, RawExec) or
-// directly on RelayMessage, rather than as a new top-level TaskRequest field.
-// The descriptor graph is not blind to that.
-//
-// It reports field NAMES only and does not traverse enums (SR7): a new enum
-// value, or an overloaded sentinel on an existing scalar, is invisible to it.
-// A caller that needs that shape covered must pin it some other way.
+// WalkReachableMessageFields walks breadth-first from start over every field
+// reachable through a message-kind field, including oneof members and map
+// values, and terminates on cycles. It calls visit once per reachable field,
+// start's own included. The descriptor graph, unlike a hand-built field list,
+// sees identity added inside a oneof payload. It reports field names only and
+// does not traverse enums: a new enum value or an overloaded scalar sentinel
+// is invisible to it.
 func WalkReachableMessageFields(start protoreflect.MessageDescriptor, visit func(fieldName string)) {
 	visited := map[protoreflect.FullName]bool{}
 	queue := []protoreflect.MessageDescriptor{start}

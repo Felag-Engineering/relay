@@ -23,23 +23,14 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// taskSink is the seam for capturing Task dispatch and results: hermetic
-// unit tests, the cross-binary CI harness (installDevHarness,
-// devharness-tagged build only), and newServer itself, which
-// sets it to the real dispatch.Router (via routerSink, dispatch_wiring.go)
-// whenever Config.ControlEnabled, so Tasks dispatched through the capability
-// pipeline actually reach connected daemons over this mTLS Tunnel. Nil when
-// the control plane is disabled (execution off).
-//
-// register is called after the Ping handshake completes; it records the
-// outbound send function for the node and returns a cleanup func; the options
-// say how the registration ends (dispatch.WithLiveStreamCheck). streamEnded is
-// called instead, at teardown, by a stream that never registered; live says
-// whether any stream still claims the Node (dispatch.Router.StreamEnded).
-// deliver is called when a TaskResult arrives on the inbound stream.
-// deliverVerdict is called when a PolicyVerdict arrives on the inbound stream (the daemon's
-// answer to a PolicyQuery; ADR-0011 — the Relay only reads it, never evaluates
-// Policy itself).
+// taskSink is the seam for Task dispatch and results: newServer sets it to the
+// real dispatch.Router (routerSink) when Config.ControlEnabled, the devharness
+// and tests inject their own, and it is nil when execution is off.
+// register records a Node's outbound send function after the Ping handshake;
+// streamEnded is called instead by a stream that never registered, with live
+// saying whether any stream still claims the Node. deliver and deliverVerdict
+// carry an inbound TaskResult and PolicyVerdict; the Relay only reads a
+// verdict and never evaluates Policy (ADR-0011).
 type taskSink interface {
 	register(nodeID string, send func(*relayv1.RelayMessage) error, opts ...dispatch.RegisterOption) (unregister func())
 	streamEnded(nodeID string, live func() bool)
@@ -76,24 +67,13 @@ const heartbeatInterval = 60 * time.Second
 // false offline.
 const missedHeartbeatAllowance = 3
 
-// streamClaims records, per Node, which Tunnel streams are live, so that only
-// the end of a Node's last live stream marks it offline. A Node that
-// reconnects while its old stream is still tearing down has two streams at
-// once, and the old stream's end must never clear the connectedness the new
-// stream set: that is node-connection's "closing a replaced stream never marks
-// the Node offline", for the registry's connected flag. Equally, a new stream
-// that fails before it is established must not clear the connectedness of an
-// older stream still live. The Router asks the same question (anyLive) at a
-// stream's end, to learn whether the Node is offline. The zero value is ready
-// for use.
-//
-// The mutex is held across the registry write on purpose. The last-claim check
-// and the write must be atomic against a newer stream's open, or an old stream
-// could decide it is the last, lose the CPU to the new stream's
-// SetConnected(true), then write false over it. SetConnected is in-memory and
-// its event publication does not block, so the critical section stays short.
-// anyLive is called with the Router's lock held, so nothing holding
-// streamClaims.mu may call into the Router or write to the audit trail.
+// streamClaims records, per Node, which Tunnel streams are live, so only the
+// end of a Node's last live stream marks it offline: a replaced stream's end,
+// or a failed new stream, never clears connectedness another stream set. The
+// mutex is held across the registry write so the last-claim check and the
+// write are atomic against a newer stream's open. anyLive is called under the
+// Router's lock, so nothing holding streamClaims.mu may call into the Router
+// or write the audit trail. The zero value is ready for use.
 type streamClaims struct {
 	mu   sync.Mutex
 	next uint64
@@ -153,23 +133,17 @@ type tunnelServer struct {
 	relayv1.UnimplementedTunnelServer
 	conns *revocation.Connections
 	reg   registry.Repository
-	// policy is the display-only effective-Policy cache (invariant 12 /
-	// ADR-0002): the Relay records what a daemon reports in
-	// DaemonMessage.policy and never evaluates or sets Policy itself. Nil-guarded
-	// like reg/conns so existing tests that construct &tunnelServer{} directly
-	// keep compiling; nil in any test that doesn't need the capture.
+	// policy is the display-only effective-Policy cache (invariant 12, ADR-0002):
+	// the Relay records what a daemon reports and never evaluates or sets Policy.
+	// Nil-guarded; nil in tests that do not need it.
 	policy *policyview.Cache
-	// vocab is the per-Node Template Operation vocabulary cache (ADR-0021): the Relay records what a daemon reports in
-	// DaemonMessage.templates so describe_node/list_operations can show a
-	// Node's live vocabulary, and so a Template dispatch can resolve its
-	// fan-out and class (ADR-0042). It never sets a Node's templates, exactly as it
-	// never sets Policy (ADR-0002). Nil-guarded like policy/reg/conns.
+	// vocab is the per-Node Template Operation vocabulary cache (ADR-0021), which
+	// also gives a Template dispatch its fan-out and class (ADR-0042). The Relay
+	// never sets a Node's templates (ADR-0002). Nil-guarded.
 	vocab *nodevocab.Cache
-	// changes records a changed Policy fingerprint or Raw Exec state, daemon
-	// version or client certificate between two connects, and a stream
-	// replacing a live one (NC-33, NC-34, NC-35, NC-36). Set by newServer in
-	// both execution modes; nil-guarded like reg/policy/vocab, and tests inject
-	// a capture.
+	// changes records a changed Policy fingerprint, Raw Exec state, daemon
+	// version or client certificate between connects, and a replacing stream
+	// (NC-33 to NC-36). Nil-guarded.
 	changes connectionObserver
 	// connects serializes one Node's baseline read, Upsert, first-connect marker
 	// and change records, and the stream's Policy record. It is never held
@@ -179,9 +153,8 @@ type tunnelServer struct {
 	// resolution can tell, under the Node's connects lock, whether a newer
 	// Hello replaced it. One counter per Node, never per stream.
 	latestHello helloCounts
-	// sink is set by newServer when Config.ControlEnabled (production
-	// execution), by installDevHarness in a devharness-tagged build, or
-	// injected directly by tests; nil when the control plane is disabled.
+	// sink is set by newServer when Config.ControlEnabled, by the devharness, or
+	// by tests; nil when the control plane is disabled.
 	sink taskSink
 
 	// strays is told of each TaskResult that arrives while no Router is wired
@@ -239,9 +212,8 @@ func (s *tunnelServer) Open(stream grpc.BidiStreamingServer[relayv1.DaemonMessag
 		"hostname", report.Facts.Hostname,
 	)
 
-	// Register this stream with the live-connection tracker so it can be torn
-	// down immediately on revocation. The nil-guard keeps existing tunnel tests
-	// (which construct &tunnelServer{} without conns) working unchanged.
+	// Registered with the live-connection tracker so revocation can tear the
+	// stream down immediately.
 	var cctx context.Context
 	var release func()
 	if s.conns != nil {
@@ -261,35 +233,18 @@ func (s *tunnelServer) Open(stream grpc.BidiStreamingServer[relayv1.DaemonMessag
 	var snaps streamSnapshots
 	defer func() { s.resolvePolicyRecord(nodeID, policyRec, nil) }()
 
-	// Mark the Node connected for as long as this stream lives.
-	//
-	// This is the seam that makes "connected now?" a fact the registry holds
-	// rather than a guess from LastSeen. The deferred teardown is what makes it
-	// true in the direction that matters: the close of the Node's last live
-	// stream flips the answer immediately, however it ended — clean
-	// shutdown, network drop, missed heartbeats, revocation teardown, or
-	// panic.
-	//
-	// Claimed BEFORE the Upsert so there is no window in which a Node is in
-	// the registry but not yet marked connected; a reader landing in that gap
-	// would see a Node that is plainly here as offline.
+	// Mark the Node connected for as long as this stream lives, so the registry
+	// holds "connected now?" as a fact; the deferred teardown clears it however
+	// the last live stream ends. Claimed before the Upsert, so a Node is never in
+	// the registry yet read as offline.
 	gen, overlapped := s.claims.open(s.reg, nodeID)
 
 	// The teardown order is load-bearing. The claim ends first, clearing
-	// connectedness only if this was the Node's last live stream, so a
-	// reconnect during the offline resolution sets it after the clear and the
-	// Node reads connected throughout. Only then does the Router learn the
-	// stream ended: a registration's unregister removes the conn, and a stream
-	// that never registered reports its end (streamEnded). Either way the
-	// Router decides whether the Node is now offline, asking the claims
-	// whether any stream is still live, and if it is offline resolves the
-	// Tasks in flight to it and fails the waiters. The revocation release,
-	// deferred earlier, runs last.
-	//
-	// A stream that ends while another holds the Node leaves the Node to that
-	// one: it may register and re-send the Tasks in flight for their result,
-	// or it too may end, and the last stream to end runs the offline
-	// resolution whether or not it ever registered.
+	// connectedness only if this was the last live stream, so a reconnect during
+	// the offline resolution leaves the Node connected. Then the Router learns the
+	// stream ended (unregister, or streamEnded if it never registered) and, if no
+	// stream is live, resolves the Tasks in flight and fails the waiters. The
+	// revocation release runs last.
 	var unregister func()
 	live := func() bool { return s.claims.anyLive(nodeID) }
 	defer func() {
@@ -326,13 +281,9 @@ func (s *tunnelServer) Open(stream grpc.BidiStreamingServer[relayv1.DaemonMessag
 		return status.Errorf(codes.Internal, "send ping: %v", err)
 	}
 
-	// Register the outbound send function with the sink (if set). Nil, and
-	// this block a zero-cost no-op, when the control plane is disabled
-	// (execution off); the real production sink when it's enabled.
-	//
-	// A newer registration for the Node displaces this one, and this stream
-	// then ends: it will never register again, and left live it would hold
-	// the Node, so the newer stream's end could not find the Node offline.
+	// Register the outbound send function with the sink, if set. A newer
+	// registration displaces this one and this stream then ends: left live it
+	// would hold the Node, so the newer stream's end could not find it offline.
 	displaced := make(chan struct{})
 	var displaceOnce sync.Once
 	if s.sink != nil {
@@ -348,15 +299,10 @@ func (s *tunnelServer) Open(stream grpc.BidiStreamingServer[relayv1.DaemonMessag
 	timer := time.NewTimer(deadline)
 	defer timer.Stop()
 
-	// Run Recv in a goroutine so the select below can observe cctx cancellation.
-	// grpc.ServerStream.Recv() does not unblock when a derived context is
-	// cancelled; the select on cctx.Done() is the only way to deliver an
-	// immediate revocation teardown signal.
-	//
-	// recvErr is buffered(1): when the handler returns the gRPC framework closes
-	// the stream, which eventually causes stream.Recv() to return an error. The
-	// goroutine must be able to send that error without blocking, otherwise it
-	// would leak until the gRPC framework finalises the stream.
+	// Recv runs in a goroutine so the select can observe cctx: Recv does not
+	// unblock when a derived context is cancelled, and revocation teardown must be
+	// immediate. recvErr is buffered so the goroutine's final send never blocks
+	// and leaks after the handler returns.
 	recvErr := make(chan error, 1)
 	recvMsg := make(chan *relayv1.DaemonMessage)
 	go func() {
@@ -399,40 +345,23 @@ func (s *tunnelServer) Open(stream grpc.BidiStreamingServer[relayv1.DaemonMessag
 	}
 }
 
-// recordHello records a connecting Node's identity, facts and node: labels in
-// the registry. CertFingerprint is recomputed from the verified leaf so the
-// Upsert does not blank the value that Enrollment stored (Upsert always
-// overwrites it). A renewed certificate's new fingerprint replaces the stored
-// one, and the change is recorded (NC-35). EnrollingTokenID is intentionally
-// omitted: Upsert's update path preserves existing provenance.
-//
-// It returns the stream's pending Policy record, or nil when nothing was
-// recorded: a failed Upsert leaves the old report, so no Policy record is
-// written (NC-33). A nil registry records nothing, so tests that build
-// &tunnelServer{} without one keep passing.
+// recordHello records a connecting Node's identity, facts and node: labels.
+// CertFingerprint is recomputed from the verified leaf, since Upsert always
+// overwrites it; a renewal's change is recorded (NC-35). EnrollingTokenID is
+// omitted: Upsert's update path preserves provenance. It returns the stream's
+// pending Policy record, or nil when nothing was recorded (a failed Upsert,
+// NC-33, or a nil registry).
 func (s *tunnelServer) recordHello(ctx context.Context, nodeID string, hello *relayv1.Hello, refusedFields []string, report protoconv.HelloReport) *streamPolicyRecord {
 	if s.reg == nil {
 		return nil
 	}
 	fp, _ := transport.PeerCertFingerprint(ctx)
 	labels, refused := nodeLabelsFromHello(hello.GetLabels())
-	// One bounded warning per connect, never one per refused label: a hostile
-	// or misconfigured Node can send an unbounded number of labels, and this is
-	// the one place that count would otherwise be attacker-controlled log
-	// volume.
-	//
-	// The key is BOUNDED HERE and ESCAPED BY THE LOG HANDLER, and the two do
-	// different jobs: the handler writes control and invisible characters as
-	// visible escapes (newLogHandler), and the truncation bounds LENGTH.
-	// Escaping alone does not: a wire key is attacker-controlled up to gRPC's
-	// 4 MiB message limit, so a reconnect-looping Node could write megabytes
-	// per connect. enroll/handler.go reached the same conclusion for its
-	// attacker-controlled TokenID and fixed it with looksLikeTokenID, exact
-	// shape validation, rather than with escaping. The key is passed raw
-	// because a pre-quoted one would be escaped a second time.
-	//
-	// The VALUE is never logged: it is exactly the self-reported string this
-	// check just decided not to trust.
+	// One bounded warning per connect, never one per refused label, so a Node
+	// cannot choose the log volume. The log handler escapes control characters;
+	// the truncation bounds length, since a wire key may be up to gRPC's 4 MiB
+	// limit. The key is passed raw so it is not escaped twice. The value is never
+	// logged: it is the self-report this check just refused to trust.
 	if len(refused) > 0 {
 		slog.Warn("refused malformed node labels", "node_id", nodeID,
 			"refused_count", len(refused),
@@ -521,14 +450,11 @@ type connectChanges struct {
 }
 
 // changesSinceLastConnect compares the record read before this connect's
-// Upsert with what this connect presents.
-//
-// The first-connect marker, not the emptiness of the stored version, decides
-// whether a version change is recorded: a Node that reports nothing on its
-// first connect cannot hide its next report, and an empty side is a real "not
-// reported" value (NC-34). The certificate needs no marker: enrollment stores
-// its fingerprint, so a renewal before the first connect is caught on that
-// connect (NC-35). A connect presenting no fingerprint is not compared.
+// Upsert with what this connect presents. The first-connect marker, not an
+// empty stored version, decides whether a version change is recorded, so a
+// Node cannot hide its next report by reporting nothing first (NC-34). The
+// certificate needs no marker: enrollment stores its fingerprint (NC-35). A
+// connect presenting no fingerprint is not compared.
 func changesSinceLastConnect(baseline registry.Node, daemonVersion, certFingerprint string) connectChanges {
 	var c connectChanges
 	if !baseline.FirstConnectedAt.IsZero() && baseline.DaemonVersion != daemonVersion {
@@ -541,16 +467,11 @@ func changesSinceLastConnect(baseline registry.Node, daemonVersion, certFingerpr
 }
 
 // recordConnect stores what a connect presents and records what changed since
-// the Node's previous connect. The baseline read, the Upsert, the first-connect
-// marker and the change records are one critical section per Node: two
-// overlapping connects of one Node would otherwise compare against the same
-// stale baseline and record A->C twice instead of A->B then B->C (NC-34,
-// NC-35). The per-Node lock is also held for the stream's Policy record
-// (resolvePolicyRecord), and never across network I/O, so no peer can stall it
-// and different Nodes never wait on each other. It returns the baseline, this
-// Hello's sequence number among the Node's recorded Hellos, and whether the
-// Upsert succeeded, so the stream's Policy record compares against the same
-// baseline and can tell later whether a newer Hello replaced it.
+// the Node's previous connect. The baseline read, Upsert, first-connect marker
+// and change records are one per-Node critical section, so overlapping
+// connects record A->B then B->C, never A->C twice (NC-34, NC-35). The lock is
+// never held across network I/O. It returns the baseline, this Hello's sequence
+// number and whether the Upsert succeeded, for the stream's Policy record.
 func (s *tunnelServer) recordConnect(nodeID, fp string, report protoconv.HelloReport, labels map[string]string) (baseline registry.Node, helloSeq uint64, upserted bool) {
 	unlock := s.connects.lock(nodeID)
 	defer unlock()
@@ -697,20 +618,12 @@ func rawExecReported(r registry.RawExecReport) *bool {
 }
 
 // resolvePolicyRecord stores the stream's Raw Exec report and records a
-// changed Policy fingerprint or Raw Exec state. The Relay records the flag the
-// daemon reports and never evaluates or sets it (invariant 12, ADR-0002). Only
-// the first message after Hello counts, so a later PolicySnapshot on the
-// stream never rewrites the stored state (NC-20). The record is written even
-// if the snapshot is not stored: it is evidence of what was reported, and a
-// store failure never refuses the stream. The per-Node lock keeps this from
-// interleaving with an overlapping connect's baseline read and Upsert.
-//
-// A stream whose Hello a newer Hello of the same Node has replaced writes
-// nothing: the registry's Raw Exec state is the current stream's, and a
-// displaced stream's late snapshot must not overwrite it nor emit a record out
-// of order against its stale baseline. The newer stream's own resolution
-// records what changed from the registry state its connect found (NC-33,
-// NC-13). A displaced stream's own change is therefore not recorded separately.
+// changed Policy fingerprint or Raw Exec state; the Relay never evaluates or
+// sets the flag (invariant 12, ADR-0002). Only the first message after Hello
+// counts (NC-20). The record is written even if the store fails: it is
+// evidence, and a store failure never refuses the stream. A stream a newer
+// Hello has replaced writes nothing; the newer stream records against the
+// state its connect found (NC-33, NC-13).
 func (s *tunnelServer) resolvePolicyRecord(nodeID string, p *streamPolicyRecord, snapshot *relayv1.PolicySnapshot) {
 	if p == nil || p.resolved {
 		return
@@ -783,39 +696,21 @@ func (s *tunnelServer) recordConnectChanges(nodeID string, c connectChanges) {
 	}
 }
 
-// nodeLabelsFromHello extracts node-space labels from Hello labels, returning
-// a map with bare keys (the "node:" prefix is stripped) and the RAW WIRE KEYS
-// of every label that ParseNodeLabel refused. Only keys with a "node:"
-// prefix, a non-empty bare key, and a well-formed (bare key, value) pair
-// (registry.WellFormedLabel) are accepted; everything else is
-// omitted from the map, never sanitised into it.
-//
-// WHY relay: labels are dropped: per ADR-0006 and the two-namespace label model,
-// the Relay is the sole authority for relay: labels. A relay-daemon can never set
-// relay-space labels, regardless of what it sends on the wire. Dropping (rather
-// than rejecting with an error) keeps the tunnel resilient — a stray relay: label
-// never tears down a long-lived connection.
-//
-// WHY a malformed node: label is dropped rather than sanitised (ADR-0017):
-// sanitising "role=web x" to "role=webx" would make the Node match a Selector
-// NOBODY WROTE — the Relay itself manufacturing the attracting value, ADR-0017's
-// forge-to-attract cell — while omission can only produce forge-to-evade, which
-// ADR-0017 already accepts as a residual a compromised Node has for free by
-// reporting a well-formed lie instead. Omission is per-label: one malformed
-// site does not cost a Node every other label it reported, and refusing the
-// DATA rather than the connection means an unreachable Node — one that could
-// never be inspected, quarantined or remediated — is never the outcome of a
-// typo in one label's value.
+// nodeLabelsFromHello extracts node: labels from Hello, returning bare keys
+// and the raw wire keys ParseNodeLabel refused. Only well-formed node: pairs
+// (registry.WellFormedLabel) are accepted; the rest are omitted, never
+// sanitised. relay: labels are dropped because the Relay alone writes them
+// (invariant 7), without tearing down the stream. Sanitising a malformed label
+// would forge a value nobody wrote, ADR-0017's forge-to-attract; omission is
+// per-label and refuses the data, never the connection.
 func nodeLabelsFromHello(labels []*relayv1.Label) (result map[string]string, refused []string) {
 	result = make(map[string]string)
 	for _, l := range labels {
 		bare, ok := protoconv.ParseNodeLabel(l.GetKey(), l.GetValue())
 		if !ok {
 			if strings.HasPrefix(l.GetKey(), "node:") {
-				// Only a node:-prefixed key that failed well-formedness is a
-				// refusal worth surfacing; every other prefix (relay:, tag:,
-				// state:, or none) is the ordinary non-node: drop above and
-				// was never going anywhere near the registry regardless.
+				// Only a node: key that failed well-formedness is a refusal worth
+				// surfacing; every other prefix is the ordinary drop above.
 				refused = append(refused, l.GetKey())
 			}
 			continue
@@ -825,12 +720,9 @@ func nodeLabelsFromHello(labels []*relayv1.Label) (result map[string]string, ref
 	return result, refused
 }
 
-// snapshotFromProto converts a daemon-reported relayv1.PolicySnapshot into
-// the proto-free policyview.Snapshot the display-only cache stores, keeping
-// the policyview package itself free of a proto dependency (mirrors
-// protoconv.FactsFromProto's role for registry.Facts). Display-only: this
-// conversion never evaluates or validates the Policy it carries (ADR-0002,
-// invariant 12) — it only reshapes the reported values for storage.
+// snapshotFromProto converts a daemon-reported PolicySnapshot into the
+// proto-free policyview.Snapshot. It only reshapes the reported values and
+// never evaluates the Policy (ADR-0002, invariant 12).
 func snapshotFromProto(ps *relayv1.PolicySnapshot) policyview.Snapshot {
 	var operationRules []policyview.OperationRule
 	for _, r := range ps.GetOperationRules() {
@@ -857,11 +749,9 @@ func snapshotFromProto(ps *relayv1.PolicySnapshot) policyview.Snapshot {
 	}
 }
 
-// vocabFromProto converts a daemon-reported relayv1.TemplateSnapshot into the
-// proto-free nodevocab.Snapshot the vocabulary cache stores, keeping that
-// package proto-free (mirrors snapshotFromProto's role for policyview).
-// This conversion never validates a slot, renders a body (there is no body on
-// the wire), or decides anything (ADR-0011, invariant 12).
+// vocabFromProto converts a daemon-reported TemplateSnapshot into the
+// proto-free nodevocab.Snapshot. It never validates a slot, renders a body or
+// decides anything (ADR-0011, invariant 12).
 func vocabFromProto(ts *relayv1.TemplateSnapshot) nodevocab.Snapshot {
 	templates := make([]nodevocab.Template, 0, len(ts.GetTemplates()))
 	for _, t := range ts.GetTemplates() {
@@ -900,20 +790,17 @@ func argMatchersToArgSets(matchers []*relayv1.ArgMatcher) [][]string {
 	return out
 }
 
-// boundedLogValue bounds an attacker-controlled wire string for a log. It
-// delegates to registry.BoundLogKey, which owns the one rune-safe truncation
-// for this one hazard — see that function for why a second copy is not allowed.
+// boundedLogValue bounds an attacker-controlled wire string for a log through
+// registry.BoundLogKey, the one rune-safe truncation for this hazard.
 func boundedLogValue(k string) string {
 	bounded, _ := registry.BoundLogKey(k)
 	return bounded
 }
 
-// heartbeatClockSkew is a heartbeat's clock skew: the Node's timestamp minus the
-// Relay's receive time, so a positive skew means the Node's clock is ahead. It
-// includes the one-way network delay, which is the accepted error of measuring
-// without a round trip (NC-37). A timestamp of zero or less is a daemon that did
-// not report one, or reported an invalid one; a difference beyond what a time.Duration holds is no
-// measurement. Both are recorded as not measured, never as a clamped value.
+// heartbeatClockSkew is the Node's heartbeat timestamp minus the Relay's
+// receive time, so a positive skew means the Node is ahead; it includes the
+// one-way network delay (NC-37). A missing or invalid timestamp, or a
+// difference beyond time.Duration, is recorded as not measured, never clamped.
 // The value is advisory and decides nothing.
 func heartbeatClockSkew(unixMillis int64, received time.Time) registry.ClockSkewReading {
 	if unixMillis <= 0 {

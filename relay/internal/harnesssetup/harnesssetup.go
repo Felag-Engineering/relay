@@ -58,16 +58,13 @@ type Target struct {
 }
 
 // NewTarget builds the Target from the node-plane advertised address, the
-// control-plane listen address (whose port serves /mcp) and the CA certificate
-// PEM. The URL's host is the advertised host, a SAN of the server certificate,
-// except when the control plane is bound to 127.0.0.1 or ::1. That listener is
-// reachable only on the Relay's host or through a tunnel, so the URL names
-// loopback: 127.0.0.1, or ::1 for an IPv6 bind. The server certificate always
-// names loopback, and the MCP handler's DNS-rebinding check accepts loopback as
-// a Host header. A host or port outside the DNS and IP alphabet is refused,
-// which is what keeps the rendered URL safe inside single quotes. So is a PEM
-// holding anything but CERTIFICATE blocks, which keeps key material out of what
-// every minter is shown.
+// control-plane listen address (whose port serves /mcp) and the CA PEM. The
+// URL's host is the advertised host, or loopback when the control plane is
+// bound to 127.0.0.1 or ::1, which the server certificate and the MCP
+// DNS-rebinding check both accept. A host or port outside the DNS and IP
+// alphabet is refused, keeping the rendered URL safe inside single quotes, as
+// is a PEM holding anything but CERTIFICATE blocks, keeping key material out
+// of what every minter is shown.
 func NewTarget(advertisedAddress, controlListenAddress string, caPEM []byte) (Target, error) {
 	host, _, err := net.SplitHostPort(advertisedAddress)
 	if err != nil || !validHost(host) {

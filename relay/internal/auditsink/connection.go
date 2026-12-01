@@ -81,25 +81,14 @@ func rawExecText(v *bool) string {
 	return strconv.FormatBool(*v)
 }
 
-// ConnectionRecorder records the Node connection kinds
-// (audit.KindNodePolicyChanged, KindNodeDaemonVersionChanged,
-// KindNodeCertChanged and KindNodeStreamReplaced) and audit.KindProtocolViolation
-// for a TaskResult no Task of the Node awaits (NC-41), throttling each (Node,
-// kind) independently.
-//
-// The first event is recorded at once. Afterwards there is at most one record
-// per window, written on the first event at or after one window from the
-// previous attempt. n counts the events since the previous record of that
-// kind, including the one that writes it; before and after are that event's
-// values, and a suppressed event adds only to the count. A failed write is not
-// retried within its window and its count carries into the next record. There
-// is no timer and no goroutine. State is in-process and empty after a restart.
-// nodeID must be the Relay-CA-verified Node identity; the map grows with the
-// distinct such IDs. A sweep, at most once per window and on a call, drops idle
-// entries and keeps those with a pending count. It never logs before or after
-// values, certificate material or remote addresses.
-//
-// It records what it is told: the caller decides that a change happened.
+// ConnectionRecorder records the Node connection kinds and, for a TaskResult
+// no Task awaits (NC-41), audit.KindProtocolViolation, throttling each (Node,
+// kind) independently. The first event is recorded at once, then at most one
+// per window, carrying the count of events since the last record; a failed
+// write is not retried within its window and its count carries forward. State
+// is in-process, keyed by the Relay-CA-verified nodeID, and swept of idle
+// entries. It never logs values, certificate material or remote addresses, and
+// it records what it is told: the caller decides that a change happened.
 type ConnectionRecorder struct {
 	sink *Sink
 	now  func() time.Time

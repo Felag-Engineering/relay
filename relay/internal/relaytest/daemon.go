@@ -19,14 +19,11 @@ const joinTimeout = 90 * time.Second
 
 // DaemonConfig configures a real relay-daemon subprocess launched by
 // StartDaemon. JoinString reaches the daemon only on the standard input of
-// `relay-daemon join`; StateDir and PolicyPath map onto the daemon's env
-// (RELAY_STATE_DIR/RELAY_POLICY_PATH). The Node's Relay address and the CA
-// fingerprint it pins come from the join string alone, never a CA file or a
-// separate address, and never from the daemon's environment unless Address
-// overrides the address. Hostname becomes HOSTNAME, so distinct calls
-// model distinct fleet Nodes (never reusing on-disk identity unless the caller
-// deliberately reuses StateDir/Hostname, e.g. for a restart). LogWriter, if
-// non-nil, captures the subprocess's combined stdout/stderr; nil discards it.
+// `relay-daemon join`, and the Relay address and pinned CA fingerprint come
+// from it alone unless Address overrides the address. StateDir and PolicyPath
+// map onto RELAY_STATE_DIR/RELAY_POLICY_PATH. Hostname becomes HOSTNAME, so
+// distinct calls model distinct Nodes unless a restart reuses them. LogWriter,
+// if non-nil, captures combined stdout/stderr; nil discards it.
 type DaemonConfig struct {
 	Bin string
 	// JoinString is the join string from the Enrollment Token mint response.
@@ -57,14 +54,11 @@ type DaemonHandle struct {
 	cmd *exec.Cmd
 }
 
-// StartDaemon enrolls a Node with `relay-daemon join` (the join string on
-// standard input), then launches a real relay-daemon subprocess per cfg and
-// blocks until the process has started (not until it has connected — that sync
-// point is the caller's own, e.g. polling a dispatcher or a devharness socket).
-// It returns once the Node is enrolled. Skips the test if cfg.Bin is empty (RELAY_DAEMON_BIN unset — the
-// convention every e2e caller uses), or fails it under RELAY_E2E_REQUIRED=1
-// (SkipMissingBin). The subprocess is killed and reaped via
-// t.Cleanup.
+// StartDaemon enrolls a Node with `relay-daemon join`, then launches a real
+// relay-daemon subprocess per cfg and returns once the process has started,
+// not once it has connected. It skips the test if cfg.Bin is empty
+// (RELAY_DAEMON_BIN unset), or fails it under RELAY_E2E_REQUIRED=1
+// (SkipMissingBin). The subprocess is killed and reaped via t.Cleanup.
 func StartDaemon(t *testing.T, cfg DaemonConfig) *DaemonHandle {
 	t.Helper()
 	if cfg.Bin == "" {
@@ -161,7 +155,7 @@ func (h *DaemonHandle) Kill() {
 }
 
 // Relaunch kills the current daemon subprocess (if any) and starts a fresh
-// one against the SAME env — same StateDir, so the same persisted identity
+// one against the same env — same StateDir, so the same persisted identity
 // and dedup markers — modeling a config-management restart. The env carries no
 // join string and no Relay address, so the daemon dials the address and trusts
 // the CA persisted at enrollment (ADR-0031 decision 4, DI-44).

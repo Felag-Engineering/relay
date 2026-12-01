@@ -48,7 +48,7 @@ body = "echo template-ran"
 
 // FixtureTemplatePolicyRule is the [[operation]] allow rule that makes
 // FixtureTemplatePack's template runnable — loading a template never allows it
-// (deny-by-default, ADR-0002). It is a SEPARATE fragment, appended by the one
+// (deny-by-default, ADR-0002). It is a separate fragment, appended by the one
 // suite that installs the pack, rather than part of FixturePolicy: the shared
 // fixture is asserted verbatim by other suites (describe_node's exact
 // allowed_operations set, and `policy check`'s unknown-name lint over a Policy
@@ -62,7 +62,7 @@ allowed_args = []
 
 // WriteTemplatePack writes content as a single *.toml file inside a fresh
 // template-root directory under t.TempDir() (mode 0600 file in a 0755 dir, the
-// daemon loader's requirements) and returns the ROOT directory path — the
+// daemon loader's requirements) and returns the root directory path — the
 // value RELAY_TEMPLATE_DIR takes.
 func WriteTemplatePack(t *testing.T, content string) string {
 	t.Helper()

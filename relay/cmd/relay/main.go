@@ -75,15 +75,10 @@ type Config struct {
 	EnrollMaxTrackedIPs int
 	MaxNodes            int
 	// ReadBlastCap and MutateBlastCap are the blast-radius caps by risk class
-	// (ADR-0004, ADR-0012).
-	//
-	// Read from the configuration file at start and on a host reload (RC-21),
-	// and reachable from no API — which is invariant 11's requirement
-	// (ADR-0043).
-	//
-	// What must stay true: no code path from a request to these values. A
-	// stolen API Token cannot raise its own blast cap, and an API that could
-	// would not be a cap.
+	// (ADR-0004, ADR-0012). They are read from the configuration file at start and
+	// on a host reload (RC-21), and no code path leads from a request to them: a
+	// stolen API Token must not be able to raise its own cap (invariant 11,
+	// ADR-0043).
 	ReadBlastCap   int
 	MutateBlastCap int
 
@@ -94,94 +89,66 @@ type Config struct {
 	DispatchConcurrency int
 
 	// MinDaemonVersion is the minimum relay-daemon version (ADR-0014); empty
-	// means the gate is off and no Node is ever Outdated. Same file-only,
-	// never-API-settable mechanism as ReadBlastCap/MutateBlastCap above
-	// (invariant 11, ADR-0010). A malformed value refuses start and a reload —
-	// see newRunning.
+	// means the gate is off and no Node is ever Outdated. File-only like the blast
+	// caps (invariant 11, ADR-0010). A malformed value refuses start and a reload.
 	MinDaemonVersion string
 
 	// CertExpiringFraction sets the state:cert-expiring warning window
-	// (ADR-0034): a Node fires the marker once less than this fraction
-	// of its identity certificate's lifetime remains. It is built in (RC-39):
-	// fromFile sets the constant and no file key or API reaches it. It is a
-	// fraction rather than an absolute duration, so it tracks any future
-	// change to ca.LeafValidity instead of going stale against it. There is
-	// deliberately no "off" value: newRunning refuses outside (0, 1],
-	// because a silently disabled alarm is exactly the failure this marker
-	// exists to catch.
+	// (ADR-0034): a Node fires the marker once less than this fraction of its
+	// identity certificate's lifetime remains, so it tracks ca.LeafValidity. It is
+	// built in (RC-39): no file key or API reaches it. There is no "off" value:
+	// newRunning refuses outside (0, 1], since a silently disabled alarm is the
+	// failure the marker exists to catch.
 	CertExpiringFraction float64
 
 	// ApprovalRules are the gate rules (ADR-0027, ADR-0047 decision 7): which
 	// dispatches must park for a human. They are the configuration file's
-	// [[approval.rules]] sections and are reloaded with it (RC-21) — never
-	// settable through any API, since a stolen credential that could edit its
-	// own approval requirements would make the mechanism decorative.
-	//
-	// NONE means no approval gates, which is safe because a gate can only add a
-	// reason to stop. A rule that cannot be loaded refuses startup — a Relay
-	// that silently decided nothing needs approval because it could not read
-	// its own config is the exact failure this mechanism exists to prevent.
+	// [[approval.rules]] sections, reloaded with it (RC-21) and never settable
+	// through any API. No rules means no gates, which is safe because a gate only
+	// adds a reason to stop; a rule that cannot be loaded refuses startup.
 	ApprovalRules []approval.Rule
 
-	// ApprovalWebhook* configure the out-of-band notification envelope
-	// (ADR-0027): where to push a Relay-authored notice that a dispatch has
-	// parked. Empty URL disables it.
-	//
-	// Notification is DELIVERY, never the decision. The webhook is
-	// fire-and-forget and unauthenticated in the inbound direction — a decision
-	// only ever lands on the authenticated /api/v1 endpoint. A deployment whose
-	// webhook is down loses a notification, not the guarantee.
-	//
-	// ApprovalWebhookURL may carry a token: it is a secret and is never logged
-	// or put in an error. ApprovalWebhookSecret signs the outbound body
-	// (HMAC-SHA256); it prints as a placeholder under every verb. Both are read
-	// only from files the configuration names (RC-41). ApprovalWebhookTimeout
-	// is built in (RC-41); a test may set another value.
+	// ApprovalWebhook* configure the out-of-band notice that a dispatch has
+	// parked (ADR-0027); an empty URL disables it. Notification is delivery, never
+	// the decision: a decision lands only on the authenticated /api/v1 endpoint.
+	// ApprovalWebhookURL may carry a token and is never logged or put in an error;
+	// ApprovalWebhookSecret signs the outbound body (HMAC-SHA256) and prints as a
+	// placeholder. Both are read only from files the configuration names (RC-41).
+	// ApprovalWebhookTimeout is built in (RC-41); a test may set another value.
 	ApprovalWebhookURL     relayconfig.Secret
 	ApprovalWebhookSecret  relayconfig.Secret
 	ApprovalWebhookTimeout time.Duration
 
 	// ControlEnabled and ControlAddr configure the control-plane HTTP listener
-	// (MCP + /api/v1, ADR-0009/0010) — separate from the node-plane gRPC
-	// listener (Addr above). Default disabled (ControlEnabled=false) for
-	// backward compatibility.
-	//
-	// There is deliberately no credential field: the control plane
-	// authenticates per-Account API Tokens held in the store, not a shared
-	// secret configured here (ADR-0023). The first one is minted by
-	// `relay init`.
+	// (MCP + /api/v1, ADR-0009/0010), separate from the node-plane gRPC listener
+	// (Addr). Disabled by default. There is no credential field: the control plane
+	// authenticates per-Account API Tokens held in the store (ADR-0023), the first
+	// minted by `relay init`.
 	ControlEnabled bool
 	ControlAddr    string
 
 	// Console* configure the Admin Console (ADR-0009, ADR-0026), served on the
-	// control-plane listener above rather than one of its own — the Console is
-	// internal-only and shares that listener's exposure posture.
-	//
-	// ConsoleSessionMaxAge and ConsoleStepUpWindow are built in (RC-43):
-	// fromFile sets the constants, no file key or API reaches them, and a test
-	// may set another value. That matters most for ConsoleStepUpWindow — an
-	// Account that could widen its own step-up window has removed the strongest
-	// per-action control in the system (spec 11). ConsoleSessionIdle is the one
+	// control-plane listener and sharing its exposure posture.
+	// ConsoleSessionMaxAge and ConsoleStepUpWindow are built in (RC-43): no file
+	// key or API reaches them, so no Account can widen its own step-up window
+	// (spec 11); a test may set another value. ConsoleSessionIdle is the one
 	// setting.
 	ConsoleEnabled       bool
 	ConsoleSessionMaxAge time.Duration
 	ConsoleSessionIdle   time.Duration
 	ConsoleStepUpWindow  time.Duration
 
-	// OAuth* configure the OAuth 2.1 protected-resource half of the control
-	// plane (ADR-0024): humans authenticate through an external IdP and
-	// resolve to Accounts. Empty OAuthIssuer disables it entirely, and the
-	// Relay then advertises no flow rather than one it cannot complete.
-	//
-	// Relay is never an authorization server. Like every other field here this
-	// is startup configuration, unreachable through the Control API
-	// (invariant 11) — an API that could repoint its own issuer could
-	// authenticate anyone.
+	// OAuth* configure the OAuth 2.1 protected-resource half of the control plane
+	// (ADR-0024): humans authenticate through an external IdP and resolve to
+	// Accounts. An empty OAuthIssuer disables it and no flow is advertised. Relay
+	// is never an authorization server, and the issuer is unreachable through the
+	// Control API (invariant 11): an API that could repoint it could authenticate
+	// anyone.
 	OAuthIssuer        string
 	OAuthAudience      string
 	OAuthAccountClaim  string
 	OAuthRequiredScope string
-	// OAuthMetadataURL is this Relay's externally-reachable base URL, used to
+	// OAuthPublicURL is this Relay's externally-reachable base URL, used to
 	// build the RFC 9728 resource_metadata pointer a harness follows. It must
 	// be the URL clients actually dial, not the listen address.
 	OAuthPublicURL string
@@ -226,21 +193,18 @@ type appDeps struct {
 	// dispatch runs on the fleet. Built only when
 	// Config.ControlEnabled; nil otherwise (nothing is mounted to call it).
 	execution *capability.Execution
-	// tunnel is the registered tunnelServer. Its sink is set by newServer
-	// ONLY when Config.ControlEnabled (production execution), by
-	// installDevHarness in a devharness-tagged build, or injected directly by
-	// tests; nil when the control plane is disabled.
+	// tunnel is the registered tunnelServer. Its sink is set by newServer only
+	// when Config.ControlEnabled, by installDevHarness in a devharness-tagged
+	// build, or by tests; nil when the control plane is disabled.
 	tunnel *tunnelServer
 	// control is the control-plane HTTP server (MCP + /api/v1, ADR-0009/0010),
-	// nil when Config.ControlEnabled is false (default; backward-compatible).
-	// It has its own listener and lifecycle, independent of the node-plane
-	// gRPC server above.
+	// nil when Config.ControlEnabled is false. It has its own listener and
+	// lifecycle, independent of the node-plane gRPC server.
 	control *controlplane.Server
-	// dispatch is the real dispatch.Router newServer builds when
-	// Config.ControlEnabled — the same Conduit execution's Job engine dispatches
-	// through — exposed so integration tests can block on a live Tunnel via Router.WaitForAny/
-	// Connected before dispatching, rather than racing the offline
-	// fail-fast (ADR-0004). Nil when the control plane is disabled.
+	// dispatch is the dispatch.Router newServer builds when Config.ControlEnabled,
+	// exposed so integration tests can wait for a live Tunnel
+	// (Router.WaitForAny/Connected) rather than race the offline fail-fast
+	// (ADR-0004). Nil when the control plane is disabled.
 	dispatch *dispatch.Router
 	// metrics is the real capability.MetricsSink/enroll.EnrollmentObserver,
 	// exposed so tests can assert on its counters/gauges directly.
@@ -282,19 +246,11 @@ func (r jobResultReader) TasksByJob(ctx context.Context, jobID string) ([]jobs.T
 }
 
 // serverCertObserver returns the callback that makes rotation of the Relay's
-// one server certificate observable: the log line an operator reads after the
-// fact, and the counter they can alert on. internal/ca deliberately logs
-// nothing itself, so this — the composition root — is where a rotation becomes
-// visible. Both listeners present the certificate (ADR-0031 §1), so a re-issue
-// moves the counter series of every listener given.
-//
-// The fingerprint is the new leaf's, and it is not a secret: it identifies a
-// certificate, never authenticates one. Nothing here touches key material.
-//
-// A failed re-issue with a still-valid certificate in hand is an error, not a
-// warning: rotation stopping is the first act of the outage this whole
-// mechanism exists to prevent, and the leaf's remaining lifetime is all the
-// warning there is.
+// one server certificate observable: a log line and a counter, moved for every
+// listener given since both present it (ADR-0031 §1). internal/ca logs
+// nothing itself. The fingerprint identifies a certificate and is not secret.
+// A failed re-issue while a valid certificate is still in hand is an error,
+// not a warning: rotation stopping is the start of the outage it prevents.
 func serverCertObserver(m *metrics.Metrics, listeners ...metrics.ServerCertListener) func(ca.Rotation) {
 	return func(r ca.Rotation) {
 		if r.Err != nil {
@@ -313,14 +269,9 @@ func serverCertObserver(m *metrics.Metrics, listeners ...metrics.ServerCertListe
 	}
 }
 
-// newServer constructs and wires the gRPC server and all its dependencies from
-// cfg. It does not create a listener or call Serve — those belong to main so
-// that tests can construct the server without binding a port.
-// declinedScanBudget bounds the boot-time declined-label scan. Generous rather
-// than tight: it exists so a pathological label population cannot hold the
-// startup path open indefinitely, not to police a slow disk. Exceeding it
-// downgrades the signal to "scan failed" — which is logged — rather than
-// refusing to start, because a detector must never be a gate.
+// declinedScanBudget bounds the boot-time declined-label scan, so a
+// pathological label population cannot hold startup open. Exceeding it logs
+// "scan failed" rather than refusing to start: a detector must never be a gate.
 const declinedScanBudget = 30 * time.Second
 
 // approvalsWaitingTimeout bounds the approvals-waiting count a scrape runs, so
@@ -349,12 +300,9 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	}
 
 	// The number an operator checks a daemon's configured trust root against
-	// (ADR-0031): it identifies the certificate authority every Node's
-	// certificate chains to, so it survives the server leaf's daily
-	// re-issue, and the Console's day-one screen renders the same value.
-	// It is the fingerprint a join string carries and a daemon pins
-	// (ADR-0031 decision 3, EN-7). A digest over a public certificate — no key
-	// material, nothing secret, and safe to log.
+	// (ADR-0031 decision 3, EN-7): the CA fingerprint a join string carries and a
+	// daemon pins, which survives the server leaf's re-issue. A digest over a
+	// public certificate, safe to log.
 	slog.Info("relay certificate authority", "ca_fingerprint", relayCA.Fingerprint())
 
 	// An injected logger, not slog.SetDefault: installing a wrapper around the
@@ -393,11 +341,8 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	// warning dump in the middle of minting a token is noise in the wrong place.
 	runDeclinedScans(st)
 
-	// denylist and conns implement immediate Node revocation (ADR-0006).
-	// denylist.Add is reached at runtime by revocationSvc.RevokeNode (the
-	// post-enroll revocation recheck and the capability layer's Node revoke both call
-	// it), which now ALSO persists the revocation to the registry. The registry
-	// is the authority; the denylist is a derived cache, rehydrated from
+	// denylist and conns implement immediate Node revocation (ADR-0006). The
+	// registry is the authority; the denylist is a derived cache, rehydrated from
 	// registry.RevokedNodeIDs() below so a revoked Node stays refused across a
 	// Relay restart.
 	denylist := revocation.NewDenylist()
@@ -412,42 +357,28 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	// depends on nothing and reg's ObserveRegistry decorator needs it.
 	eventBus := events.NewBus()
 
-	// st.Registry() is memoised (store.go) and this is its only non-test
-	// caller, so wrapping it ONCE here covers every caller in the process —
-	// including tunnel.go's SetConnected and enroll's SetRelayLabels —
-	// without an edit to either file (eventsink.ObserveRegistry's doc
-	// comment).
+	// st.Registry() is memoised and this is its only non-test caller, so wrapping
+	// it once here covers every registry writer in the process.
 	reg := eventsink.ObserveRegistry(st.Registry(), eventBus)
 
-	// appMetrics is the real capability.MetricsSink/enroll.EnrollmentObserver:
-	// its counters are always live (wired into enrollSrv and base
-	// below), independent of Config.ControlEnabled; only the /metrics HTTP
-	// surface itself is gated on ControlEnabled (no control listener
-	// otherwise), mirroring every other control-plane surface.
-	// serverCert is assigned below, before any listener serves; the
-	// scrape-time certificate closure reads it.
+	// appMetrics' counters are always live; only the /metrics HTTP surface is
+	// gated on ControlEnabled. serverCert is assigned below, before any listener
+	// serves; the scrape-time closure reads it.
 	var serverCert *ca.ServerCertificate
 	appMetrics := newAppMetrics(st, reg, conns, relayCA, func() *ca.ServerCertificate { return serverCert })
 
 	// The Relay's one TLS server certificate, presented on both listeners and
-	// re-issued in-process before it expires so the fleet never fail-closes on
-	// an expired leaf (ADR-0031 §5). The listeners share the certificate and
-	// nothing else: each builds its own tls.Config, and only the node plane asks
-	// for a client certificate (EN-9). Sharing a tls.Config would share
-	// ClientAuth, so never share one.
+	// re-issued in-process before it expires (ADR-0031 §5). Each listener builds
+	// its own tls.Config and only the node plane asks for a client certificate
+	// (EN-9): sharing a tls.Config would share ClientAuth, so never share one.
 	var advertisedAddress string
 	serverCert, advertisedAddress, err = issueServerCertificate(cfg, relayCA, appMetrics)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// The real adapter to the SQLite-backed audit trail is the Recorder
-	// below, and the real persisted Relay-wide emergency stop (ADR-0013 —
-	// see watchFreezeSignals in freeze_signal.go for the local engage/release
-	// lever) is the Control.
 	// One audit sink, shared by the capability layer and the MCP read surface
-	// (ADR-0025): read-access records land in the same trail as dispatches, via
-	// the same writer.
+	// (ADR-0025): read-access records land in the same trail as dispatches.
 	auditSink := auditsink.New(st.Audit(), auditsink.WithLogger(logger))
 
 	// A revoked Node's refused dial is recorded, throttled per Node (DI-23). The
@@ -469,12 +400,9 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	tokenSvc := enroll.NewService(st.Tokens())
 	revocationSvc := revocation.NewService(denylist, conns, reg, tokenSvc, revocation.WithLogger(logger))
 
-	// policyCache is the display-only effective-Policy cache (invariant 12 /
-	// ADR-0002): the tunnel handler records what a daemon reports in
-	// DaemonMessage.policy, and describe_node (mounted below when
-	// ControlEnabled) reads it. It always exists — independent of
-	// ControlEnabled — so a daemon's PolicySnapshot is captured whether or not
-	// the control-plane listener is on.
+	// policyCache is the display-only effective-Policy cache (invariant 12,
+	// ADR-0002): the tunnel handler records what a daemon reports and the read
+	// lane serves it. It exists whether or not the control plane is on.
 	policyCache := policyview.New()
 
 	// vocabCache is policyCache's sibling for the per-Node Template Operation
@@ -494,23 +422,18 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	}
 
 	ts := &tunnelServer{conns: conns, reg: reg, policy: policyCache, vocab: vocabCache, changes: connectionChanges, strays: violations}
-	// ts.sink is set below, ONLY inside the cfg.ControlEnabled branch:
-	// execution is on if and only if the control plane (its only consumer
-	// surface, MCP + /api/v1) is on. Disabled: ts.sink stays nil. Integration tests, or
-	// installDevHarness in a devharness-tagged build, may also inject a
-	// taskSink directly.
+	// ts.sink is set only when cfg.ControlEnabled: execution is on if and only if
+	// the control plane, its only consumer, is on. Tests and the devharness may
+	// inject a taskSink directly.
 
-	// The read lane: filtered, paginated queries over the audit trail
-	// and over Jobs/Tasks, adapted onto capability.AuditQuery/JobQuery by
-	// internal/auditquery — auditsink's twin, for the same import-boundary
-	// reason (capability's allowlist bars internal/audit).
+	// The read lane's queries over the audit trail and Jobs/Tasks. They live in
+	// internal/auditquery because capability's import allowlist bars
+	// internal/audit.
 	queries := auditquery.New(st.AuditQueries(), st.JobQueries())
 
-	// The approval gate (ADR-0027), built from the configuration's rules: a rule
-	// that cannot be loaded refuses start rather than degrading (AP-8), so an
-	// empty Gate only ever means "no rules configured", never "the rules could
-	// not be read". The gate is held behind a swappable pointer so a reload
-	// replaces it whole.
+	// The approval gate (ADR-0027). A rule that cannot be loaded refuses start
+	// (AP-8), so an empty Gate only ever means "no rules configured". It sits
+	// behind a swappable pointer so a reload replaces it whole.
 	gate, err := approval.NewGate(cfg.ApprovalRules)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build server: %w", err)
@@ -521,34 +444,23 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 		slog.Info("approval gating enabled", "rules", n)
 	}
 
-	// ONE RoleGate for the whole process. It answers both "who may dispatch
-	// this Action" and "who may decide an approval for one", and those
-	// two must be the same ladder read from the same object: an approver who
-	// could release what they could not request would be a side door around
-	// ADR-0001's admin-only Raw Exec.
+	// One RoleGate for the whole process: it answers both who may dispatch an
+	// Action and who may decide an approval for one. An approver who could release
+	// what they could not request would be a side door around ADR-0001's
+	// admin-only Raw Exec.
 	roleGate := authz.NewRoleGate()
 
-	// The one TokenService in the process: the authenticator VERIFIES through
-	// it and the Control API MINTS through it (via capability.NewAccountAdmin
-	// below), but each is handed a narrow interface exposing only its half
-	// (controlplane.TokenVerifier / capability.APITokenStore), so neither
-	// surface holds the other's power. Constructed here, above the shared
-	// capability objects, because NewAccountAdmin needs it and both
-	// branches below share the AccountAdmin it builds.
+	// The one TokenService: the authenticator verifies through it and the Control
+	// API mints through it, each over a narrow interface (controlplane.TokenVerifier,
+	// capability.APITokenStore), so neither surface holds the other's power.
 	apiTokenSvc := accounts.NewTokenService(st.APITokens(), st.Accounts(), nil)
 
-	// The ONE Recorder: audit trail, metrics and log, shared by the Control,
-	// the read lane and the Approvals, and so the whole capability layer
-	// (capability.NewExecution refuses a read lane or an Approvals over a different one).
+	// The one Recorder (audit trail, metrics, log) for the whole capability layer;
+	// capability.NewExecution refuses a read lane or Approvals over a different one.
 	rec := capability.NewRecorder(auditSink, appMetrics, logger)
 
-	// The Freeze and its role floor (ADR-0013) over the real RoleGate:
-	// both branches below carry a real Authorizer, not just the
-	// ControlEnabled one, which is what makes NewAccountAdmin below
-	// satisfiable — its fail-open guard requires a real Authorizer. On the
-	// disabled branch this changes no caller's outcome: nothing
-	// is mounted on that path (see the ControlEnabled==false branch's comment
-	// below).
+	// The Freeze and its role floor (ADR-0013) over the real RoleGate on both
+	// branches: NewAccountAdmin's fail-open guard requires a real Authorizer.
 	freezeControl := capability.NewControl(rec, roleGate, st.Freeze())
 
 	// Node and Enrollment Token revoke: the one entry point that authorizes,
@@ -594,22 +506,12 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	// Recorder and trail. Only the Console holds it (QRY-36).
 	policyAliasAdmin := capability.NewPolicyAliasAdmin(freezeControl, st.PolicyAliases())
 
-	// The read lane: filtered, paginated queries over the audit trail
-	// and over Jobs/Tasks — one seam, shared by every surface (invariant 10).
-	// live supplies state:cert-expiring's warning window (ADR-0034), read per
-	// request, and is the one source the BlastCap and the Execution below share. The
-	// Policy-view and Template-vocabulary reads (QRY-28) are the same
-	// policyCache/vocabCache the Tunnel handler writes into below (ts),
-	// Get-only from this side. Wiring them here is what lets
-	// describe_node/list_operations disclose a Node's Policy and Template
-	// vocabulary through the ONE capability layer, on every surface, instead
-	// of each surface holding its own cache reference — and, for vocabCache,
-	// what lets a Template Operation be dispatched at all: the capability
-	// layer resolves its fan-out and class from it (ADR-0042). Without it
-	// every Template dispatch is refused. A nil clock is the real one. The
-	// Policy alias source is the store's read-only view of the aliases; the
-	// Job-result source is what get_job and the Job route read through, so
-	// without it both refuse.
+	// The read lane, one seam shared by every surface (invariant 10). live supplies
+	// state:cert-expiring's window (ADR-0034) and is the source the BlastCap and
+	// Execution share. policyCache and vocabCache are the caches the Tunnel handler
+	// writes, Get-only here (QRY-28); a Template dispatch is refused without
+	// vocabCache, since the class and fan-out come from it (ADR-0042). The
+	// Job-result source backs get_job and the Job route. A nil clock is the real one.
 	readLane := capability.NewReadLane(rec, reg, queries, queries, policyCache, vocabCache, live, nil,
 		capability.WithPolicyAliasSource(st.PolicyAliases()),
 		capability.WithJobResultSource(jobResultReader{jobsRepo: st.Jobs(), tasksRepo: st.Tasks()}))
@@ -622,28 +524,15 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	var controlSrv *controlplane.Server
 	var dispatchRouter *dispatch.Router
 	if cfg.ControlEnabled {
-		// This is THE production execution flip: the Relay becomes
-		// remote-code-execution-as-a-service over the control surfaces
-		// mounted below. newDispatchStack (dispatch_wiring.go) is the SAME
-		// tested assembly installDevHarness uses — no parallel production
-		// wiring path — over the real mTLS Tunnel (tunnelServer.Open,
-		// tunnel.go). The guardrails are unchanged and all already enforced
-		// through this one capability pipeline (invariant 10): mTLS
-		// authenticates every Node (ADR-0005/0006); the daemon's live Policy
-		// engine remains the sole, last-word verdict on every Task
-		// (ADR-0002/0011) — nothing added here evaluates or mutates Policy;
-		// the blast-radius cap (ADR-0004/0012) and the real, deny-by-default
-		// authz.NewRoleGate Authorizer (ADR-0010) both run before any
-		// dispatch; Freeze (ADR-0013) can stop all of it instantly; every
-		// dispatch and refusal is audited. This flip adds no new
-		// bypass — it only turns on the same pipeline every other surface
-		// already dispatches through.
+		// Production execution: newDispatchStack (dispatch_wiring.go) is the same
+		// assembly installDevHarness uses, over the real mTLS Tunnel. It adds no
+		// bypass: Policy stays with the daemon (invariant 12), and the blast cap,
+		// RoleGate, Freeze and audit all run in the one capability pipeline
+		// (invariant 10).
 		router, reconciler, sink := newDispatchStack(st.Tasks(), violations, logger, dispatch.WithResendLimitSettlement(st.Jobs(), auditSink))
-		// reconciler is captured by router's onConnect closure
-		// (dispatch_wiring.go) and fires on every Node (re)connect. The sweep
-		// runs here, before srv.Serve, so no Node connects and is reconciled
-		// before a halted Job's unsent Tasks are settled; a failure refuses
-		// start-up rather than leave them for a reconnect to send.
+		// The halted-Job sweep runs before srv.Serve, so no Node reconnects and is
+		// reconciled before a halted Job's unsent Tasks are settled; a failure refuses
+		// startup.
 		if err := settleHaltedJobs(reconciler, st.HaltedJobs(), auditSink, logger); err != nil {
 			return nil, nil, err
 		}
@@ -651,9 +540,7 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 		dispatchRouter = router
 
 		execution = capability.NewExecution(freezeControl, readLane, approvals,
-			// The real BlastCap (ADR-0004/0012; see the ReadBlastCap/MutateBlastCap
-			// doc comment on Config for the file-vs-flag deviation flagged for
-			// human review).
+			// The real BlastCap (ADR-0004/0012).
 			capability.NewBlastCap(live),
 			// Dispatch idempotency keys: the MCP execution tools forward an
 			// optional key so a call re-issued after a lost response re-attaches to
@@ -680,7 +567,7 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 			authOpts = append(authOpts, oauthOpt)
 		}
 
-		// The Admin Console's human authentication lane, built BEFORE the
+		// The Admin Console's human authentication lane, built before the
 		// authenticator because it is one of its credential lanes; see
 		// consoleAuthLane.
 		var consoleAuthSvc *consoleauth.Service
@@ -714,12 +601,9 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 			return nil, nil, fmt.Errorf("harness setup: %w", err)
 		}
 
-		// sd bundles every collaborator a control surface's Mount may need,
-		// assembled exactly once (invariant 10: execution above is a single
-		// instance, delivered to every surface below — no surface constructs
-		// its own capability.Execution or dispatcher). See control_surfaces.go
-		// for the ControlSurface seam this replaces the two inline
-		// mount stanzas with.
+		// sd bundles every collaborator a control surface's Mount may need, assembled
+		// once: no surface constructs its own capability.Execution or dispatcher
+		// (invariant 10).
 		sd := surfaceDeps{
 			logger:    logger,
 			ops:       opvocabLister{},
@@ -727,11 +611,9 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 			// The predicate that gates WithOAuth above.
 			oauthConfigured: cfg.OAuthIssuer != "",
 			harnessSetup:    harnessTarget,
-			// The leaf capability services (invariant 10): each surface is
-			// handed the narrow one it uses, not the Execution — see
-			// surfaceDeps. A field forgotten here is a nil pointer behind a
-			// non-nil interface, so the Console's account routes and the
-			// read-lane routes are exercised end to end by the e2e tests.
+			// The leaf capability services (invariant 10): each surface is handed the
+			// narrow one it uses. A field forgotten here is a nil pointer behind a non-nil
+			// interface; the e2e tests exercise the Console's account and read-lane routes.
 			freezeControl:      freezeControl,
 			readLane:           readLane,
 			accountAdmin:       accountAdmin,
@@ -744,49 +626,28 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 			tasks:              st.Tasks(),
 			revocations:        revocations,
 			audit:              st.Audit(),
-			// The read-access sink (ADR-0025), for the MCP answered retry's
-			// Job-bound re-attach (readAuditor); the Control API's Job route
-			// does not read it. Left nil, readAuditor's defensive
-			// `sink == nil` skip would silently disable that read-access
-			// record. TestSurfaceDeps_AuditSinkIsWired is the regression
-			// guard, because a nil here fails silently by design.
+			// The read-access sink (ADR-0025) for the MCP answered retry's Job-bound
+			// re-attach. A nil sink silently skips that record, so
+			// TestSurfaceDeps_AuditSinkIsWired guards it.
 			auditSink: auditSink,
 			now:       func() time.Time { return time.Now().UTC() },
 			metrics:   appMetrics,
 
-			// The Console's read seams (v0.6.0 screens). Every one is an object
-			// already assembled above and already handed to another surface —
-			// the registry the MCP read tools list, the policyview cache
-			// describe_node renders, the trail the Control API appends to. The
-			// Console narrows each to a read-only interface at the boundary
-			// (console/seams.go); nothing new is constructed for it.
-			//
-			// There is no separate liveness seam: connectedness comes off
-			// registry.Node.Connected, the same fact every other surface reads,
-			// fed by the same tunnel handler that registers the dispatch sink
-			// above — see nodestate.Input's doc comment.
-			//
-			// freeze is the read half of the Relay-wide emergency stop, for the
-			// control-plane banner. The store's repository, not the capability
-			// layer: the Console must be able to SEE the Freeze and must not be
-			// able to touch it, and handing it an object with Engage on it
-			// would make that a matter of discipline instead of type.
+			// The Console's read seams: objects already assembled above, narrowed to
+			// read-only interfaces at the Console boundary. Connectedness comes off
+			// registry.Node.Connected like every other surface. freeze is the store's
+			// repository, not the capability layer: the Console must see the Freeze and,
+			// by type, be unable to engage it.
 			freeze: st.Freeze(),
 
 			consoleAuth: consoleAuthSvc,
 
-			// The event seam — the Console's one live-read route
-			// mounts over this, narrowed to a reader with no Publish
-			// method on it (console/seams.go).
+			// The Console's live-read route, narrowed to a reader with no Publish.
 			events: eventBus,
 
-			// The two fingerprints day one renders. The CA's is
-			// fixed for the life of the process; the server leaf's is read
-			// live because it is re-issued about daily.
-			//
-			// The one server certificate both listeners present, so the leaf
-			// this screen shows is the one the browser reading it is talking
-			// to (ADR-0031 §1).
+			// The two fingerprints day one renders: the CA's is fixed for the process;
+			// the server leaf's is read live because it is re-issued about daily. It is
+			// the leaf the browser reading the screen is talking to (ADR-0031 §1).
 			trust: consoleTrustReader{
 				caFingerprint: relayCA.Fingerprint(),
 				serverCert:    serverCert,
@@ -806,9 +667,8 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 			s.Mount(controlSrv.Mux(), sd)
 		}
 	}
-	// With ControlEnabled off no consumer surface is mounted (MCP and API
-	// require it), so no Execution is built. The Control (a real RoleGate),
-	// AccountAdmin, read lane and Approvals above are still built, and
+	// With ControlEnabled off no consumer surface is mounted, so no Execution is
+	// built; the Control, AccountAdmin, read lane and Approvals still are, and
 	// SIGUSR1/2 drives freezeControl.
 
 	srv := newNodePlaneServer(creds, denylist, ts, enrollSrv)
@@ -896,11 +756,10 @@ func newAppMetrics(st *store.Store, reg registry.Repository, conns *revocation.C
 }
 
 // oauthAuthOption builds the OAuth 2.1 protected-resource lane (ADR-0024), or
-// reports ok == false when no issuer is configured. Discovery happens ONCE,
-// here at startup, so a misconfigured issuer fails the Relay's boot loudly
-// rather than every request quietly. accounts is a read-only Account view:
-// resolving a session must never be able to create one (ADR-0024, no
-// auto-provisioning).
+// reports ok == false when no issuer is configured. Discovery happens once at
+// startup, so a misconfigured issuer fails boot rather than every request.
+// accounts is a read-only view: resolving a session must never create an
+// Account (no auto-provisioning).
 func oauthAuthOption(cfg Config, accounts controlplane.AccountLookup) (opt controlplane.AuthOption, ok bool, err error) {
 	if cfg.OAuthIssuer == "" {
 		return nil, false, nil
@@ -940,11 +799,9 @@ func consoleAuthLane(cfg Config, st *store.Store, auditSink *auditsink.Sink, app
 	consoleSessions := consoleauth.NewStore(
 		consoleauth.WithLifetimes(cfg.ConsoleSessionMaxAge, cfg.ConsoleSessionIdle),
 	)
-	// auditSink, not a nil Auditor: consoleauth FAILS a sign-in it
-	// cannot record, and handing it nothing to record with would turn
-	// that fail-closed property into a silent no-op, as a nil sink
-	// would for every read record. The counter wraps it and always
-	// delegates.
+	// auditSink, not a nil Auditor: consoleauth fails a sign-in it cannot
+	// record, and a nil sink would make that a silent no-op. The counter wraps it
+	// and always delegates.
 	consoleAuthSvc := consoleauth.NewService(
 		st.Accounts(), st.Passwords(), consoleSessions,
 		consoleauth.NewThrottle(), loginAuditCounter{next: auditSink, metrics: appMetrics},
@@ -958,17 +815,11 @@ func consoleAuthLane(cfg Config, st *store.Store, auditSink *auditsink.Sink, app
 	opt := controlplane.WithConsoleSessions(
 		consoleAuthSvc,
 		controlplane.ConsoleSessionOptions{
-			// The ONE hole this punches in the auth wrapper: the
-			// sign-in page and its stylesheet. The predicate is owned
-			// by the package that owns those routes, and its exact
-			// extent is asserted there.
+			// The one hole in the auth wrapper: the sign-in page and its stylesheet,
+			// whose extent the console package asserts.
 			Public: console.Unauthenticated,
-			// And the reach of the credential this lane resolves
-			// (ADR-0010): a Console session authenticates the Console,
-			// not /api/v1 and not /mcp. Owned by the same package for
-			// the same reason — it is a statement about which routes
-			// exist, and consoleSurface mounts every one of them under
-			// this prefix.
+			// A Console session authenticates the Console only, not /api/v1 or /mcp
+			// (ADR-0010); consoleSurface mounts every Console route under this prefix.
 			Scope:        console.SessionScope,
 			Unauthorized: console.UnauthorizedHandler(),
 			// A session opened with a temporary password reaches only
@@ -1027,14 +878,9 @@ func main() {
 		os.Exit(runInitCommand(os.Args[2:], envErr, os.Stdin, os.Stdout, os.Stderr))
 	}
 
-	// `relay --version` prints the build stamp and exits. Checked here,
-	// alongside init and before argument parsing, because the
-	// flag package would otherwise reject it as an unknown flag: an operator
-	// must be able to identify a binary without a valid startup config.
-	//
-	// All three spellings are accepted, and relay-daemon accepts exactly the
-	// same three (daemon/src/main.rs) — the two binaries are operated together
-	// and must not disagree about how to ask them what they are.
+	// `relay --version` prints the build stamp and exits, checked before argument
+	// parsing so a binary can be identified without a valid config. relay-daemon
+	// accepts the same three spellings.
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "-V") {
 		fmt.Println(version.String())
 		return
@@ -1088,10 +934,8 @@ func main() {
 		exitOnError("install dev harness failed", err)
 	}
 	defer stop()
-	// watchFreezeSignals is the local engage/release lever for the Relay-wide
-	// Freeze (ADR-0013) — see freeze_signal.go for the asymmetric-
-	// activation rationale. It must start before Serve so a signal sent
-	// immediately after startup is never missed.
+	// The local engage/release lever for the Freeze (ADR-0013). It starts before
+	// Serve so a signal sent right after startup is never missed.
 	go watchFreezeSignals(context.Background(), deps.freezeControl)
 	// SIGHUP reloads the configuration file (reload_signal.go).
 	go watchReload(context.Background(), hup, newReloader(path, sc, deps, logs, os.Stderr))
@@ -1101,10 +945,9 @@ func main() {
 	lis := mustListen(cfg.Addr, "listen failed")
 	logListening(cfg, path)
 
-	// The control-plane listener (MCP + /api/v1, ADR-0009/0010) is separate
-	// from the node-plane gRPC listener above: its own address, its own
-	// goroutine, its own lifecycle. deps.control is nil unless
-	// cfg.ControlEnabled, so this is a no-op on the default (disabled) path.
+	// The control-plane listener is separate from the node-plane listener, with
+	// its own address and lifecycle; deps.control is nil unless
+	// cfg.ControlEnabled.
 	if deps.control != nil {
 		listenAndServeControl(deps.control, cfg.ControlAddr)
 	}
@@ -1194,17 +1037,11 @@ func listenAndServeControl(control *controlplane.Server, addr string) {
 }
 
 // startHousekeeping starts the background loops that read the store.
-//
-// The approval expiry sweeper (ADR-0027) retires parked Requests whose TTL has
-// passed, so the queue does not fill with zombies. It is HOUSEKEEPING, not the
-// expiry guarantee. A lapsed Request is already undecidable and unredeemable
-// by the clock alone (approval.Request.PastDeadline), so a sweeper that stalls
-// cannot make a stale approval usable — it only leaves the stored state
-// looking live for longer than it is. That is why a sweep error logs and
-// continues rather than taking the process down.
-//
-// The audit chain checkpointer logs a metadata-only line an operator keeps as
-// an anchor for relay-audit-verify -expect.
+// The approval expiry sweeper (ADR-0027) retires parked Requests past their
+// TTL. It is housekeeping, not the expiry guarantee: a lapsed Request is
+// already undecidable by the clock (approval.Request.PastDeadline), so a sweep
+// error logs and continues. The audit chain checkpointer logs a metadata-only
+// anchor for relay-audit-verify -expect.
 func startHousekeeping(deps *appDeps) {
 	sweeper := approval.NewSweeper(deps.store.Approvals(), approval.DefaultSweepInterval, nil,
 		func(ctx context.Context, r approval.Request) {
@@ -1225,10 +1062,8 @@ func startHousekeeping(deps *appDeps) {
 		})
 }
 
-// auditExpiry records a lapsed approval Request in the audit trail. An approval
-// that ran out of time is a fact the trail must carry: without it, a parked
-// dispatch simply vanishes from the record, and "what happened to that request"
-// has no answer.
+// auditExpiry records a lapsed approval Request in the audit trail, so a
+// parked dispatch never vanishes from the record.
 func auditExpiry(ctx context.Context, deps *appDeps, r approval.Request) error {
 	return deps.audit.Append(ctx, audit.Record{
 		Timestamp: r.ResolvedAt,

@@ -1,23 +1,16 @@
 // Package astguard holds the AST helpers shared by the repository's
 // structural guards: the no_dispatch guards of the Control API, the MCP
-// surface and the Console (invariant 10's `no_dispatch` structural guard,
-// ADR-0009/0010/0025/0026), accounts' secret-logging guard, and the
-// risk-class guard that keeps any adapter from setting an Action's class
-// (RiskClassViolations, invariant 13, ADR-0012), and the guard that keeps any
-// adapter from importing internal/enroll (EnrollMinterViolations, invariant
-// 10), the go-test twin of a depguard entry so a planted fixture can prove it
-// fires, and the guard that keeps any adapter from naming the Authorizer
-// (ControlAuthorizationViolations, invariant 10, EX-7), and the guard that keeps
-// any adapter from holding revocation.Service or naming its revoke act
-// (RevocationViolations, invariant 10).
+// surface and the Console (invariant 10), accounts' secret-logging guard, and
+// the guards that keep an adapter from setting an Action's risk class
+// (RiskClassViolations, invariant 13), importing internal/enroll
+// (EnrollMinterViolations), naming the Authorizer
+// (ControlAuthorizationViolations, EX-7), or holding revocation.Service
+// (RevocationViolations).
 //
 // These guards hold only what an import path or a resolved identifier cannot
-// express; .golangci.yml's depguard rules and "adapter boundary" forbidigo
-// patterns hold the rest. Only the pieces that were byte-identical across the
-// guards live here. Each guard's rule set (its dispatchViolations, allowlists
-// and relaxed files) differs by surface and stays in its own _test.go file, so
-// what each surface forbids is still read in one place beside the code it
-// guards.
+// express; .golangci.yml's depguard and forbidigo rules hold the rest. Each
+// guard's own rule set stays in its _test.go file beside the code it guards;
+// only the shared machinery lives here.
 //
 // Like its parent relaytest, astguard links into no production binary: only
 // _test.go files import it.
@@ -31,7 +24,7 @@ import (
 )
 
 // The import paths SeamHandsBackUnauditedRead resolves. Matched by import
-// PATH rather than an assumed local package name, so an aliased import
+// path rather than an assumed local package name, so an aliased import
 // cannot dodge the check.
 const (
 	registryImportPath   = "github.com/Felag-Engineering/relay/relay/internal/registry"
@@ -43,7 +36,7 @@ const (
 // LocalImportAlias resolves the local identifier file uses for importPath:
 // the explicit alias when the import declaration has one, otherwise the last
 // path segment (Go's default when no alias is given). Resolving by import
-// PATH rather than an assumed package name is what stops an aliased import
+// path rather than an assumed package name is what stops an aliased import
 // (`import c2 ".../capability"`) from dodging a guard. ok is false when file
 // does not import importPath at all.
 func LocalImportAlias(file *ast.File, importPath string) (alias string, ok bool) {
@@ -60,30 +53,14 @@ func LocalImportAlias(file *ast.File, importPath string) (alias string, ok bool)
 	return "", false
 }
 
-// SeamHandsBackUnauditedRead is the no_dispatch guards' G2, applied
-// identically by the Control API, the MCP surface and the Console: an
-// interface method declared in a non-test file whose RESULTS name
-// registry.Node, policyview.Snapshot or nodevocab.Snapshot (bare, pointer, or
-// slice) and whose PARAMETERS contain no context.Context is a violation — it
-// declares a seam that hands back a Node or a display-only snapshot with no
-// context, which is a read no lane could have recorded or attributed
-// (invariant 10, ADR-0025). Phrased as a property, not a type denylist: it
-// fires on the deleted Get-by-id reader shapes (api's NodeReader, mcp's
-// NodeReader/PolicyReader/VocabReader, the Console's FleetReader/
-// PolicyReader) and does not fire on the lane-shaped seams that replaced
-// them, whose every method takes a context.Context.
-//
-// This closes the obvious door, not every door (security review, cycle 2):
-// MapType/ChanType below catch a map or channel of one of the three banned
-// types, but a local type alias for one of them, a generic type parameter
-// shaped like one, or an anonymous struct embedding one would not be. The
-// real bar is the composition-root guard
-// (TestSurfaceDeps_NoSurfaceIsHandedTheRegistryOrACache,
-// cmd/relay/control_surfaces_test.go) plus no surface being handed a
-// registry or cache at all.
-//
-// fileName is used only in the returned messages; one message is returned
-// per offending method.
+// SeamHandsBackUnauditedRead is the no_dispatch guards' G2: an interface
+// method declared in a non-test file whose results name registry.Node,
+// policyview.Snapshot or nodevocab.Snapshot (bare, pointer, slice, map or
+// channel) and whose parameters hold no context.Context is a violation: a
+// read no lane could have recorded (invariant 10, ADR-0025). It does not catch
+// a local alias, a type parameter or an embedding; the real bar is
+// TestSurfaceDeps_NoSurfaceIsHandedTheRegistryOrACache. fileName is used only
+// in the one message returned per offending method.
 func SeamHandsBackUnauditedRead(fileName string, iface *ast.InterfaceType, file *ast.File) []string {
 	if iface.Methods == nil {
 		return nil
