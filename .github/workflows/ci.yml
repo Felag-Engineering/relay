@@ -102,6 +102,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - run: make lint-comments
+      - run: make test-comment-hygiene
       - run: make lint-guard-escapes
 
       # The dev-loop's security-surface gate, proved against a fixture repo (#634). Shell + git

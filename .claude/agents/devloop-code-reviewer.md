@@ -30,7 +30,9 @@ nobody can maintain is a liability.
   to without scrolling up?
 - Is the control flow obvious? Early returns over deep nesting.
 - Are functions short enough to hold in your head?
-- Are comments explaining *why*, not *what*?
+- Are comments explaining *why*, not *what*, briefly (AGENTS.md "Code comments")? Flag a
+  comment that tells history, answers a review, lists call sites elsewhere, records an open
+  gap that belongs in an issue, or restates reasoning a spec or ADR already holds.
 
 ### 2. Correctness
 

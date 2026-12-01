@@ -24,7 +24,9 @@ the human gates, and who may write a spec's claims. Cite it; never restate or wi
   conflict in your summary so the coordinator can flag a human.
 - **No unnecessary abstractions.** Don't introduce layers or patterns the codebase
   doesn't already use unless the plan requires them.
-- **No boilerplate comments.** Only comment on *why* when it's non-obvious.
+- **No boilerplate comments.** Only comment on *why* when it's non-obvious, in at most 8
+  lines. Answer a review finding with code, a test or a PR reply, never a paragraph in the
+  code; a gap you leave open goes in the PR body as a follow-up, not in a comment.
 - **Meaningful tests.** Test behavior, not implementation. Cover the happy path
   and important edge cases.
 - **Small, atomic changes.** Each file change should be independently understandable.
