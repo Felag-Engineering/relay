@@ -168,8 +168,8 @@ func registerNodeTools(srv *sdkmcp.Server, lane ReadLane) {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "describe_node",
-		Description: "Describe one Node in full, including its effective Policy as last " +
-			"reported by the daemon. Display-only: the Relay never evaluates Policy itself " +
+		Description: "Describe one Node in full, including the effective Policy its daemon " +
+			"reported at the start of its latest stream. Display-only: the Relay never evaluates Policy itself " +
 			"(ADR-0002/0011). `outdated` flags a Node below the Relay's configured minimum " +
 			"daemon version (ADR-0014); always false when no minimum is set. In " +
 			"effective_policy, operation_rules[].allowed_args and deny_rules[].args are " +

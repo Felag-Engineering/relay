@@ -171,7 +171,7 @@ The MCP surface registers seven tools. Each line is taken from the tool's own de
 | Tool | What it does |
 |---|---|
 | `list_nodes` | List Nodes in the fleet registry, optionally filtered by a Selector. |
-| `describe_node` | Describe one Node in full, including its effective Policy as last reported by the daemon. |
+| `describe_node` | Describe one Node in full, including the effective Policy its daemon reported at the start of its latest stream. |
 | `list_operations` | List the Operation vocabulary: each Operation's purpose, risk class, argument names, types and constraints, and a usage example. |
 | `run_operation` | The default way to act on Nodes: run a structured Operation against a Selector's matched Nodes. |
 | `raw_exec` | The escape hatch, for when no structured Operation expresses the task: run an argv that each Node's Policy regex allows or refuses. |
