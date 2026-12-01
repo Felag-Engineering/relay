@@ -2,7 +2,7 @@
 //!
 //! Compiled only with `--features ban-probe` (see `lib.rs`), so it is never part
 //! of a normal build. `scripts/clippy-ban-probe.sh` lints this crate with that
-//! feature and requires clippy to report `disallowed_methods` on EXACTLY the
+//! feature and requires clippy to report `disallowed_methods` on exactly the
 //! lines ending in the marker below: a missing line is a ban entry that does not
 //! fire (a typo'd path), an extra line is a hit outside this file.
 //!

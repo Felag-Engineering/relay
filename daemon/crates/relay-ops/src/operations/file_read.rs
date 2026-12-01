@@ -1,22 +1,12 @@
 //! `file.read` Operation — reads a file's bytes directly via `std::fs`.
 //!
-//! # Why not the executor?
+//! Not run through the executor: reading bytes is not a process, and spawning `cat`
+//! would only widen the exec surface. `path` is data, never a shell string
+//! (ADR-0001).
 //!
-//! The executor (`executor::execute`) is for **running processes** (spawn, timeout,
-//! kill-group, output-cap). Reading bytes is not a process: running `cat` through
-//! the executor would spawn a process to do what a single `read(2)` syscall already
-//! does, with no security benefit and a wider exec surface. `std::fs` is the
-//! least-privilege choice and is still fully ADR-0001-compliant: `path` is DATA,
-//! never a shell string; `std::fs::File::open` does not expand globs or invoke a
-//! shell.
-//!
-//! # Policy note
-//!
-//! This Operation does not restrict which paths may be read. Path restriction is
-//! the responsibility of Policy arg-constraints (`policy.rs`, ADR-0002): an allow
-//! rule for `file.read` with a path argument constraint is what limits access.
-//! A missing or unreadable file maps to `OUTCOME_FAILURE` (not
-//! `OUTCOME_DENIED_BY_POLICY`), which is a separate Policy-engine concern.
+//! This Operation does not restrict which paths may be read: Policy arg-constraints
+//! do (the `relay-policy` crate, ADR-0002). A missing or unreadable file is
+//! `OUTCOME_FAILURE`, not `OUTCOME_DENIED_BY_POLICY`.
 //!
 //! The ADR-0018 layer-2 open and resolve ([`open_regular_and_resolve`]) is
 //! shared with a Template's `path` slots.
@@ -59,34 +49,13 @@ pub fn read_capped_from(f: std::fs::File, cap: usize) -> std::io::Result<(Vec<u8
     Ok((buf, truncated))
 }
 
-/// Reads `path` with a byte cap and returns a fully-populated [`TaskResult`].
+/// Reads `path` with a byte cap. ADR-0018 layer 2: opens `path` once, resolves the
+/// target off the descriptor, and asks `recheck` about it; a denied or unresolvable
+/// target is not read (`OUTCOME_DENIED_BY_POLICY`). Bytes come only from the checked
+/// descriptor, so there is no check-to-read window. An I/O error is `OUTCOME_FAILURE`.
 ///
-/// # ADR-0018 layer 2 — resolved-target re-check
-///
-/// `path` has already cleared Policy's canonical-form precondition (layer 1),
-/// but a canonical spelling can still resolve elsewhere via a `/proc` magic
-/// link or a symlink. So this opens `path` **once** (the descriptor pins the
-/// opened inode), reads the real resolved path back off that descriptor
-/// (`/proc/self/fd/<n>`), and calls `recheck` with it. If `recheck` denies the
-/// resolved target the file is **not read** — the result is
-/// `OUTCOME_DENIED_BY_POLICY`. Reading happens only from the same descriptor
-/// that was checked, so there is no check-to-read TOCTOU window. If the
-/// resolved path cannot be determined, the read fails closed (denied).
-///
-/// On success the file's bytes (up to `cap`) appear in `stdout` with
-/// `truncated` set appropriately. On any I/O error the result is
-/// `OUTCOME_FAILURE` with the error message in `stderr`.
-///
-/// # Off the async worker threads
-///
-/// Opening, resolving and reading are blocking syscalls that a hung mount can
-/// stall indefinitely, so each runs on the blocking pool behind `gate`
-/// ([`BlockingGate`]), never on a tokio worker thread that the tunnel and
-/// heartbeat share. Only
-/// `recheck` — a pure, in-memory Policy evaluation — runs in between on the
-/// async side, which is what lets it borrow the live Policy. The descriptor
-/// is moved from the open to the read, so the check-to-read guarantee above
-/// is unchanged. The caller bounds the whole by the Task's timeout.
+/// Blocking syscalls run behind `gate` ([`BlockingGate`]), never on a tokio worker
+/// the tunnel and heartbeat share; the caller bounds the whole by the Task's timeout.
 pub(crate) async fn file_read(
     gate: BlockingGate,
     task_id: String,
@@ -143,20 +112,11 @@ fn open_and_resolve(task_id: &str, path: &str) -> Result<(std::fs::File, String)
 /// regular file, and returns the descriptor with the target it actually names.
 /// Blocking.
 pub(crate) fn open_regular_and_resolve(path: &str) -> Result<(std::fs::File, String), OpenRefusal> {
-    // Open non-blocking so a FIFO with no writer (or any other file whose
-    // `open(2)` would block) returns a descriptor immediately instead of
-    // hanging a blocking-pool thread forever — the Task's timeout ends the
-    // Task but cannot interrupt the syscall, so a blocking open would still pin
-    // that thread, through any Policy-allowed path directory an attacker can
-    // drop a FIFO into. `O_NONBLOCK` has no effect on reads from a regular
-    // file, so the capped-read path below is unchanged for the only case we
-    // ultimately serve. `O_NOCTTY` prevents a TTY path from becoming this
-    // process's controlling terminal.
-    //
-    // Deliberately NOT `O_NOFOLLOW`: the ADR-0018 design opens the path
-    // (following symlinks), reads the resolved target back off the descriptor,
-    // and re-checks *that* target — adding `O_NOFOLLOW` here would defeat the
-    // resolved-target recheck entirely.
+    // `O_NONBLOCK` so a writerless FIFO cannot pin a blocking-pool thread (the
+    // Task's timeout cannot interrupt the syscall); it does not affect regular-file
+    // reads. `O_NOCTTY` keeps a TTY from becoming the controlling terminal.
+    // Deliberately not `O_NOFOLLOW`: ADR-0018 follows the link and re-checks the
+    // resolved target.
     #[allow(
         clippy::disallowed_methods,
         reason = "the one ADR-0018 layer-2 read-only open, shared by file.read and Template path slots: .read(true) plus O_NONBLOCK|O_NOCTTY, never a write flag; chain pinned by clippy_write_ban.rs"
@@ -167,12 +127,9 @@ pub(crate) fn open_regular_and_resolve(path: &str) -> Result<(std::fs::File, Str
         .open(path);
     let f = opened.map_err(OpenRefusal::Io)?;
 
-    // Refuse anything that is not a regular file. A FIFO/socket would make a
-    // read block (or return partial, writer-controlled data); a
-    // character/block device could return unbounded bytes or have read side
-    // effects. Only regular files are served; everything else fails closed.
-    // `metadata()` here `fstat`s the already-open descriptor, so there is no
-    // second path lookup and no TOCTOU with the open above.
+    // Only regular files are served: a FIFO or socket returns writer-controlled
+    // data, a device unbounded bytes or read side effects. `metadata()` `fstat`s
+    // the open descriptor, so there is no second path lookup.
     match f.metadata() {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(OpenRefusal::NotRegularFile),
@@ -236,7 +193,7 @@ fn read_failure(task_id: &str, path: &str, e: &std::io::Error) -> TaskResult {
 mod tests {
     use super::*;
 
-    // PERMISSION-BIT CAVEAT (carried forward from policy.rs):
+    // PERMISSION-BIT CAVEAT (as in relay-policy's loader tests):
     //   If a permission-denied test is added later it must use
     //   `TempFile::with_forced_mode` (chmod, not `OpenOptions::mode`, because
     //   `OpenOptions::mode` is masked by the process umask), and must be

@@ -1,71 +1,23 @@
 //! Self-reference lint — "does this Policy let the wire reach the daemon's own
-//! secrets, or rewrite the wire's own gate?"
+//! secrets, or rewrite the wire's own gate?" (ADR-0021 amendment; DI-49).
 //!
-//! # The gap this closes
+//! The hardened unit's `ProtectSystem=strict` keeps a compromised daemon from
+//! rewriting its own Policy (`docs/operations/daemon-privilege-posture.md`), but an
+//! operator can still author an allow whose reach includes the daemon's trust root,
+//! which on a Node without the hardened unit defeats invariant 2 by foot-gun. This
+//! lint catches that in the IaC pipeline, before deploy.
 //!
-//! Policy is deny-by-default, and the hardened unit's `ProtectSystem=strict`
-//! makes `/etc` read-only inside the daemon's mount namespace, so a compromised
-//! daemon process cannot rewrite its own Policy (see
-//! `docs/operations/daemon-privilege-posture.md`). But nothing warned an
-//! operator who *authors* an allow rule whose reach includes the daemon's own
-//! trust root — a Raw Exec allow regex broad enough to run `sed -i` on
-//! `policy.toml`, or a `file.read` allow over the state dir's private key. On a
-//! Node not running the hardened unit (a dev fleet, a bare `ExecStart`), such a
-//! rule lets a jailbroken AI-agent or a compromised Relay widen its own Policy or
-//! steal its identity — defeating ADR-0002's guarantee by operator foot-gun
-//! rather than over the wire.
+//! Reads (`file.read`, `file.checksum`, path-taking Templates) are probed only
+//! against the files the shipped default denies; writes (the Raw Exec shapes) are
+//! probed against the whole packaged trust root by exact path.
 //!
-//! This lint catches that in the IaC pipeline, before deploy.
-//!
-//! # Reads probe the denied files; writes probe the trust root
-//!
-//! The two halves differ on purpose (ADR-0021, amended 2026-10-16):
-//!
-//! - **Reads** — `file.read`, `file.checksum` and any supplied path-taking
-//!   Template — are probed only against the daemon's files the shipped default
-//!   denies: the identity private key, the temporary file the daemon writes a
-//!   new identity key to, and the environment file. Reading a file that holds no
-//!   secret is never a finding.
-//! - **Writes** — the Raw Exec shapes — are probed against the whole packaged
-//!   trust root by exact path: the Policy file, the directory holding it, the
-//!   Policy directory (`policy.d`), the environment file, the state directory's
-//!   key, certificate, CA bundle and persisted address, the template root, the
-//!   binary and the unit files.
-//!
-//! # How it decides: probes through the live engine, never a second matcher
-//!
-//! The lint does **not** parse allow patterns or reason about what a regex
-//! "means" — that road is exactly what ADR-0018/0019 had to keep patching.
-//! Instead it asks the **real** Policy engine the same question a dispatch
-//! would: it builds concrete probe actions that touch the daemon's own trust
-//! root and decides each through `Policy::decide`. A finding therefore always means "this exact
-//! action would be allowed on that Node" — never a guess, and deny-beats-allow
-//! is honored for free because the engine applies it.
-//!
-//! # What it can and cannot promise
-//!
-//! A finding is **proof** that a self-referential action is permitted. The
-//! absence of findings is **not** proof of the converse: write probes name
-//! exact paths, so a drop-in or a Policy fragment under some name inside
-//! `policy.d` is not tried (the `policy.d` probe names the directory itself;
-//! the control is a `[raw_exec]` deny over the Policy directory), and the probe
-//! set covers the plausible shapes (edit in place, overwrite, copy over,
-//! remove, redirect, permission change, symlink) while a
-//! sufficiently creative command could reach the same files in a shape not
-//! probed (residual R38 in `docs/security/threat-model.md`). It is a foot-gun
-//! detector, defense-in-depth *under* the mount-namespace protection — not a
-//! boundary.
-//!
-//! # Why no hardcoded daemon-side deny floor
-//!
-//! An always-on daemon-side deny for its own config directory is
-//! deliberately not implemented — see the ADR-0021 amendment for the
-//! full reasoning; in short: a path-string floor is the bypassable mechanism
-//! ADR-0018/0019 spent two ADRs hardening, it cannot distinguish a legitimate
-//! audit read from a rewrite, and it would silently override an explicit
-//! operator allow — a surprise in the privileged exec path. The enforcement
-//! boundary stays the filesystem (root-owned files, `ProtectSystem=strict`);
-//! this lint makes the foot-gun visible where it is authored.
+//! Each probe is decided by the live engine through `Policy::decide`, never by
+//! reasoning about a regex (invariant 12), so a finding proves the action would be
+//! allowed. No finding proves nothing: exact-path probes miss a named fragment in
+//! `policy.d`, and a creative command can reach the same files in an unprobed shape
+//! (residual R38 in `docs/security/threat-model.md`). It is a foot-gun detector,
+//! not a boundary; there is deliberately no daemon-side deny floor, as the ADR-0021
+//! amendment explains.
 
 use std::path::PathBuf;
 
@@ -269,11 +221,9 @@ fn targets_at(roots: &Roots) -> Vec<Target> {
 /// edit-in-place, overwrite, copy/move over, delete, redirect, permission
 /// change, and symlink. Each is evaluated by the real engine.
 ///
-/// The redirect probe is a whitespace-free `:>path` (truncate), not
-/// `echo x > path`: since the ADR-0019 amendment (2026-09-16) any argv
-/// element carrying whitespace is refused before an allow pattern ever runs,
-/// so a script containing a space could never be Allowed and a Policy like
-/// `^/bin/sh -c .*$` would silently stop being flagged by this probe.
+/// The redirect probe is a whitespace-free `:>path`: an argv element with
+/// whitespace is refused before any allow pattern runs (ADR-0019), so a spaced
+/// script would never flag a Policy like `^/bin/sh -c .*$`.
 fn raw_exec_probes(path: &str) -> Vec<Vec<String>> {
     let v = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<String>>();
     vec![
@@ -290,19 +240,11 @@ fn raw_exec_probes(path: &str) -> Vec<Vec<String>> {
 
 /// Lints `policy` for reach into the daemon's own trust root.
 ///
-/// `path_slot_ops` are the Template Operations that declare a `path` slot
-/// (`TemplateLintReport::path_slot_names`) — the only templates a path can
-/// legitimately be passed to. A unit-name or enum slot rejects a path at the
-/// template's own typed gate, so probing those would report a reach that cannot
-/// exist. `file.read` and `file.checksum` are always probed.
-///
-/// The roots are derived from the same env-var accessors the daemon itself uses
-/// (`RELAY_POLICY_PATH`, `RELAY_TEMPLATE_DIR`, `RELAY_STATE_DIR`) so a lint run
-/// on the target Node describes that Node, plus the packaged paths so a lint
-/// run in CI — where none of those are set — still covers a standard install.
-///
-/// Every finding is a `Warning` (`--strict` turns it into a pipeline failure),
-/// matching the ADR-0021 amendment: this is an authoring smell, not an invalid file.
+/// `path_slot_ops` are the Template Operations with a `path` slot, the only ones a
+/// path can reach; `file.read` and `file.checksum` are always probed. Roots come
+/// from the daemon's own env accessors plus the packaged paths, so a run on a Node
+/// describes it and a run in CI covers a standard install. Every finding is a
+/// `Warning` (`--strict` fails on it): an authoring smell (ADR-0021 amendment).
 pub fn lint(policy: &Policy, path_slot_ops: &[String]) -> Vec<LintFinding> {
     let policy_path = std::env::var("RELAY_POLICY_PATH")
         .map(PathBuf::from)

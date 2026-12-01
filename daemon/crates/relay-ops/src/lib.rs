@@ -12,8 +12,7 @@
 //! The one way this crate can ask for a child is an `ExecRequest`, so
 //! `tests/clippy_write_ban.rs` pins every construction site per file.
 
-// Crate-private aliases so the `crate::x::...` paths in the moved files resolve
-// unchanged.
+// Crate-private aliases for the sibling crates this one uses.
 pub(crate) use relay_exec::{executor, limits, not_executed};
 pub(crate) use relay_policy as policy;
 pub(crate) use relay_policy::hardened_open;

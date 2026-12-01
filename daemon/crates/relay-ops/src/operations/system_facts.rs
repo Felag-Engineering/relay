@@ -1,11 +1,9 @@
 //! `system.facts` Operation — gathers OS, kernel, arch, hostname, and non-loopback
 //! IP addresses from the running Node at Task time.
 //!
-//! [`gather_facts`] is the **single Facts collector** for the whole daemon: the
-//! live `system.facts` Operation, the enrollment path (the bin's `config::enroll_config`),
-//! and the Hello/connect path (`Config::from_env`, threaded through every
-//! reconnect) all call it. There is no second, hand-built Facts source — this
-//! is what keeps the Relay's registry in sync with a live `system.facts` run.
+//! [`gather_facts`] is the daemon's single Facts collector, for the Operation,
+//! enrollment and every `Hello`, so the Relay's registry matches a live
+//! `system.facts` run.
 //!
 //! Hostname source, in priority order:
 //! 1. Kernel hostname (`/proc/sys/kernel/hostname`) — authoritative.
@@ -13,14 +11,9 @@
 //!    (e.g. a container without `/proc` mounted).
 //! 3. `"unknown-node"` — last resort when neither source is available.
 //!
-//! No subprocess is spawned: `os`/`arch` come from `std::env::consts`, and
-//! `kernel`/`hostname` are read directly from `/proc/sys/kernel/` — data the
-//! kernel already exposes as plain files. Spawning `uname`/`hostname` would be a
-//! gratuitous process for data available via a single `read(2)`.
-//!
-//! IP addresses are enumerated via `libc::getifaddrs` (no new crate, no subprocess,
-//! no fragile `/proc/net` parsing). The single `unsafe` block is bounded and
-//! safety-annotated below.
+//! No subprocess is spawned: `os`/`arch` come from `std::env::consts`,
+//! `kernel`/`hostname` from `/proc/sys/kernel/`, and IP addresses from
+//! `libc::getifaddrs` (the one `unsafe` block, annotated below).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
@@ -54,8 +47,8 @@ pub fn gather_facts() -> Facts {
 /// Formats a [`Facts`] struct as newline-terminated `key=value` lines.
 ///
 /// `ip_addresses` is comma-joined on a single line. This is the daemon-local
-/// encoding for the `system.facts` Operation's stdout: it is NOT a proto-level
-/// encoding and may change in future milestones without a wire-protocol change.
+/// encoding for the `system.facts` Operation's stdout, not a proto-level one, so
+/// it may change without a wire-protocol change.
 /// Consumed by the `system.facts` handler in `operations::registry`.
 pub fn format_facts_as_kv(facts: &Facts) -> Vec<u8> {
     format!(

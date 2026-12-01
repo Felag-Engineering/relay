@@ -23,7 +23,7 @@ use crate::limits::ResourceLimits;
 use crate::not_executed::not_executed_after;
 
 /// Grace period between SIGTERM and SIGKILL when killing a Task's group.
-/// Fixed for v1 (privileged side, deterministic); a Policy-configurable value is future work.
+/// Fixed: the privileged side stays deterministic.
 const TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// How long the output drain may still run after a timeout or cancel has killed
@@ -48,17 +48,13 @@ const SAFE_CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 
 /// A dispatch-agnostic request to execute one Task.
 ///
-/// Adding `cancel: Option<oneshot::Receiver<()>>` makes this type non-Clone.
-/// Confirm no call site constructs ExecRequest via `.clone()` or struct-update
-/// (`{ ..base }`); each site must construct fresh. `limits` is `Copy`, which is
-/// fine under this rule — it does not enable `.clone()`/struct-update of the
-/// whole (still non-Clone) `ExecRequest`.
+/// Non-Clone because of `cancel`: every call site constructs one fresh.
 pub struct ExecRequest {
     /// The Task's unique identifier, echoed into the returned [`TaskResult`].
     pub task_id: String,
     /// `argv[0]` is the program; `argv[1..]` are its arguments. Must be non-empty.
     ///
-    /// **Never** pass a shell command string here — this is exec'd directly (ADR-0001).
+    /// Never a shell command string: this is exec'd directly (ADR-0001).
     pub argv: Vec<String>,
     /// Per-Task wall-clock budget, covering both the run and the drain of the
     /// command's output (see [`execute`]). On expiry the entire process group is
@@ -74,52 +70,19 @@ pub struct ExecRequest {
     /// which `recv_cancel` maps to `pending()` — never a spurious cancel.
     /// `None` makes the Task uncancellable (used in tests and data-only handlers).
     pub cancel: Option<oneshot::Receiver<()>>,
-    /// Resource limits (`setrlimit`) applied to the spawned child in `pre_exec`
-    /// (post-fork, pre-exec). Copy; does not affect the non-Clone status.
+    /// Resource limits (`setrlimit`) applied to the spawned child in `pre_exec`.
     /// Deny-closed: a setrlimit failure aborts the spawn -> `OUTCOME_FAILURE`.
     pub limits: ResourceLimits,
 }
 
-/// Executes `req` and returns a fully-populated [`TaskResult`].
+/// Executes `req`. Never returns an error: spawn failures and empty argv map to
+/// `OUTCOME_FAILURE`, exit code -1, with the OS error in `stderr`.
 ///
-/// Never returns an error: spawn failures and empty-argv guards are mapped to
-/// `OUTCOME_FAILURE` with the OS error in `stderr`. No `OUTCOME_ERROR` exists in
-/// proto; FAILURE + exit_code -1 is the honest available mapping.
-///
-/// # One wall-clock bound for the whole Task (ADR-0004)
-///
-/// `req.timeout` bounds the whole Task, from a single deadline taken on entry:
-/// the wait for the child **and** the drain of its output.
-///
-/// 1. **Run.** Wait for the direct child, racing the deadline and the cancel
-///    signal. If either wins while the child is still running, the process
-///    group is killed (`kill_group_graceful`) and the drain gets a short, fixed
-///    [`POST_KILL_DRAIN_GRACE`] to collect what the group wrote before it died.
-/// 2. **Drain.** A child that exited normally can still leave its pipes open: a
-///    backgrounded process inherits stdout/stderr and holds them past the
-///    child's exit. So the drain races the *same* deadline and the *same* cancel
-///    signal.
-///
-/// **A timeout or cancel is honoured only while something of the Task is still
-/// running** (ADR-0013: a Task that completed inside the race window reports
-/// its real outcome, never a retroactive one). Concretely:
-///
-/// - If a member of the Task's process group is alive when the deadline or
-///   cancel wins, what is left of the group is swept ([`sweep_reaped_group`]),
-///   the drain is stopped with the output collected so far, `truncated` is set,
-///   and the Task reports `OUTCOME_TIMEOUT` or `OUTCOME_CANCELLED` with exit
-///   code `-1`.
-/// - If the child has exited and its process group is empty, the command has
-///   completed: it reports its real outcome and exit code, after the drain
-///   collects what it wrote (within [`POST_KILL_DRAIN_GRACE`]; `truncated` is
-///   set if a process outside the group still holds the pipes then).
-///
-/// The overrun past `req.timeout` is therefore bounded by fixed constants —
-/// [`TERM_GRACE`] for the kill plus [`POST_KILL_DRAIN_GRACE`] for the drain —
-/// unless the kernel holds the child in uninterruptible sleep, where even
-/// SIGKILL waits for the kernel and so does reaping it. Nothing else the
-/// command does can extend it. A process that left the group with `setsid(2)`
-/// is outside the group's reach: it is not killed, and only loses the pipes.
+/// One deadline bounds the wait for the child and the drain of its output, which a
+/// backgrounded process can hold open. A timeout or cancel is honoured only while a
+/// member of the process group is alive (ADR-0013). The overrun is bounded by
+/// [`TERM_GRACE`] + [`POST_KILL_DRAIN_GRACE`], barring uninterruptible sleep; a
+/// process that left the group with `setsid(2)` is not killed, only cut off.
 pub async fn execute(req: ExecRequest) -> TaskResult {
     let started = Instant::now();
     // The one deadline both phases race. A `tokio::time::Instant`, so the paused
@@ -132,7 +95,7 @@ pub async fn execute(req: ExecRequest) -> TaskResult {
         return failure_result(&req.task_id, b"empty argv", started);
     }
 
-    // Build the command — argv ONLY, never /bin/sh (ADR-0001).
+    // Build the command — argv only, never /bin/sh (ADR-0001).
     // The daemon's one sanctioned spawn site: clippy.toml disallows Command::new
     // everywhere else, so a second process-spawning path cannot appear unreviewed.
     #[allow(clippy::disallowed_methods)]
@@ -141,15 +104,10 @@ pub async fn execute(req: ExecRequest) -> TaskResult {
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    // Isolate the child's environment. The daemon holds no join string in its
-    // environment, but an operator can still put a secret there. Without this,
-    // every executed Operation and Raw Exec inherits that environment and could
-    // read it straight out of `/proc/self/environ` (e.g. a Policy-allowed
-    // `env`/`printenv`). `env_clear()` also pins `PATH`
-    // so a bare-name `argv[0]` (e.g. `apt-get`, service_restart's `systemctl`)
-    // resolves against a fixed, trusted search path rather than one the daemon
-    // happened to be started with. Deny-closed by construction: the child sees
-    // only the variables set explicitly below.
+    // Isolate the child's environment: an operator may put a secret in the
+    // daemon's, which a Policy-allowed `env` would otherwise print. It also pins
+    // `PATH`, so a bare-name `argv[0]` resolves against a trusted search path. The
+    // child sees only the variables set explicitly below.
     cmd.env_clear();
     cmd.env("PATH", SAFE_CHILD_PATH);
     // process_group(0): child becomes its own process-group leader (pgid == child pid).
@@ -346,14 +304,8 @@ async fn collect_output(
 /// leader's exit (see [`execute`], phase 2).
 ///
 /// SIGTERM, then SIGKILL to any member still present after [`TERM_GRACE`],
-/// mirroring [`kill_group_graceful`]. The leader is gone, so there is no child to
-/// wait on: the group's emptiness is polled instead.
-///
-/// pgid-reuse safety follows [`kill_group_graceful`]'s rule for a reaped leader:
-/// signal only while the group is non-empty, because a surviving member holds
-/// `pgid` and keeps the kernel from recycling it, and an empty group is the one
-/// case where `pgid` may already name an unrelated process. The same residual
-/// microsecond race between the check and the signal applies.
+/// polling the group's emptiness since there is no child to wait on. Follows
+/// [`kill_group_graceful`]'s pgid-reuse rule: signal only a non-empty group.
 async fn sweep_reaped_group(pgid: Pid) {
     if !group_is_nonempty(pgid) {
         // Empty — e.g. the pipe holder left the group with setsid(2). Nothing of
@@ -371,38 +323,14 @@ async fn sweep_reaped_group(pgid: Pid) {
     }
 }
 
-/// Sends SIGTERM to the process group, waits for the grace period, then sends SIGKILL
-/// to any survivors.
+/// SIGTERM to the process group, then after [`TERM_GRACE`] SIGKILL to survivors, and
+/// reaps the direct child. The sweep runs even when the leader exits within the
+/// grace, since a SIGTERM-ignoring grandchild can outlive it.
 ///
-/// Reaps the direct child so no zombie remains. All grandchildren in the group also
-/// receive the signal because pgid == child pid and `kill(-pgid, SIG)` targets the
-/// whole group (ADR-0013, ADR-0001).
-///
-/// # No-orphan guarantee across leader exit
-///
-/// The SIGKILL sweep must run even when the group **leader** exits during the grace
-/// window, because a SIGTERM-ignoring **grandchild** can outlive it. The earlier
-/// version gated SIGKILL on `child.wait()` NOT returning in time, so a leader that
-/// exited within grace skipped the sweep and left such a grandchild running — the
-/// orphan this fixes.
-///
-/// # pgid-reuse safety
-///
-/// `kill(-pgid, …)` is only unambiguous while the kernel cannot recycle `pgid` as an
-/// unrelated process. That pid is held (not recyclable) exactly while process group
-/// `pgid` is non-empty. Two safe cases, and the one we must avoid:
-///
-/// - **Leader not reaped** (it ignored SIGTERM and outran the grace window): the leader
-///   itself still holds `pgid`. SIGKILL the group, then reap the leader.
-/// - **Leader reaped, group still non-empty**: a surviving member (the grandchild) holds
-///   `pgid`, so the kernel has not recycled it — the group is still ours. SIGKILL it.
-/// - **Leader reaped, group empty**: nothing to kill — and this is the *only* case where
-///   `pgid` may already have been recycled, so we must NOT signal it. We skip.
-///
-/// The residual race (a surviving member exits, is reaped by init, and its pid is
-/// recycled into a new group `pgid` in the microseconds between the emptiness check and
-/// the SIGKILL) is not closed here; it is astronomically unlikely on the privileged
-/// daemon's low process-spawn rate, and the prior code offered no protection at all.
+/// pgid-reuse safety: `pgid` cannot be recycled while the group is non-empty, so the
+/// group is signalled only while the unreaped leader or a survivor holds it; an empty
+/// group is skipped. The microsecond race between the emptiness check and SIGKILL is
+/// not closed; it is negligible at the daemon's spawn rate.
 async fn kill_group_graceful(pgid: Pid, child: &mut tokio::process::Child) {
     signal_group(pgid, Signal::TERM);
     let leader_reaped = tokio::time::timeout(TERM_GRACE, child.wait()).await.is_ok();
@@ -432,13 +360,8 @@ fn group_is_nonempty(pgid: Pid) -> bool {
 
 /// Resolves only on an explicit `send(())` from the paired sender.
 ///
-/// - `Some(rx)` + `Ok(())` → resolves (cancel arm fires).
-/// - `Some(rx)` + `Err(_)` → the sender was dropped (deregister); maps to
-///   `std::future::pending()` so the select never fires the cancel arm.
-/// - `None` → no cancel handle; maps to `std::future::pending()`.
-///
-/// This design guarantees that dropping a sender (e.g. calling `deregister`)
-/// cannot accidentally cancel a Task — only an explicit `send(())` can.
+/// A dropped sender (deregister) or no handle never resolves, so dropping a sender
+/// cannot cancel a Task.
 async fn recv_cancel(rx: Option<oneshot::Receiver<()>>) {
     match rx {
         Some(rx) => match rx.await {
@@ -467,12 +390,9 @@ struct Output {
 /// Drains stdout and stderr concurrently to EOF, each capped at `cap` bytes,
 /// until both reach EOF or `stop` resolves.
 ///
-/// The bytes live here, outside the per-stream drain futures, so stopping keeps
-/// everything collected so far: on `stop` the reads are dropped (closing the
-/// pipes' read ends) and the partial output is returned. A dropped sender counts
-/// as `stop` too — if [`execute`] itself is dropped, the drain does not outlive
-/// it. `stop` is polled first, so a stream that is always readable cannot starve
-/// it.
+/// Stopping keeps everything collected so far and closes the pipes' read ends. A
+/// dropped sender counts as `stop`, so the drain never outlives [`execute`]; `stop`
+/// is polled first so an always-readable stream cannot starve it.
 async fn drain_output<O, E>(out: O, err: E, cap: usize, stop: oneshot::Receiver<()>) -> Output
 where
     O: tokio::io::AsyncRead + Unpin,
@@ -535,7 +455,7 @@ fn signal_group(pgid: Pid, signal: Signal) {
 /// Builds the soft==hard `Rlimit` this daemon always applies: both the current
 /// (soft) and maximum (hard) limit set to `v`. `None` in either field would mean
 /// RLIM_INFINITY, which is never what we want here — constructing it in one place
-/// makes a soft/hard mix-up unrepresentable at the five call sites.
+/// makes a soft/hard mix-up unrepresentable.
 #[inline]
 fn fixed_rlimit(v: u64) -> Rlimit {
     Rlimit {
@@ -572,7 +492,7 @@ fn apply_rlimits(limits: &ResourceLimits) -> std::io::Result<()> {
 /// Synthesizes a failure [`TaskResult`] for spawn errors and empty-argv guards.
 ///
 /// `OUTCOME_ERROR` does not exist in proto; `OUTCOME_FAILURE` + `exit_code -1` +
-/// the OS error in `stderr` is the honest available mapping (documented in the plan).
+/// the OS error in `stderr` is the honest available mapping.
 fn failure_result(task_id: &str, stderr: &[u8], started: Instant) -> TaskResult {
     not_executed_after(
         task_id.to_string(),

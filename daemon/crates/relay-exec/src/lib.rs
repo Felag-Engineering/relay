@@ -9,8 +9,7 @@
 //! an explicit allow; `tests/clippy_write_ban.rs` pins that allow and refuses a
 //! second spawn site anywhere in the workspace.
 
-// Crate-private aliases so the `crate::x::...` paths in the moved files resolve
-// unchanged.
+// Crate-private alias for the generated proto types.
 pub(crate) use relay_proto as gen;
 #[cfg(test)]
 pub(crate) use relay_test_support as test_support;

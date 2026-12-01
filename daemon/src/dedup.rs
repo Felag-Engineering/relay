@@ -1,80 +1,23 @@
-//! Persisted dedup store for at-most-once Task execution (ADR-0004, invariant 4).
+//! Persisted dedup store for at-most-once Task execution (invariant 4; DI-16).
 //!
-//! # Invariant
+//! A marker is durably recorded before a Task executes, so a retry with the same
+//! task_id, after a reconnect or a daemon restart, returns a benign result without
+//! re-executing. A crash between record and execute costs the Task (0 executions):
+//! no-execution is preferred to double execution. A record error fails closed.
 //!
-//! Each Task carries a unique ID. The relay-daemon MUST execute each Task at most once,
-//! even across reconnects to the Relay and even across daemon restarts. This module
-//! enforces that invariant by persisting a marker to the daemon's state dir BEFORE
-//! executing the Task. A retry with the same task_id (after a reconnect or restart)
-//! finds the marker and returns a benign already-processed result without re-executing.
+//! Format: `<state_dir>/seen-tasks/<hex(task_id)>`, one empty marker per Task, its
+//! mtime the record time; directory 0700 and files 0600 requested, as umask-masked
+//! ceilings (ADR-0036). Non-hex entries are skipped on reload.
 //!
-//! Dispatch-agnostic: no tunnel/mpsc types here; dispatch wires it into the live tunnel loop.
+//! Retention is 24 h by mtime, with a 100,000-entry capacity cap that never evicts a
+//! marker younger than `MIN_RETENTION`: under a flood the store grows past the cap
+//! rather than drop a live marker.
 //!
-//! # Record-before-execute ordering
-//!
-//! The ordering is: durably record → execute. This guarantees at-most-once:
-//!
-//! - **Crash before record persisted**: the id is not seen on restart; the Task runs
-//!   on retry (0 → 1 execution). Correct.
-//! - **Crash after record, before/during execute**: the id IS seen on restart; the
-//!   retry returns a benign result. Net executions ≤ 1 (possibly 0 if the crash
-//!   preceded any side effects). This is the deliberate cost — we prefer no-execution
-//!   over double-execution (ADR-0004 "never at-least-once").
-//! - **Crash after execute**: the id is seen; retry is deduped. 1 execution. Correct.
-//!
-//! # Persistence format
-//!
-//! `<state_dir>/seen-tasks/` — directory, mode 0700 **requested**.
-//! `<state_dir>/seen-tasks/<hex(task_id.as_bytes())>` — one empty marker file per seen
-//! Task, mode 0600 **requested**. Both modes are ceilings the process umask may tighten
-//! and this code never forces back (ADR-0036); a umask that tightens the directory out
-//! of usability is refused loudly by the fail-closed path below, never worked around.
-//! The filename is the lowercase-hex encoding of the task_id's UTF-8
-//! bytes: safe [0-9a-f] charset, reversible, no collisions, no hash dependency. A
-//! UUID-length task_id (36 bytes) → 72-character filename, well within NAME_MAX (255).
-//! The record timestamp is the file mtime; the body is empty.
-//!
-//! Reload (at `open`) reads the directory, hex-decodes each entry name back to a
-//! task_id, and reads the mtime for the timestamp. Non-hex entries are silently skipped
-//! (created by other tools or partially-written entries from a future format version).
-//!
-//! # Retention and eviction
-//!
-//! Age-based: 24-hour retention window by marker mtime. The reconnect/retry window in
-//! practice is seconds to minutes; 24 h is a comfortable margin that prevents spurious
-//! eviction of recent entries.
-//! Secondary capacity cap: 100,000 entries, oldest-first eviction, to bound memory and
-//! disk growth in a long-lived daemon. Eviction runs at `open` and after each `record`.
-//!
-//! **Age floor on capacity eviction:** the capacity pass never evicts a
-//! marker younger than a 1-hour floor (`MIN_RETENTION`), even when the store is over the
-//! cap. Without it, a flood of >100k fresh Task IDs inside the retry window could evict a
-//! still-live marker oldest-first, and the retried Task would then execute twice — an
-//! at-most-once violation (ADR-0004). Under such a flood the store grows past the cap
-//! rather than drop a live marker; bounding memory yields to the invariant.
-//!
-//! # Design notes
-//!
-//! - **id-only markers (no result retention)**: security posture — do not persist
-//!   potentially-sensitive captured stdout/stderr at rest. The marker proves "this Task
-//!   was dispatched"; it does not reproduce the prior outcome. **Caveat**: a duplicate
-//!   always returns a synthesized benign SUCCESS, even when the original run FAILED
-//!   (documented trade-off — if idempotent result replay becomes required, a follow-up
-//!   ADR adds OUTCOME_ALREADY_PROCESSED to /proto; no proto change here).
-//! - **Fail closed on record error**: if the marker cannot be durably written, the Task
-//!   is NOT executed. We cannot guarantee dedup on retry without a persisted marker;
-//!   prefer no-execution over at-least-once (ADR-0004, most-restrictive-wins).
-//! - **Single instance per directory**: two `DedupStore` instances on the same
-//!   `seen-tasks/` directory would have independent in-memory maps, breaking the dedup
-//!   invariant. The daemon creates exactly one instance at startup and passes it down.
-//! - **`run_once` is the sole public dispatch entry**: the record-before-execute ordering
-//!   is un-bypassable; a caller cannot execute-before-record.
-//! - **Blocking fsync under the Mutex**: `sync_all(file) + fsync(dir)` runs while
-//!   holding the lock. This is intentional — it keeps check+record atomic (no two
-//!   concurrent `run_once` calls can both see "not seen" for the same task_id) and
-//!   mirrors the sync-fs-in-async pattern in identity.rs / renew.rs. The cost is that
-//!   a NEW task_id adds blocking I/O latency to the critical section; a duplicate (the
-//!   common case on reconnect) is just a HashMap lookup with no I/O.
+//! Markers hold the id only, never captured output, so a duplicate always returns a
+//! synthesized SUCCESS, even when the original failed. Exactly one store may exist
+//! per directory, and `run_once` is the only entry, so record-before-execute cannot
+//! be bypassed. The fsyncs run under the lock to keep check+record atomic; a
+//! duplicate is only a map lookup.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -94,31 +37,21 @@ use crate::not_executed::not_executed;
 
 const SEEN_SUBDIR: &str = "seen-tasks";
 
-/// Default retention window: Task IDs are remembered for 24 hours after recording.
-/// The reconnect/retry window in practice is seconds to minutes; this is a comfortable
-/// margin that prevents spurious eviction of entries still within a live retry window.
+/// Default retention window: Task IDs are remembered for 24 hours after recording,
+/// far beyond the minutes-long retry window.
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Capacity-eviction age floor: capacity pressure may NEVER evict a
-/// marker younger than this, even when the store is over [`MAX_ENTRIES`]. It is the
-/// guaranteed-live window — below it, a marker might still be needed to dedup a
-/// redelivered Task, and evicting it would let that retry execute twice, violating
-/// at-most-once (ADR-0004, invariant 4).
-///
-/// One hour is a deliberately generous floor: a Task executes for at most `MAX_TIMEOUT`
-/// (5 min) and the Relay's reconnect backoff caps at 30 s, so the real redelivery
-/// window is minutes; 1 h is ~12× the execution cap. It is also 1/24 of [`RETENTION`],
-/// so the capacity cap still has the entire 1 h–24 h band of genuinely-old entries to
-/// evict in a long-lived daemon. Must be < the retention window.
+/// Capacity-eviction age floor: capacity pressure never evicts a marker younger than
+/// this, even over [`MAX_ENTRIES`], since a redelivered Task could then execute twice
+/// (invariant 4). One hour is ~12× the 5-minute execution cap, and leaves the
+/// 1 h–24 h band evictable. Must be less than [`RETENTION`].
 const MIN_RETENTION: Duration = Duration::from_secs(60 * 60);
 
 /// Secondary capacity cap: bounds memory and disk growth in a long-lived daemon.
 ///
-/// Best-effort, NOT a hard bound: when honoring it would require evicting a marker
-/// younger than [`MIN_RETENTION`], the store instead grows past the cap. Bounding
-/// memory yields to at-most-once (ADR-0004 most-restrictive-wins). A sustained flood
-/// thus bounds the store at roughly (accept-rate × MIN_RETENTION), not unbounded — the
-/// oldest markers cross the floor and become evictable as the flood continues.
+/// Best-effort, not a hard bound: rather than evict a marker younger than
+/// [`MIN_RETENTION`], the store grows past the cap, to about accept-rate ×
+/// `MIN_RETENTION` under a sustained flood.
 const MAX_ENTRIES: usize = 100_000;
 
 /// Directory mode for the seen-tasks directory: owner-only (root-owned daemon state).
@@ -133,12 +66,8 @@ const FILE_MODE: u32 = 0o600;
 
 /// Persisted dedup store for at-most-once Task execution.
 ///
-/// See the module-level doc for the invariant, persistence format, and design notes.
-///
-/// **Single-instance constraint**: create exactly one `DedupStore` per `seen-tasks/`
-/// directory per process. Two instances on the same directory would have independent
-/// in-memory maps; a duplicate task_id could slip through the in-memory check in one
-/// instance while the other holds the on-disk record, silently breaking at-most-once.
+/// Create exactly one per `seen-tasks/` directory per process: two instances would
+/// have independent in-memory maps, and a duplicate could slip through one.
 pub struct DedupStore {
     /// Absolute path to `<state_dir>/seen-tasks/`.
     dir: PathBuf,
@@ -160,26 +89,13 @@ pub struct DedupStore {
 // ---------------------------------------------------------------------------
 
 impl DedupStore {
-    /// Opens (creating if absent) the seen-tasks store under `state_dir`.
+    /// Opens (creating if absent) the seen-tasks store under `state_dir`, loads every
+    /// persisted marker, then evicts past retention and capacity.
     ///
-    /// Loads every persisted marker into the in-memory index (timestamp = file mtime),
-    /// then evicts anything past the 24-hour retention window and any excess beyond the
-    /// 100,000-entry capacity cap.
-    ///
-    /// The `seen-tasks/` directory is **requested** at mode 0700 via `DirBuilder::mode()`,
-    /// which the process umask may tighten. That is deliberate and load-bearing: a declared
-    /// mode is a ceiling — the most this code asks for — and the operator's umask is theirs
-    /// to tighten (ADR-0036). Node code never calls `set_permissions` to win that argument
-    /// back; what is created and enforced on the Node is enforced on the Node.
-    ///
-    /// The consequence is accepted, not engineered around. A pathological umask (0o100
-    /// strips user-execute from a 0o700 dir) leaves a directory in which no marker file can
-    /// be created — and a marker is what makes at-most-once execution durable (ADR-0004,
-    /// invariant 4). `run_once` then **fails closed**: every Task is refused with a
-    /// durable-record error and nothing executes. That is the correct outcome. Breaking
-    /// loudly, attributably, and on the safe side of at-most-once is better than a daemon
-    /// that quietly re-widens permissions the operator deliberately removed. See
-    /// `umask_tightened_dedup_directory_never_executes_unrecorded` for the demonstration.
+    /// The directory mode 0700 is a ceiling the umask may tighten, never forced back
+    /// (ADR-0036). A umask that leaves no marker creatable makes `run_once` refuse
+    /// every Task: failing closed beats re-widening what the operator removed
+    /// (`umask_tightened_dedup_directory_never_executes_unrecorded`).
     pub fn open(state_dir: &Path) -> io::Result<Self> {
         Self::open_with(
             state_dir,
@@ -191,19 +107,10 @@ impl DedupStore {
 
     /// Runs `exec` for `task_id` at most once, honoring ADR-0004.
     ///
-    /// **Ordering (record-before-execute)**: acquires the internal lock; if `task_id`
-    /// is already seen, releases the lock immediately and returns a benign
-    /// already-processed [`TaskResult`] without calling `exec`. Otherwise, durably
-    /// records the id (marker file created 0600, `sync_all` on the file, `fsync` on
-    /// the directory to ensure the directory entry survives a crash), inserts it into
-    /// the in-memory index, **releases the lock**, then awaits `exec` and returns its
-    /// result.
-    ///
-    /// **Fail closed on record error**: if the marker cannot be written (disk full,
-    /// NAME_MAX exceeded, permissions error, etc.), returns a FAILURE [`TaskResult`]
-    /// and does NOT call `exec`. Without a durable marker, a subsequent retry after a
-    /// crash or reconnect would see the id as "not seen" and re-execute, violating
-    /// at-most-once. We prefer no-execution over at-least-once.
+    /// A seen `task_id` returns a benign already-processed [`TaskResult`] without
+    /// calling `exec`. Otherwise the id is durably recorded under the lock, the lock
+    /// is released, and `exec` runs. If the marker cannot be written, returns a
+    /// FAILURE without calling `exec`: an unrecorded Task could run again on retry.
     pub async fn run_once<F, Fut>(&self, task_id: &str, exec: F) -> TaskResult
     where
         F: FnOnce() -> Fut,
@@ -254,15 +161,8 @@ impl DedupStore {
 impl DedupStore {
     /// Internal constructor, parameterized for tests.
     ///
-    /// `retention_millis`: how long a seen task_id is retained before age eviction.
-    /// `max_entries`: capacity cap, oldest-first eviction when exceeded.
-    ///
-    /// Not `pub`: the single-instance-per-directory constraint means callers outside
-    /// this module should use [`DedupStore::open`] with the production defaults.
-    /// Tests access this via `super::` from the descendant `tests` module.
-    ///
-    /// `min_retention_millis`: capacity-eviction age floor; capacity
-    /// eviction never removes a marker younger than this.
+    /// Not `pub`: callers use [`DedupStore::open`] with the production defaults.
+    /// The parameters override [`RETENTION`], [`MIN_RETENTION`] and [`MAX_ENTRIES`].
     fn open_with(
         state_dir: &Path,
         retention_millis: i64,
@@ -271,12 +171,8 @@ impl DedupStore {
     ) -> io::Result<Self> {
         let dir = state_dir.join(SEEN_SUBDIR);
 
-        // Request the seen-tasks directory (and any missing parents) at mode 0700.
-        // DIR_MODE is a ceiling, deliberately left umask-masked (ADR-0036): the operator's
-        // umask may tighten it and nothing here may widen it back. No `set_permissions`
-        // follow-up — that call is not umask-masked, so it would override the operator on
-        // their own host. If a umask tightens this directory into unusability, `run_once`
-        // fails closed and refuses every Task (ADR-0004); see [`DedupStore::open`]'s doc.
+        // DIR_MODE is a ceiling, deliberately umask-masked; no `set_permissions`
+        // follow-up (ADR-0036; see [`DedupStore::open`]).
         fs::DirBuilder::new()
             .recursive(true)
             .mode(DIR_MODE)
@@ -336,15 +232,9 @@ impl DedupStore {
 
 /// Synthesizes a benign already-processed [`TaskResult`] for a duplicate task_id.
 ///
-/// Returns OUTCOME_SUCCESS because deduplication is not an execution failure — the
-/// Task was previously dispatched and (as far as we know) ran. The proto enum has no
-/// ALREADY_PROCESSED or SKIPPED value (no proto change here; a follow-up ADR would add
-/// one if idempotent result replay becomes required).
-///
-/// **Caveat (documented trade-off)**: if the original run FAILED, this result still
-/// returns SUCCESS. The id-only persistence design intentionally does not retain the
-/// prior outcome (security posture: no sensitive captured output at rest). Surfaced to
-/// the human reviewer in the PR description.
+/// Returns OUTCOME_SUCCESS: the proto has no already-processed outcome, and markers
+/// keep no prior outcome (no captured output at rest), so this is SUCCESS even when
+/// the original run failed.
 fn already_processed_result(task_id: &str) -> TaskResult {
     TaskResult {
         policy_rule: None,
@@ -360,25 +250,11 @@ fn already_processed_result(task_id: &str) -> TaskResult {
 
 /// Durably records `task_id` as seen, then runs eviction.
 ///
-/// Creates a marker file at `dir/<hex(task_id)>` (mode 0600), calls `sync_all` on the
-/// file to flush the inode (including mtime), then opens the directory and calls
-/// `sync_all` to flush the directory entry. This fsync pair ensures the marker survives
-/// a power loss or kernel panic between this call and the subsequent exec invocation;
-/// at-most-once must hold even across power loss.
+/// Creates `dir/<hex(task_id)>` and fsyncs both the file and the directory, so the
+/// marker survives a power loss before exec. Called under the lock (see `run_once`).
 ///
-/// **Blocking I/O under the Mutex**: this function is called while the caller holds the
-/// Mutex guard (see `run_once`). The fsync is blocking I/O intentionally: keeping
-/// check+record atomic (under the lock) means no two concurrent `run_once` calls can
-/// both see "not seen" for the same task_id. The cost — blocking I/O in the critical
-/// section — applies only to a NEW task_id; a duplicate (the common case on reconnect)
-/// returns after a HashMap lookup with no I/O.
-///
-/// **NAME_MAX guard**: `hex(task_id.as_bytes())` has length `2 × task_id.len()`. On
-/// Linux, NAME_MAX is 255 bytes, so task_ids longer than 127 bytes would produce a
-/// filename that exceeds NAME_MAX. Rather than returning a kernel ENAMETOOLONG, this
-/// function detects the case early and returns a descriptive [`io::Error`] so the
-/// caller can fail closed with a useful diagnostic. UUIDs (36 bytes → 72 hex chars)
-/// and typical structured IDs are well within this limit.
+/// A task_id over 127 bytes would exceed NAME_MAX once hex-encoded; it is refused
+/// with a descriptive [`io::Error`] so the caller fails closed with a useful message.
 fn record_marker(
     map: &mut HashMap<String, i64>,
     dir: &Path,
@@ -405,15 +281,8 @@ fn record_marker(
 
     let path = dir.join(&hex);
 
-    // O_CREAT|O_EXCL: fail if the marker already exists.  The in-memory check in
-    // run_once guards against this in normal operation, but O_EXCL is a safe net for
-    // concurrent calls and logic bugs.
-    //
-    // FILE_MODE is a ceiling requested through `OpenOptions::mode()`, which the process
-    // umask may tighten (ADR-0036). No `set_permissions` follow-up: that call is not
-    // umask-masked, and re-adding a bit the operator stripped would override them on
-    // their own Node. A marker the umask tightens is still a marker; a directory the
-    // umask makes unusable surfaces here as a record error, and `run_once` fails closed.
+    // O_EXCL is a safety net behind the in-memory check. FILE_MODE is a ceiling the
+    // umask may tighten, with no `set_permissions` follow-up (ADR-0036).
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -451,17 +320,9 @@ fn record_marker(
 /// Evicts expired (age > `retention_millis`) and excess (count > `max_entries`) entries,
 /// subject to the capacity-eviction age floor (`min_retention_millis`).
 ///
-/// Age eviction runs first (removes all entries older than the retention window).
-/// Capacity eviction runs second (removes the oldest remaining entries until within the
-/// cap) but **never evicts a marker younger than the age floor** — a still-live marker
-/// dropped under capacity pressure would let a redelivered Task execute twice, an
-/// at-most-once violation (ADR-0004). When only floor-protected entries remain and the
-/// store is still over the cap, it stays over the cap: bounding memory yields to the
-/// invariant (most-restrictive-wins). For each evicted entry, the on-disk marker file is
-/// removed before the in-memory entry is dropped; removal errors are ignored (the file
-/// may already have been cleaned up by a previous pass).
-///
-/// Called with the Mutex guard held (from `record_marker` and `open_with`).
+/// Age eviction runs first; capacity eviction then removes the oldest entries but
+/// never one younger than the floor (see [`MIN_RETENTION`]). Each marker file is
+/// removed before its in-memory entry, ignoring removal errors. Called under the lock.
 fn evict_locked(
     map: &mut HashMap<String, i64>,
     dir: &Path,

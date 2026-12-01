@@ -66,21 +66,9 @@ pub const HANDLERS_INSTALLED_MSG: &str = "signal handlers installed; graceful sh
 /// Installs the SIGTERM/SIGINT handlers and spawns a background task that
 /// triggers `shutdown` when one arrives.
 ///
-/// **Registration happens synchronously, before the task is spawned.** This is
-/// not a stylistic choice: `tokio::signal::unix::signal` is what replaces a
-/// signal's default disposition, and until it has been called SIGTERM *kills*
-/// the process rather than draining it. Registering inside the spawned task —
-/// as this did originally — left a window between process start and the
-/// scheduler first polling that task in which a SIGTERM aborted the daemon
-/// outright, skipping the ADR-0004 drain entirely.
-///
-/// The window is small and needs an early signal to hit — a fast
-/// `systemctl restart`, or an orchestrator stopping a pod that has only just
-/// started. It is also exactly the kind of thing that shows up as an
-/// unreproducible "the daemon sometimes dies hard on restart", so it is closed
-/// here rather than documented.
-///
-/// Must be called from within a Tokio runtime (`signal` requires one).
+/// Registration happens synchronously, before the task is spawned: until
+/// `tokio::signal::unix::signal` replaces the default disposition, SIGTERM kills
+/// the process instead of draining it (DI-14). Requires a Tokio runtime.
 pub fn spawn_signal_listener(shutdown: Shutdown) {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -277,30 +265,19 @@ pub struct DrainSummary {
     /// period.
     pub drained: usize,
     /// Number of registry entries the drain ATTEMPTED to cancel at grace
-    /// expiry (`CancelRegistry::cancel_all`'s return value) — NOT a count of
-    /// children confirmed killed. Per the ADR-0013 honest-race contract, a
-    /// Task finishing in the same instant makes its `send(())` a no-op, so
-    /// `killed` is an upper bound on force-terminated Tasks. Log-only; no
-    /// correctness dependence on this number.
+    /// expiry (`CancelRegistry::cancel_all`'s return value): an upper bound on
+    /// force-terminated Tasks under the honest race (ADR-0013), log-only.
     pub killed: usize,
 }
 
 /// Drains in-flight Tasks: waits up to `grace` for all of them to finish
 /// naturally, then force-cancels whatever remains.
 ///
-/// Phase 1 — natural completion: if every in-flight Task finishes (including
-/// its `tx.send(TaskResult)`) within `grace`, returns immediately with
-/// `killed: 0`.
-///
-/// Phase 2 — grace expired: cancels every entry still held in `registry`
-/// (reusing the vetted `CancelRegistry::cancel_all` honest-race path, which
-/// fires each in-flight executor's `recv_cancel` -> `kill_group_graceful` ->
-/// `OUTCOME_CANCELLED`), then waits up to `KILL_FLUSH_BUDGET` for those kills
-/// to land and their results to flush.
-///
-/// Intentionally free of tunnel/tx/log types so it is unit-testable in
-/// isolation; the tunnel wiring and the single shutdown log line live in
-/// `run_tunnel`.
+/// If every in-flight Task finishes (result sent included) within `grace`, returns
+/// with `killed: 0`. Otherwise cancels every entry in `registry` through
+/// `CancelRegistry::cancel_all` (each executor then ends `OUTCOME_CANCELLED`) and
+/// waits up to `KILL_FLUSH_BUDGET` for the results to flush. Free of tunnel types
+/// so it is unit-testable; the wiring lives in `run_tunnel`.
 pub async fn drain(
     inflight: &Inflight,
     registry: &CancelRegistry,

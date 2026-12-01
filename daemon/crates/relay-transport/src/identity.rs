@@ -262,12 +262,9 @@ pub(crate) fn cert_pubkey_matches_key(cert_pem: &str, key_pem: &str) -> Result<(
 /// Checks whether a valid persisted identity exists in `dir`.
 ///
 /// Returns `Some(Identity)` only if all four files (`key.pem`, `cert.pem`,
-/// `ca_bundle.pem`, `node_id`) exist and both the cert and key parse
-/// successfully via `rustls_pki_types`. "Valid" means present-and-well-formed;
-/// expiry checking is a separate deferred item (v0.0.2 cert rotation).
-///
-/// Returns `Err` if the cert's public key does not correspond to the private key,
-/// converting a torn-write lockout into a diagnosable error (FIX A, FIND-1).
+/// `ca_bundle.pem`, `node_id`) exist and the cert and key parse. "Valid" means
+/// present and well-formed, not unexpired. Returns `Err` if the cert's public key
+/// does not match the private key, so a torn write is diagnosable.
 pub fn load_identity(dir: &Path) -> Result<Option<Identity>> {
     let key_path = dir.join("key.pem");
     let cert_path = dir.join("cert.pem");
@@ -304,8 +301,8 @@ pub fn load_identity(dir: &Path) -> Result<Option<Identity>> {
         return Ok(None);
     }
 
-    // FIX A (FIND-1): Verify the cert's SPKI corresponds to the private key.
-    // A crash between the individual key.pem/cert.pem atomic renames leaves
+    // Verify the cert's SPKI corresponds to the private key. A crash between the
+    // individual key.pem/cert.pem atomic renames leaves
     // new-key+old-cert (or old-key+new-cert) on disk; rather than silently
     // presenting a broken identity to TLS, return a clear error here.
     cert_pubkey_matches_key(&cert_pem, &key_pem)?;
@@ -527,14 +524,10 @@ fn lock_state_dir(dir: &Path) -> Result<Option<File>, IdentityError> {
 }
 
 /// Creates `dir` with any missing parents, takes an exclusive lock on it, and
-/// proves it writable. Records which directories it created and which enrollment
-/// files were already there, after the lock, so what it records is what no other
-/// `join` can be changing. A second `join` against the directory is refused while
-/// the lock is held, and never removes a directory the join holding it uses. A
-/// failure removes what this call created before it returns, and an error that
-/// cannot be undone carries the directories left behind.
-///
-/// Only `relay-daemon join` calls this, immediately before it enrolls.
+/// proves it writable, then records what it created and which enrollment files
+/// already existed. A second `join` is refused while the lock is held. A failure
+/// removes what this call created; an error that cannot be undone carries the
+/// directories left behind. Only `relay-daemon join` calls this, before enrolling.
 pub fn prepare_state_dir(dir: &Path) -> Result<PreparedStateDir, PrepareError> {
     let mut attempts = 0;
     let (created, lock) = loop {
@@ -640,17 +633,11 @@ impl PreparedStateDir {
     /// Puts the directory back as [`prepare_state_dir`] found it, and returns what
     /// it could not put back; the vector is empty when the directory is as found.
     ///
-    /// It removes the enrollment files that were absent before, restores a
-    /// `relay_addr` that existed before byte for byte, and removes the directories
-    /// `prepare_state_dir` created, innermost first, each only if empty. It never
-    /// touches any other file that existed before. A stale `.tmp` that existed
-    /// before can still be discarded by `write_atomic` during the enrollment
-    /// itself: it is a crash leftover that function already treats as disposable.
-    ///
-    /// The lock is released only after the rollback, when `self` drops.
-    ///
-    /// It is not called from `persist_identity`: renewal shares that function, and
-    /// a rollback there would delete a live identity.
+    /// It removes enrollment files that were absent, restores a prior `relay_addr`
+    /// byte for byte, and removes created directories innermost first, each only if
+    /// empty; no other pre-existing file is touched. The lock is released when
+    /// `self` drops. Not called from `persist_identity`: renewal shares that
+    /// function, and a rollback there would delete a live identity.
     pub fn roll_back(self) -> Vec<PathBuf> {
         let mut left = Vec::new();
         for name in ENROLLMENT_PATHS {
@@ -689,35 +676,13 @@ fn fsync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `content` to `dir/name` atomically **and durably** with the given
-/// Unix permission mode.
+/// Writes `content` to `dir/name` atomically and durably: a `.tmp` sibling created
+/// `O_CREAT|O_EXCL` with `mode`, fsynced before the rename (so a crash never leaves
+/// a durable name over unwritten bytes); the caller fsyncs the directory.
 ///
-/// Creates a `.tmp` sibling (removing any stale leftover from a previous crashed
-/// run first) with `O_CREAT|O_EXCL`, writes content, **fsyncs the file**, then
-/// renames into place. The mode is applied at creation so the file is never
-/// briefly visible with wrong permissions.
-///
-/// `mode` is a **ceiling, deliberately left umask-masked.** `OpenOptions::mode`
-/// is masked by the process umask, so a stricter umask lands a stricter file —
-/// the safe direction for all four identity files, and left alone on purpose.
-/// Do **not** add a umask-proof `set_permissions` call after it. That is the
-/// flat prohibition of ADR-0036: `chmod` is not umask-masked, so it overrides
-/// the operator on their own Node, and node code never does that — not even
-/// where the declared mode is tight enough that forcing it could only tighten.
-/// Here the looser direction is immediate anyway: forcing
-/// `0644` would hand an operator running `umask 077` a world-readable
-/// `cert.pem`. The tests assert the direction (no bit beyond the declared mode,
-/// and the security-relevant bits clear), never exact equality; asserting
-/// equality is what would make the suite umask-dependent and push its "fix"
-/// in the loosening direction.
-///
-/// The fsync before the rename is the load-bearing part for durability: without
-/// it, on a crash the filesystem may make the rename durable while the file's
-/// *contents* are still only in the page cache — the classic "zero-length file
-/// after power loss" trap. fsyncing first guarantees that if the renamed name
-/// is visible after a crash, its bytes are on disk too. The caller
-/// (persist_identity) then fsyncs the directory to make the rename itself
-/// durable.
+/// `mode` is a ceiling, deliberately umask-masked: never add a `set_permissions`
+/// after it (ADR-0036). Tests assert no bit beyond the declared mode, never
+/// equality, which would make the suite umask-dependent.
 fn write_atomic(dir: &Path, name: &str, content: &[u8], mode: u32) -> Result<()> {
     let tmp_path = dir.join(format!("{}.tmp", name));
     let final_path = dir.join(name);
@@ -732,7 +697,7 @@ fn write_atomic(dir: &Path, name: &str, content: &[u8], mode: u32) -> Result<()>
             .mode(mode)
             .open(&tmp_path)?;
         f.write_all(content)?;
-        // Flush contents to disk BEFORE the rename, not after — see the doc
+        // Flush contents to disk before the rename, not after — see the doc
         // comment. sync_all is fsync(2): data + inode metadata.
         f.sync_all()?;
     }
@@ -741,16 +706,12 @@ fn write_atomic(dir: &Path, name: &str, content: &[u8], mode: u32) -> Result<()>
     Ok(())
 }
 
-/// Builds a CA-pinned gRPC channel to the Relay. `ca_pem` is the sole trust
-/// root (no system roots — tonic `tls-ring` feature only, ADR-0005 invariant 6).
-/// When `client_identity` is `Some`, the channel presents a client cert (mTLS
-/// Tunnel/renew path); when `None`, it is the certless enrollment bootstrap
-/// path (ADR-0006 §2). `connect()` is eager so a wrong-CA Relay is refused at
-/// handshake, not on first RPC. Fails closed on any non-`https://` endpoint.
-/// Every channel pings the Relay with HTTP/2 keepalive, idle or not
-/// ([`crate::tunnel::KEEPALIVE_INTERVAL`]).
-/// The server name is `domain` when set, else the endpoint's host (an IPv6
-/// literal without brackets, verified against an IP SAN).
+/// Builds a CA-pinned gRPC channel to the Relay: `ca_pem` is the sole trust root
+/// (ADR-0005, invariant 6), `connect()` is eager, and a non-`https://` endpoint
+/// fails closed. `client_identity` is `Some` for mTLS and `None` for the certless
+/// enrollment bootstrap (ADR-0006). Every channel sends HTTP/2 keepalives
+/// ([`crate::tunnel::KEEPALIVE_INTERVAL`]). The server name is `domain` when set,
+/// else the endpoint's host (an IPv6 literal without brackets, for an IP SAN).
 pub(crate) async fn build_channel(
     endpoint: String,
     domain: Option<String>,
@@ -788,21 +749,10 @@ pub(crate) async fn build_channel(
 /// `dedup.rs` — the one Rust shape for this check, so a third is not invented
 /// (ADR-0036; its Go counterpart is `assertModeWithin` in `relay/internal/ca`).
 ///
-/// Every declared mode in node code is a **ceiling**, not an exact value (see
-/// `write_atomic`), so these check the two properties that are
-/// actually load-bearing: no bit set beyond the declared mode (a regression
-/// that *widens* a file — a forced `set_permissions`, a dropped `.mode()`, a
-/// looser constant — fails under every umask), and the security-relevant bits
-/// clear outright.
-///
-/// The second check is not redundant with the first: the declared ceiling is
-/// passed in by the caller, so it survives being edited. The forbidden-bit
-/// floor is what still fails if someone widens `persist_identity` *and* raises
-/// the ceiling here to match.
-///
-/// Callers pass the ceiling as a **literal, never the production constant**:
-/// derived from the constant it rises in lockstep with any edit to it, and the
-/// check can then never fail on a widened one (ADR-0036).
+/// Every declared mode is a ceiling (see `write_atomic`), so these check no bit
+/// beyond it, plus a forbidden-bit floor that still fails if a widening edit also
+/// raises the ceiling. Callers pass the ceiling as a literal, never the production
+/// constant, or it would rise in lockstep with a widened one (ADR-0036).
 #[cfg(any(test, feature = "test-util"))]
 pub mod mode_assert {
     use std::os::unix::fs::MetadataExt;

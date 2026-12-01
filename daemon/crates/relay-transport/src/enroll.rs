@@ -334,13 +334,10 @@ fn check_ca_bundle(ca_bundle_pem: &str, pinned: &[u8]) -> Result<()> {
 
 /// Orchestrates enrollment, separated from the RPC for testability.
 ///
-/// If a valid identity is already persisted in `state_dir`, returns it immediately
-/// without generating a CSR or contacting the Relay. Otherwise: generates a
-/// keypair + CSR, calls `enroller(csr_pem)`, persists the returned identity.
-///
-/// The only await is `enroller`, and persistence is synchronous after it, so
-/// dropping this future (a timeout, an interrupt) persists nothing: `relay-daemon
-/// join` relies on that.
+/// Returns an identity already persisted in `state_dir`; otherwise generates a
+/// keypair + CSR, calls `enroller(csr_pem)` and persists the result. The only await
+/// is `enroller`, so dropping this future persists nothing: `relay-daemon join`
+/// relies on that.
 async fn ensure_enrolled_with<F, Fut>(
     state_dir: &Path,
     relay_addr: &str,

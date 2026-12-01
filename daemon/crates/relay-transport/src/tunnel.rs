@@ -1,4 +1,4 @@
-//! mTLS Tunnel connection. Isolated so subsequent milestones can build on it.
+//! mTLS Tunnel connection.
 
 use std::time::Duration;
 
@@ -12,13 +12,10 @@ type Result<T, E = crate::identity::IdentityError> = std::result::Result<T, E>;
 
 /// Establishes a mutual-TLS channel to the Relay's Tunnel service.
 ///
-/// The Relay's server certificate is verified against `id.ca_bundle_pem` — the
-/// sole trust root. No system roots are consulted (tonic's `tls-ring` feature only,
-/// not `tls-native-roots`/`tls-webpki-roots`), so a wrong-CA Relay is refused at the
-/// TLS handshake. `connect()` is eager (not lazy): a mismatched server cert
-/// fails immediately, not on the first RPC.
-///
-/// Fails closed on any non-`https://` endpoint (ADR-0005, invariant 6).
+/// `id.ca_bundle_pem` is the sole trust root: no system roots are consulted (only
+/// tonic's `tls-ring` feature), so a wrong-CA Relay is refused at the handshake,
+/// and `connect()` is eager so it fails at once. Fails closed on any non-`https://`
+/// endpoint (ADR-0005, invariant 6).
 pub async fn connect_mtls(
     endpoint: String,
     domain: Option<String>,
@@ -153,7 +150,7 @@ fn error_chain_lower(err: &dyn std::error::Error) -> String {
 }
 
 /// Pure classifier over an already-lowercased error chain string — the
-/// unit-test seam. TLS tokens are checked FIRST since some (e.g. "expired")
+/// unit-test seam. TLS tokens are checked first since some (e.g. "expired")
 /// could otherwise be mistaken for other categories.
 pub(crate) fn classify_chain(chain: &str) -> ConnectFailure {
     const TLS_TOKENS: &[&str] = &[

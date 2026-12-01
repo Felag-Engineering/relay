@@ -1,74 +1,26 @@
 //! Build identity for the relay-daemon binary (ADR-0014).
 //!
-//! # Why this module exists
+//! `Hello.daemon_version` is the sole input to the Relay's minimum-daemon-version
+//! gate, the Relay's only lever over upgrades (invariant 14). The Relay orders it
+//! with `golang.org/x/mod/semver` (`relay/internal/registry/version.go`), so it must
+//! be valid semver and ordered as an operator expects.
 //!
-//! `Hello.daemon_version` is not decoration: it is the sole input to the
-//! Relay's minimum-daemon-version dispatch gate — the *only* lever the Relay
-//! has over daemon upgrades, since the daemon never self-upgrades and the
-//! Relay never pushes binaries (ADR-0014, invariant 14). The Relay validates
-//! and orders that string with `golang.org/x/mod/semver`
-//! (`relay/internal/registry/version.go`), so whatever this module returns
-//! must be (a) a valid semver version and (b) ordered the way an operator
-//! expects.
+//! The semantic version is `Cargo.toml`'s; git supplies identity, never ordering.
+//! Only a clean build of the exact `v<version>` tag reports the bare version; every
+//! other build reports the numeric core with a `-0.dev` prerelease, which sorts
+//! below the release it precedes, prerelease targets included (the fail-closed
+//! direction). Any further identifiers must stay after `0.dev`. Dirtiness is never
+//! build metadata alone, which semver ignores. The scheme and the alternatives it
+//! rules out are in `docs/operations/version-stamping.md`, pinned against the real
+//! comparator by `relay/internal/registry/daemon_version_contract_test.go`.
 //!
-//! # The scheme
-//!
-//! The **semantic** version is `Cargo.toml`'s `version` — the release this
-//! working tree is developing toward, possibly itself a prerelease
-//! (`0.1.0-beta`). Git supplies *identity* (commit, dirtiness), never
-//! ordering. Dev builds report the target's **numeric core** (`X.Y.Z`, any
-//! prerelease suffix dropped) with the `-0.dev` prerelease marker:
-//!
-//! | build | reported version |
-//! |---|---|
-//! | HEAD is the clean, exact `v<Cargo.toml version>` tag | `0.0.9` (or `0.1.0-beta`, exactly the target) |
-//! | any other stamped build (untagged, post-tag, or dirty tree) | `0.0.9-0.dev+g<sha>[.dirty]` |
-//! | unstamped (`cargo build` with no `RELAY_BUILD_*` env) | `0.0.9-0.dev` |
-//!
-//! `-0.dev` is a semver **prerelease** whose *first identifier is numeric*,
-//! and semver orders every numeric identifier below every alphanumeric one —
-//! so a dev build sorts strictly *below* the release it precedes even when
-//! that release is itself a prerelease: `0.0.9-0.dev < 0.0.9` and
-//! `0.1.0-0.dev < 0.1.0-beta < 0.1.0`. That is the truthful ordering: a build
-//! of the 0.0.9 line that is not the 0.0.9 tag is not yet 0.0.9, and a Relay
-//! configured with `min-daemon-version = 0.0.9` correctly refuses to dispatch
-//! to it (fail-closed direction). Any further identifiers must stay *after*
-//! `0.dev` so the leading numeric identifier keeps deciding the order.
-//!
-//! The original scheme appended `-dev` to the full target and
-//! was fail-**open** for prerelease targets: `0.1.0-beta-dev` is a single
-//! identifier lexically *greater* than `beta`, so an unreleased dev build
-//! reported as newer than `0.1.0-beta` and passed a `min-daemon-version =
-//! 0.1.0-beta` gate. The numeric marker replaced it — one
-//! rule for plain and prerelease targets alike, verified by executing the
-//! Relay's real comparator (`golang.org/x/mod/semver`) in
-//! `relay/internal/registry/daemon_version_contract_test.go`.
-//!
-//! Two further semver behaviours drove this and rule out the obvious
-//! alternative:
-//!
-//! 1. **A prerelease sorts below its release.** `git describe` after tag
-//!    `v0.0.9` yields `0.0.9-14-gabc1234` — a *prerelease of 0.0.9* — so a
-//!    build made 14 commits **after** the release would report as *older*
-//!    than that release. Deriving from the last tag is therefore backwards;
-//!    deriving from the version being developed toward is not.
-//! 2. **Build metadata is ignored when comparing.** `0.0.9+dirty` compares
-//!    exactly equal to `0.0.9`, so dirtiness must never be expressed as
-//!    metadata alone. Here a dirty tree forces the `-0.dev` prerelease, which
-//!    *is* comparable; the `+g<sha>[.dirty]` suffix carries only identity —
-//!    fleet-visible in the registry, deliberately invisible to the gate.
-//!
-//! The stamp is produced by `scripts/build-version.sh` and passed in by the
-//! `Makefile`; `build.rs` re-exports it as a tracked `rustc-env` so a changed
-//! stamp actually recompiles the crate. Nothing here shells out at runtime.
+//! `build.rs` forwards the stamp from `scripts/build-version.sh` as a tracked
+//! `rustc-env`; nothing here shells out at runtime.
 
 /// Version reported when the build was not stamped — a plain `cargo build`
-/// with no `RELAY_BUILD_VERSION` in the environment. The `-0.dev` prerelease
-/// of the `Cargo.toml` version's numeric core, so an unstamped developer
-/// build is honestly ordered below the release it is heading for — including
-/// below a prerelease target (`0.1.0-0.dev < 0.1.0-beta`). Built from the
-/// MAJOR/MINOR/PATCH env pieces, not `CARGO_PKG_VERSION`, precisely so a
-/// prerelease suffix on the target is dropped at compile time.
+/// with no `RELAY_BUILD_VERSION` in the environment: the `-0.dev` prerelease of
+/// the numeric core, so it orders below its target (`0.1.0-0.dev < 0.1.0-beta`).
+/// Built from the MAJOR/MINOR/PATCH pieces so a prerelease suffix is dropped.
 const DEV_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION_MAJOR"),
     ".",

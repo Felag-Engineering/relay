@@ -1,25 +1,15 @@
 //! Daemon Policy engine — last line of defense (ADR-0002).
 //!
-//! Implements the **per-Node Policy** that decides what may run on this Node:
+//! The per-Node Policy that decides what may run on this Node: locally-rooted and
+//! remotely-immutable (invariant 2: the Relay may query it, never modify it),
+//! deny-by-default and deny-beats-allow with argument-level granularity
+//! (invariant 3).
 //!
-//! - **Locally-rooted**: loaded from a root-owned local file; no network path.
-//! - **Remotely-immutable**: the Relay may query the Policy (v0.0.4) but may
-//!   **never** modify it over the wire. Only humans / config management may edit
-//!   the Policy file on the Node.
-//! - **Deny-by-default**: any Operation or Raw Exec not covered by an allow rule
-//!   is denied without requiring an explicit deny entry.
-//! - **Deny-beats-allow**: a matching deny rule always overrides an allow rule.
-//! - **Argument-level granularity**: allow and deny rules constrain individual
-//!   argument positions, not just the operation name.
-//! - **Raw Exec regex-gated** (ADR-0001): Raw Exec commands are only permitted
-//!   when an allow regex matches the joined `argv.join(" ")` **in full** — the
-//!   daemon enforces the whole-command match itself (ADR-0019, amended
-//!   2026-09-16) — and no deny regex matches the joined command, any raw argv
-//!   element, or any canonical element (the joined command re-split on
-//!   whitespace — ADR-0019); the Deny reason names which form matched. Every
-//!   argv element must be free of whitespace, and `argv[0]` must be
-//!   non-empty: any offending element is refused before the allow pass runs
-//!   (ADR-0019, amended 2026-09-16).
+//! Raw Exec is regex-gated (ADR-0001, ADR-0019): it runs only when an allow regex
+//! matches the whole of `argv.join(" ")`, enforced by the daemon itself, and no
+//! deny regex matches the joined command, any raw argv element, or any canonical
+//! element (the joined command re-split on whitespace). An argv element holding
+//! whitespace, or an empty `argv[0]`, is refused before the allow pass.
 //!
 //! Every verdict comes from one function, [`Policy::decide`], over a typed
 //! [`Request`]; it returns an [`Explained`] naming the pass and rule that
@@ -43,8 +33,7 @@ use crate::hardened_open::{open_hardened, HardenedRejection};
 use crate::model::{compile_allow_args, compile_deny_args, CompiledAllow, CompiledDeny, DenyScope};
 use crate::natives as operations;
 
-// Crate-private aliases so the `crate::x::...` paths in the moved files resolve
-// unchanged.
+// Crate-private aliases for the module paths the engine uses.
 use crate as policy;
 pub(crate) use relay_log as log_field;
 pub(crate) use relay_proto as gen;

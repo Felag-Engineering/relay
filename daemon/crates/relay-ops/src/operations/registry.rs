@@ -1,31 +1,15 @@
 //! The single Operation-vocabulary registry: `name → (handler, arg-shape,
 //! risk class)` (ADR-0001, ADR-0012, ADR-0015).
 //!
-//! [`REGISTRY`] is the one table every consumer of the vocabulary reads:
+//! [`REGISTRY`] is the one table dispatch, arg mapping, risk class and vocabulary
+//! discovery all read, so Policy evaluation and execution share one named-args →
+//! positional mapping (ADR-0011) and an Operation is a registration, never a
+//! per-name match arm.
 //!
-//! - **dispatch** (`dispatch.rs`) resolves an inbound `Operation` to its
-//!   [`OpRegistration`] and invokes its `handler` — no per-name match arms;
-//! - **arg mapping** ([`OpRegistration::positional_args`]) derives the
-//!   named-args → positional mapping from the entry's declared arg-shape,
-//!   feeding both Policy evaluation and execution (ADR-0011: one mapping,
-//!   no drift between "would allow" and "actually allows");
-//! - **risk class** ([`super::risk_class`]) is a registry lookup (ADR-0012);
-//! - **vocabulary discovery** ([`super::schema::schemas`], the ADR-0015
-//!   golden-schema source) derives from the same entries, in the same
-//!   canonical order.
-//!
-//! Adding an Operation is therefore a *registration* — one [`OpRegistration`]
-//! appended here (plus its arg-shape in `schema.rs` and, for charset-validated
-//! args, the ADR-0015 proof-test binding) — with no dispatch edits. This is
-//! the prerequisite seam for the v0.2.0 template tier, which registers
-//! Template Operations instead of growing match arms.
-//!
-//! **Raw Exec** ([`RAW_EXEC`]) resolves through the same entry type and the
-//! same handler-invocation seam, but is deliberately **not** in the by-name
-//! table: it is reachable only from the `TaskRequest`/`PolicyQuery` protocol
-//! oneof arm, never as an `Operation` name. A wire `Operation` literally named
-//! `"raw_exec"` therefore stays an *unknown name* — deny-by-default — exactly
-//! as before this registry existed (the restrictive option).
+//! Raw Exec ([`RAW_EXEC`]) shares the entry type but is deliberately not in the
+//! by-name table: it is reachable only from the `TaskRequest`/`PolicyQuery` oneof
+//! arm, so a wire `Operation` named `"raw_exec"` stays an unknown name, denied by
+//! default.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -50,15 +34,14 @@ use crate::policy_wire::policy_rule_ref;
 
 /// The boxed future an Operation handler (or [`Runner`]) returns.
 ///
-/// `Send` because the whole dispatch pipeline runs inside `tokio::spawn`
-/// (main.rs tunnel loop).
+/// `Send` because the whole dispatch pipeline runs inside `tokio::spawn`.
 pub type OpFuture<'a> = Pin<Box<dyn Future<Output = TaskResult> + Send + 'a>>;
 
 /// An Operation handler: a plain `fn` pointer (so the registry can be a
 /// `static` table) from an [`OpCtx`] to the Task's result.
 pub type Handler = for<'a> fn(OpCtx<'a>) -> OpFuture<'a>;
 
-/// Everything a handler may use, assembled by dispatch AFTER the Policy gate
+/// Everything a handler may use, assembled by dispatch after the Policy gate
 /// has allowed the action. Raw Exec does not use it: dispatch gates it and
 /// calls `run_raw_exec` with a permit.
 pub struct OpCtx<'a> {
@@ -131,45 +114,26 @@ pub struct OpRegistration {
 }
 
 // ---------------------------------------------------------------------------
-// The uniform resolution contract — `name → (handler, arg-shape, risk class)`
-// as a trait, so the vocabulary can hold BOTH the static Native Operations and
-// the runtime-loaded Template Operations behind one lookup (ADR-0021).
+// The uniform resolution contract, so Native and Template Operations resolve
+// behind one lookup (ADR-0021).
 // ---------------------------------------------------------------------------
 
-/// The behavior dispatch needs from a resolved vocabulary entry, independent of
-/// whether it is a Native Operation ([`OpRegistration`], a `'static` `fn`-pointer
-/// handler) or a Template Operation
-/// ([`crate::operations::template::TemplateOp`], a runtime value carrying a
-/// compiled shell template).
+/// The behavior dispatch needs from a resolved vocabulary entry, Native
+/// ([`OpRegistration`]) or Template ([`crate::operations::template::TemplateOp`]).
 ///
-/// Dispatch's Policy gate + handler invocation
-/// (the bin's `dispatch::gate_and_invoke`) is written once against
-/// `&dyn ResolvedOp`, so:
-///
-/// - **Policy parity is structural**: both kinds derive their positional args
-///   through [`ResolvedOp::positional_args`] and are gated by the same
-///   `policy.decide(..)` call — a Template Operation is denied,
-///   allowed, and argument-constrained exactly like a Native Operation
-///   (deny-by-default, deny-beats-allow), because the Policy engine is
-///   name-agnostic and there is only one gate.
-/// - **Adding a template is a registration, not a dispatch edit**: a new
-///   `TemplateOp` implements this trait and resolves through the same lookup —
-///   no per-name match arm (proven by the structural test in dispatch.rs).
-///
-/// `Send + Sync` because a resolved entry is borrowed across the `.await` inside
-/// `tokio::spawn` (the tunnel loop).
+/// Dispatch's single Policy gate is written against `&dyn ResolvedOp`, so a
+/// Template Operation is denied, allowed and argument-constrained exactly like a
+/// Native one (invariant 3). `Send + Sync` because an entry is borrowed across an
+/// `.await` inside `tokio::spawn`.
 pub trait ResolvedOp: Send + Sync {
     /// The wire/Policy name. Part of the resolved contract; consumed by the
     /// per-Node vocabulary discovery and classification.
     fn name(&self) -> &str;
-    /// ADR-0012 risk class — the third element of `name → (handler, arg-shape,
-    /// risk class)`. Consumed by the per-Node scheduler classification
-    /// (`scheduler::Scheduler::classify`) and by discovery; native dispatch
-    /// reads the concrete `OpRegistration::risk` field directly.
+    /// ADR-0012 risk class, for scheduler classification and discovery.
     fn risk(&self) -> RiskClass;
     /// The execution tier, named in the Node's Policy decision log.
     fn tier(&self) -> crate::policy::decision_log::Tier;
-    /// Named-args → positional vector, in the entry's declared order. MUST be
+    /// Named-args → positional vector, in the entry's declared order. Must be
     /// the exact vector Policy evaluates (ADR-0011: no drift between "would
     /// allow" and "actually allows").
     fn positional_args(&self, op: &Operation) -> Vec<String>;
@@ -184,7 +148,7 @@ pub trait ResolvedOp: Send + Sync {
     fn path_arg_positions(&self) -> Vec<usize> {
         Vec::new()
     }
-    /// Execute, AFTER the Policy gate has allowed the action. For a Native
+    /// Execute, after the Policy gate has allowed the action. For a Native
     /// Operation this is its `fn`-pointer handler; for a Template Operation it
     /// validates the values, resolves and re-checks each `path` slot's target
     /// (ADR-0018 layer 2), and runs the Template's fixed script with the
@@ -231,11 +195,8 @@ impl OpRegistration {
     /// engine expects, in this entry's declared arg order; a missing key maps
     /// to `""` (matched by a Policy `"*"` wildcard rule).
     ///
-    /// This is the **single definition** of the arg-map → positional mapping:
-    /// both the execution path (`dispatch::handle_operation`) and the query
-    /// path (`dispatch::evaluate_policy_query`) derive args through it, so a
-    /// PolicyQuery verdict can never diverge from what dispatch decides
-    /// (ADR-0011).
+    /// The single definition of this mapping for execution and `PolicyQuery`
+    /// alike, so a query verdict never diverges from dispatch (ADR-0011).
     pub fn positional_args(&self, op: &Operation) -> Vec<String> {
         self.args
             .iter()
@@ -248,9 +209,8 @@ impl OpRegistration {
 // The table
 // ---------------------------------------------------------------------------
 
-/// The v1 Operation vocabulary, in canonical order (the ADR-0015 golden-schema
-/// order). A reviewer can verify every name→(handler, arg-shape, risk class)
-/// mapping here in one place.
+/// The Native Operation vocabulary, in canonical order (the ADR-0015 golden-schema
+/// order).
 pub static REGISTRY: [OpRegistration; 4] = [
     OpRegistration {
         name: super::SYSTEM_FACTS,
@@ -278,13 +238,9 @@ pub static REGISTRY: [OpRegistration; 4] = [
     },
 ];
 
-/// The Raw Exec entry — same record type as the native Operations, but
-/// **never** part of the by-name table (see module doc): it is resolved only
-/// from the `TaskRequest` protocol oneof arm. Always `RiskClass::Mutate`
-/// (ADR-0012 — arbitrary commands take the strict lane by definition; pinned
-/// by test below). Its `handler` is an inert refusal: Raw Exec runs through
-/// dispatch's Policy gate plus `run_raw_exec(permit, ..)`, never through this
-/// entry.
+/// The Raw Exec entry, never in the by-name table (see module doc). Always
+/// `RiskClass::Mutate` (invariant 13). Its `handler` is an inert refusal: Raw
+/// Exec runs through dispatch's Policy gate plus `run_raw_exec(permit, ..)`.
 pub static RAW_EXEC: OpRegistration = OpRegistration {
     name: "raw_exec",
     risk: RiskClass::Mutate,
@@ -297,9 +253,7 @@ pub fn lookup(name: &str) -> Option<&'static OpRegistration> {
     lookup_in(&REGISTRY, name)
 }
 
-/// Looks up a name in an explicit entry slice — the seam the structural test
-/// (dispatch.rs) uses to prove a new Operation needs only a registration.
-/// Production callers go through [`lookup`], which binds [`REGISTRY`].
+/// Looks up a name in an explicit entry slice; production callers use [`lookup`].
 pub fn lookup_in<'r>(entries: &'r [OpRegistration], name: &str) -> Option<&'r OpRegistration> {
     entries.iter().find(|e| e.name == name)
 }
@@ -308,17 +262,11 @@ pub fn lookup_in<'r>(entries: &'r [OpRegistration], name: &str) -> Option<&'r Op
 // Handlers
 // ---------------------------------------------------------------------------
 
-// The data-only Natives (`system.facts`, `file.read`) spawn no process, but
-// their work is blocking syscalls — file reads, getifaddrs(3) — that a hung
-// mount can stall indefinitely. They run that work on the blocking pool behind
-// a small gate (`BlockingGate`), never on a tokio worker thread the tunnel and
-// heartbeat share, and bound it by the Task's remaining wall-clock budget
-// (`within_task_timeout`, ADR-0004). Cancel is irrelevant to them: there is no
-// process group to kill, and the receiver drops with the context. A Template's
-// `path`-slot resolution runs behind the same gate.
-//
-// Each handler is a thin binding of a `*_via` function to the production gate,
-// so a test can drive the real handler body through a gate it controls.
+// The data-only Natives spawn no process but make blocking syscalls a hung mount
+// can stall, so they run behind `BlockingGate`, off the tokio workers the tunnel
+// and heartbeat share, bounded by the Task's remaining budget
+// (`within_task_timeout`). Cancel does not apply: there is no process group.
+// Each handler binds a `*_via` function to the production gate for testing.
 
 fn system_facts_handler(ctx: OpCtx<'_>) -> OpFuture<'_> {
     system_facts_via(BlockingGate::data_only(), ctx)
@@ -392,29 +340,16 @@ fn file_read_via(gate: BlockingGate, ctx: OpCtx<'_>) -> OpFuture<'_> {
 
 /// Fixed upper bound on concurrent read Tasks per Node.
 ///
-/// Not configurable in this milestone (ADR-0004 amendment). A future ADR may
-/// expose this as a Policy field; for now this constant is the sole definition.
+/// Fixed, not configurable (ADR-0054).
 pub const READ_CONCURRENCY: usize = 4;
 
-/// How many data-only blocking calls may be in flight at once, stuck or not.
+/// How many data-only blocking calls may be in flight at once, stuck or not: a
+/// Task's timeout cannot interrupt a syscall on a hung NFS or FUSE mount, and
+/// unbounded stuck reads would fill tokio's blocking pool, queue every
+/// `spawn_blocking` (DNS on reconnect among them), and drop the Node off the fleet.
 ///
-/// A Task's timeout ends the Task but cannot interrupt a blocking syscall: a
-/// read on a hung NFS or FUSE mount keeps its blocking-pool thread until the
-/// kernel returns. Without a bound, repeating such a read would pin a new
-/// thread per Task until tokio's pool limit (512) is full, after which every
-/// `spawn_blocking` in the process queues — DNS resolution on reconnect among
-/// them — and the Node falls off the fleet.
-///
-/// Sized to [`READ_CONCURRENCY`]. Its callers are the two data-only Natives,
-/// both `read`-class, and a Template's `path`-slot resolution, which runs in
-/// whichever lane the Template's class takes. The read lane runs at most
-/// [`READ_CONCURRENCY`] Tasks and the mutate lane one, so on a healthy Node at
-/// most one caller waits here, and only for one open; a call's permit is
-/// released before its Task finishes. Stuck calls stay capped at this many
-/// whichever lane started them. It also restores the bound that held before
-/// this work moved off the async workers, when a stuck read kept its read-lane
-/// slot: at most four stuck calls, while the rest of the blocking pool stays
-/// free.
+/// Sized to [`READ_CONCURRENCY`], so a healthy Node has at most one caller waiting
+/// here, while stuck calls stay capped at this many whichever lane started them.
 pub(crate) const DATA_ONLY_BLOCKING_CAP: usize = READ_CONCURRENCY;
 
 static DATA_ONLY_BLOCKING: Semaphore = Semaphore::const_new(DATA_ONLY_BLOCKING_CAP);

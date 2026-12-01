@@ -1,35 +1,22 @@
-//! In-flight Task cancel registry — connects the inbound tunnel loop to a running
-//! execute call via a tokio oneshot channel (ADR-0013).
+//! In-flight Task cancel registry: a oneshot per running Task (ADR-0013).
 //!
 //! # Honest-race contract
 //!
-//! The sender is inserted into the registry **before** the Task is spawned.
-//! `cancel` delivers an explicit `send(())` — a dropped sender (deregister) resolves
-//! to `Err`, which `recv_cancel` in executor.rs maps to `std::future::pending()`,
-//! NEVER to cancel. Only `CancelRegistry::cancel` can trigger cancellation; dropping
-//! the registry or calling `deregister` cannot.
+//! The sender is inserted **before** the Task is spawned. Only
+//! `CancelRegistry::cancel` (an explicit `send(())`) triggers cancellation: a dropped
+//! sender resolves to `Err`, which `recv_cancel` in `executor.rs` maps to
+//! `std::future::pending()`, never to cancel.
 //!
-//! # Dedup interaction (ADR-0004)
-//!
-//! `CancelRegistry` is dedup-agnostic. Cancellation fires inside the dedup `run_once`
-//! closure, after the task_id marker is durably recorded. A cancelled id stays in the
-//! dedup store; a re-send is deduplicated (at-most-once).
+//! Cancellation fires inside the dedup `run_once` closure, after the task_id marker is
+//! durably recorded, so a cancelled id stays deduplicated (invariant 4).
 //!
 //! # Lifetime across reconnects
 //!
-//! A single registry is shared by `Arc` across every reconnect for the process's
-//! lifetime (it lives in the bin's `shutdown::ShutdownContext`), so a
-//! `TaskCancel` — or a shutdown-kill — for a Task that outlives the connection that
-//! started it still reaches that Task's executor. When it was recreated per-connection,
-//! such a cancel hit a fresh empty registry and was a silent no-op.
-//!
-//! Sharing the registry means the Relay's at-most-once **redelivery** of a still-in-flight
-//! `task_id` (a resend after a reconnect, before it has seen the result) now collides with
-//! the live entry. [`register`](CancelRegistry::register) is therefore **first-writer-wins**:
-//! it inserts only if the id is absent and returns `None` when a still-live prior lifecycle
-//! already owns the entry. The duplicate is left to the dedup store to make benign, and —
-//! because it does not own the entry — it must NOT deregister it (that would remove the live
-//! Task's cancel handle). Only the owning lifecycle deregisters.
+//! One registry lives for the process (in the bin's `shutdown::ShutdownContext`), so a
+//! `TaskCancel` or shutdown-kill reaches a Task that outlived its connection. A redelivery
+//! of a still-in-flight `task_id` therefore collides with the live entry:
+//! [`register`](CancelRegistry::register) is first-writer-wins, and the duplicate, owning
+//! no entry, must not deregister it. Only the owning lifecycle deregisters.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -54,16 +41,10 @@ impl CancelRegistry {
     /// Registers `task_id` as in-flight and returns the cancel receiver, or
     /// `None` if the id is already registered by a still-live lifecycle.
     ///
-    /// **First-writer-wins.** With a process-lifetime registry shared
-    /// across reconnects, the Relay's at-most-once redelivery of a still-in-flight
-    /// `task_id` reaches `register` while the original entry is still present. The
-    /// original owns the live cancel handle, so it must not be clobbered: on a
-    /// collision this inserts nothing and returns `None`. The caller spawns the
-    /// duplicate anyway (the dedup store makes it a benign no-op) but, holding no
-    /// registration, must NOT deregister — see `run_tunnel`.
-    ///
-    /// On success the receiver is passed into the spawned Task's `ExecRequest.cancel`,
-    /// and the sender stays in the registry until `cancel` or `deregister`.
+    /// First-writer-wins: a redelivered still-in-flight `task_id` must not clobber
+    /// the original's live cancel handle. The caller spawns the duplicate anyway (the
+    /// dedup store makes it a no-op) but, holding no registration, must not
+    /// deregister. On success the sender stays until `cancel` or `deregister`.
     pub fn register(&self, task_id: &str) -> Option<oneshot::Receiver<()>> {
         let mut map = self.0.lock().expect("CancelRegistry Mutex not poisoned");
         if map.contains_key(task_id) {
@@ -110,14 +91,8 @@ impl CancelRegistry {
     /// the registry. Used at graceful-shutdown grace expiry to force-terminate
     /// whatever is still in flight.
     ///
-    /// Returns the number of entries the registry held at the time of the
-    /// call — i.e. the number of cancels ATTEMPTED, not a count of children
-    /// confirmed killed. Per the honest-race contract, a Task that finishes
-    /// concurrently with this call may already have been deregistered (so it
-    /// is not counted) or may see its `send(())` land as a harmless no-op if
-    /// its own `recv_cancel` has already resolved by the time it's delivered
-    /// (ADR-0013) — either way, the returned count is an upper bound on
-    /// force-terminated Tasks, log-only, with no correctness dependence.
+    /// Returns the number of cancels attempted, not children confirmed killed: under
+    /// the honest race (ADR-0013) it is an upper bound, for logging only.
     pub fn cancel_all(&self) -> usize {
         let mut map = self.0.lock().expect("CancelRegistry Mutex not poisoned");
         let n = map.len();

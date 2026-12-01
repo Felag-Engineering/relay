@@ -2,23 +2,17 @@
 //! the shared io-error renderer.
 
 /// `setrlimit` bounds applied to every spawned child (`executor::execute`'s
-/// `pre_exec` hook). Daemon-local and wire-immutable: the Relay can never set
-/// or raise these over the wire (invariant 11 analog for the daemon;
-/// ADR-0002/0004) — they are a compile-time constant like the bin's
-/// `config::MAX_OUTPUT_BYTES` output cap, not env-derived. A Policy/env-tunable value is
-/// future work; the operator's runtime lever today is the systemd unit
+/// `pre_exec` hook). A compile-time constant the Relay can never set or raise over
+/// the wire (ADR-0002); the operator's runtime lever is the systemd unit
 /// (`TasksMax=`, an optional `MemoryMax=` drop-in).
 ///
-/// `None` leaves that resource unbounded (inherits the process's own limit);
-/// `Some(v)` sets `rlim_cur == rlim_max == v`, so the child is always bounded
-/// even when the inherited hard limit is unlimited (deny-closed: a setrlimit
-/// failure aborts the spawn rather than ever running a child with a
-/// weaker-than-configured limit — see `executor::apply_rlimits`).
+/// `None` inherits the process's own limit; `Some(v)` sets `rlim_cur == rlim_max ==
+/// v`. A setrlimit failure aborts the spawn, never running a weaker-bounded child.
 #[derive(Clone, Copy, Debug)]
 pub struct ResourceLimits {
     /// `RLIMIT_NPROC` — processes/threads per real UID.
     pub nproc: Option<u64>,
-    /// `RLIMIT_DATA` — brk + anonymous mmap (NOT `RLIMIT_AS`; file-backed mmap
+    /// `RLIMIT_DATA` — brk + anonymous mmap (not `RLIMIT_AS`; file-backed mmap
     /// is uncounted so package-manager mmap'd reads aren't capped by this).
     pub data_bytes: Option<u64>,
     /// `RLIMIT_NOFILE` — open file descriptors.

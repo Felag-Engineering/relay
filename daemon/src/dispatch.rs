@@ -6,7 +6,7 @@
 //! `TaskRequest` flows through.
 //!
 //! Ordering (matches the issue requirement):
-//! 1. `dedup.run_once` — check and record the task_id marker BEFORE running
+//! 1. `dedup.run_once` — check and record the task_id marker before running
 //!    the pipeline. A denied Task also consumes a dedup marker, so a retry
 //!    with the same task_id always returns the benign already-processed result
 //!    even if the first run was denied by Policy.
@@ -3988,7 +3988,7 @@ allowed_args = [["*"]]
 //
 // Regression seeds are tracked, not ignored (#259): commit
 // `daemon/proptest-regressions/` files with the fix; the full rule is in
-// `policy.rs`'s `mod proptests` header.
+// the header of `daemon/crates/relay-policy/src/proptests.rs`.
 //
 // This module is a sibling of `mod tests` above; it never edits it and
 // builds its own fixtures and its own self-cleaning temp-dir helper rather

@@ -266,13 +266,10 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// `RELAY_POLICY_PATH` — path to the Node's Policy TOML file.
     ///
-    /// Defaults to `/etc/relay-daemon/policy.toml` when the env var is absent.
-    /// The daemon loads the Policy at startup via `policy::load_policy`, which
-    /// also reads the Policy directory ([`Config::policy_dir`]). An unreadable
-    /// file, or an absent one with no fragment → warn and fall back to deny-all
-    /// (fail-closed for dispatch); an absent file beside fragments → warn and
-    /// compose the fragments alone (DI-20). A refused fragment or Policy
-    /// directory stops the daemon from starting.
+    /// Defaults to `/etc/relay-daemon/policy.toml`. An unreadable file, or an
+    /// absent one with no fragment, falls back to deny-all; an absent file beside
+    /// fragments composes the fragments alone (DI-20). A refused fragment or
+    /// Policy directory stops the daemon from starting.
     pub policy_path: PathBuf,
     /// The Policy directory: `policy.d` beside the Policy file (DI-36). It has
     /// no setting of its own, so it follows `RELAY_POLICY_PATH`.
@@ -284,7 +281,7 @@ pub struct Config {
     /// same root-owned local trust root (ADR-0002); the Relay can read the
     /// resulting vocabulary but never write it. An absent directory simply
     /// means "no templates installed"; anything else that goes wrong leaves the
-    /// Node with NO Template Operations (fail closed, `templates::TemplateSet`).
+    /// Node with no Template Operations (fail closed, `templates::TemplateSet`).
     pub template_dir: PathBuf,
     /// `RELAY_NODE_LABELS` as bare `(key, value)` pairs, followed by the
     /// daemon's default hostname, OS and architecture labels that
@@ -375,27 +372,19 @@ pub fn template_dir_from_env() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/etc/relay-daemon/templates.d"))
 }
 
-/// Per-stream output byte cap for stdout and stderr independently. Daemon-local
-/// and wire-immutable: the Relay can never raise it over the wire (invariant 11
-/// analog for the daemon; ADR-0004). Bytes past the cap are drained but discarded
-/// and `truncated` is set. Sane default; a Policy/env-tunable value is future work.
+/// Per-stream output byte cap for stdout and stderr independently, a constant the
+/// Relay can never raise over the wire. Bytes past the cap are drained but
+/// discarded and `truncated` is set.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024; // 1 MiB
 
 /// Builds the enrollment configuration `relay-daemon join` enrolls with, from the
 /// decoded join string, the state directory it resolved, and `setting`, which
-/// answers for the names in [`JOIN_SETTINGS`] only (an empty value is unset):
-///
-/// - the Node-plane address persisted for the Tunnel is `RELAY_ADDRESS`, else the
-///   join string's, normalized to `https://`;
-/// - `RELAY_ENROLL_ADDRESS` overrides only the enrollment dial target. The CA
-///   pin applies to whichever endpoint is dialled;
-/// - `RELAY_SERVER_NAME` and `RELAY_NODE_LABELS` are the SNI name and the labels,
-///   with the default labels added and the set checked against the Relay's limits
-///   ([`checked_node_labels`]); an entry over them is refused.
-///
-/// It reads no other setting: no CA bundle path and no bare token (EN-30), and
-/// no argv. Alongside the configuration it returns the keys of any default
-/// label left out for being ill-formed, for the caller to report.
+/// answers for the names in [`JOIN_SETTINGS`] only (an empty value is unset).
+/// `RELAY_ADDRESS` (else the join string's) is the Tunnel address;
+/// `RELAY_ENROLL_ADDRESS` overrides only the enrollment dial target, and the CA pin
+/// applies to whichever is dialled; labels are checked by [`checked_node_labels`].
+/// It reads no other setting, no CA bundle path, no bare token (EN-30) and no argv.
+/// It also returns the keys of default labels dropped as ill-formed.
 pub fn join_enroll_config(
     join: JoinString,
     state_dir: PathBuf,

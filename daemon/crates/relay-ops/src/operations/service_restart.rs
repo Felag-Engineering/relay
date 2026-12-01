@@ -21,20 +21,11 @@ use crate::not_executed::not_executed;
 
 /// Validates that `unit` is a safe systemd unit name.
 ///
-/// Three layers of protection (belt-and-suspenders; argv already prevents shell
-/// injection, but these close remaining argv-level injection vectors):
+/// Non-empty, no leading `-` (argv does not prevent option injection), and only
+/// `[A-Za-z0-9@._-]`: no whitespace, `/`, control bytes or shell metacharacters.
 ///
-/// 1. Rejects empty strings — systemctl would treat `""` as a malformed unit.
-/// 2. Rejects a leading `-` — names like `--version`/`-h` are options to
-///    systemctl itself; argv does not prevent option injection.
-/// 3. Rejects any character outside `[A-Za-z0-9@._-]` — this allowlist
-///    excludes whitespace, `/`, NUL/control chars, and every shell
-///    metacharacter. It also matches the Policy fixture charset so any name
-///    that validates here is one Policy can also express.
-///
-/// `pub`: called by `operations::schema`'s exhaustive byte-space proof test
-/// and by the bin's dispatch tests; the proof test binds the schema's independently-declared
-/// charset to this real validator (ADR-0015) without rewriting it.
+/// `pub` so `operations::schema`'s byte-space proof binds the schema's charset to
+/// this validator (ADR-0015).
 pub fn validate_unit_name(unit: &str) -> Result<(), super::OperationError> {
     if unit.is_empty() {
         return Err(super::OperationError::InvalidUnitName(unit.to_string()));
@@ -53,8 +44,7 @@ pub fn validate_unit_name(unit: &str) -> Result<(), super::OperationError> {
 
 /// Validates `unit` and returns the exact argv for `systemctl restart <unit>`.
 ///
-/// This is the **primary test seam** — tested directly and never executes.
-/// Returns `Err(InvalidUnitName)` if the name fails validation.
+/// Pure and never executes. Returns `Err(InvalidUnitName)` if validation fails.
 pub fn restart_argv(unit: &str) -> Result<Vec<String>, super::OperationError> {
     validate_unit_name(unit)?;
     Ok(vec!["systemctl".into(), "restart".into(), unit.into()])
@@ -62,13 +52,9 @@ pub fn restart_argv(unit: &str) -> Result<Vec<String>, super::OperationError> {
 
 /// Validates `unit`, builds the argv, and delegates execution to `run`.
 ///
-/// `run` is an injected closure so the async path is testable without touching
-/// real services: tests pass a fake closure that records the argv and returns a
-/// canned [`TaskResult`]; production callers pass `executor::execute`.
-///
-/// `cancel` is threaded into the [`ExecRequest`] so the executor can kill the
-/// process group on an in-flight cancel signal (ADR-0013). If the unit name is
-/// invalid, `cancel` is dropped (no process spawned) and `run` is **never called**.
+/// Production passes `executor::execute` as `run`; tests inject a fake. An invalid
+/// unit name returns `OUTCOME_FAILURE` without calling `run`. `cancel` is threaded
+/// into the [`ExecRequest`] (ADR-0013).
 pub async fn service_restart<F, Fut>(
     task_id: String,
     unit: &str,
