@@ -1327,7 +1327,7 @@ mod tests {
 /// manual `NoDebug` impl below conflicts (E0119) with the blanket impl the
 /// instant `Identity` gains a `Debug` impl, turning a silent secret-leak
 /// regression into a build failure. Pins the ADR-0006 "never logged"
-/// guarantee at the type level (issue #222).
+/// guarantee at the type level.
 #[cfg(test)]
 mod no_debug_guard {
     use super::Identity;

@@ -1992,7 +1992,7 @@ args = [[\"nginx\"]]
 }
 
 // ---------------------------------------------------------------------------
-// `policy explain` (#898): which pass and rule decided, through the same
+// `policy explain`: which pass and rule decided, through the same
 // `decide_query` call `--would-allow` makes.
 // ---------------------------------------------------------------------------
 

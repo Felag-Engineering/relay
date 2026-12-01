@@ -86,15 +86,11 @@ fn load_enrolled() -> Result<(Config, crate::identity::Identity), Box<dyn std::e
 
 /// The Policy the daemon runs with, from the result of loading it.
 ///
-/// A refusal (a symlinked, non-regular or insecure fragment, or an insecure
-/// Policy directory) is returned as an error, so `main` exits non-zero and
-/// systemd shows the unit failed (DI-36). Any other failure falls back to a
-/// deny-all Policy with a warning: a daemon with no usable Policy denies every
-/// Task, the most restrictive safe default. An unreadable Policy file, or a
-/// missing one with no fragment beside it, always ends this way (DI-20); the
-/// logged error names what failed, an unknown Policy key included. A refused or
-/// deny-all fragment or directory outcome is logged once, here; the loader logs
-/// a Policy-file refusal itself.
+/// A refused fragment or Policy directory is an error, so `main` exits non-zero
+/// (DI-36). Any other failure, including an unreadable Policy file or a missing
+/// one with no fragment (DI-20), falls back to deny-all with a warning naming what
+/// failed. Fragment and directory outcomes are logged here; the loader logs a
+/// Policy-file refusal itself.
 fn startup_policy(
     loaded: Result<policy::Policy, policy::PolicyError>,
     path: &Path,
@@ -172,13 +168,10 @@ fn hello(
 /// Assembles a `PolicySnapshot` from the live, loaded Policy for the Relay to
 /// display.
 ///
-/// Report-only / display-only (ADR-0002, ADR-0011): every field is read
-/// straight from `policy`'s own accessors — no re-evaluation, nothing
-/// Relay-derived. `policy_fingerprint` calls the SAME [`policy::Policy::fingerprint`]
-/// Hello uses, so a snapshot and the Hello sent from the same `Policy` always
-/// agree. `operation_rules` and `deny_rules` are verbatim mirrors of every
-/// `[[operation]]`/`[[deny]]` block (composition order: the Policy file, then
-/// fragments by name; no dedup, no evaluation).
+/// Report-only (ADR-0002, ADR-0011): every field comes from `policy`'s own
+/// accessors, with no re-evaluation, and the fingerprint is the one `Hello` sends.
+/// The rule lists mirror every `[[operation]]`/`[[deny]]` block in composition
+/// order.
 fn policy_snapshot(policy: &policy::Policy) -> PolicySnapshot {
     PolicySnapshot {
         raw_exec_enabled: policy.raw_exec_enabled(),
@@ -216,78 +209,40 @@ fn policy_snapshot(policy: &policy::Policy) -> PolicySnapshot {
 /// The outcome of one `run_tunnel` session, reported to `reconnect_loop` so it
 /// can decide whether to reset the reconnect backoff.
 ///
-/// "Healthy" = `client.open()` succeeded (TLS handshake AND the gRPC bidi
-/// stream both came up). A revoked or wrong-CA Node never gets this far — it
-/// fails inside `connect_mtls`, before `run_tunnel` is even called — so that
-/// case can never reset the backoff and correctly ramps to the cap.
+/// "Healthy" means `client.open()` succeeded. A revoked or wrong-CA Node fails in
+/// `connect_mtls` and never resets the backoff.
 enum TunnelExit {
     /// `open()`/Hello send failed — the stream never authenticated. The
-    /// backoff is NOT reset.
+    /// backoff is not reset.
     NotEstablished(Box<dyn std::error::Error + Send + Sync>),
     /// The Relay closed the stream cleanly after a healthy `open()`. The
-    /// backoff IS reset.
+    /// backoff is reset.
     ClosedClean,
     /// The stream errored mid-session after a healthy `open()`. The backoff
-    /// IS reset.
+    /// is reset.
     DroppedMidSession(Box<dyn std::error::Error + Send + Sync>),
     /// A shutdown signal was received; in-flight Tasks were drained (or
     /// killed at grace expiry) and the stream was closed cleanly. The caller
-    /// must NOT reconnect — the process is exiting (issue #177).
+    /// must not reconnect: the process is exiting.
     ShutdownComplete,
 }
 
-/// Hard upper bound on Tasks the daemon will hold in flight at once, across all
-/// risk classes (issue #338).
+/// Hard upper bound on Tasks held in flight at once, across risk classes: a local
+/// DoS backstop, not a throughput knob. The scheduler bounds how many execute, not
+/// how many are parked; without this, a Relay ignoring its blast cap (invariant 5),
+/// or a compromised one, could exhaust the privileged daemon's memory.
 ///
-/// This is a **local DoS backstop, not a throughput knob** — the sibling of
-/// `scheduler::READ_CONCURRENCY`. The scheduler bounds how many Tasks *execute*
-/// concurrently (mutate serial, read bounded-parallel); it does not bound how
-/// many the daemon will *accept and park* waiting for a slot. Without this cap,
-/// a Relay that ignores its own blast-radius limit — or a compromised one —
-/// could stream unbounded Tasks and grow the daemon's parked-task set (each an
-/// allocated future, a cancel-registry entry, and an inflight guard) until the
-/// privileged daemon is starved of memory. ADR-0004's blast cap lives on the
-/// Relay; this is the daemon-side floor that does not trust the Relay to have
-/// enforced it.
-///
-/// Fixed and deliberately generous: far above any legitimate concurrent fan-out
-/// to a single Node, low enough to bound worst-case memory. Not configurable
-/// this milestone — a constant backstop cannot be raised over the wire, which
-/// is the point (cf. invariant 11, config never rises from the control plane).
+/// Fixed and generous; a constant cannot be raised over the wire, which is the point.
 const MAX_INFLIGHT_TASKS: usize = 1024;
 
-/// Sends the initial Hello, followed by a `PolicySnapshot` of the live Policy
-/// (report-only, ADR-0002/0011), drives the heartbeat loop, and processes
-/// inbound messages from the Relay until the stream closes or errors.
+/// Sends Hello and the report-only snapshots, drives the heartbeat, and processes
+/// inbound messages until the stream ends; the [`TunnelExit`] tells
+/// `reconnect_loop` whether the session was ever healthy.
 ///
-/// Returns a [`TunnelExit`] describing why the session ended rather than a
-/// bare `Result`, so the caller (`reconnect_loop`) can tell a healthy session
-/// (stream opened, later closed or dropped — reset the backoff) apart from a
-/// stream that never got established (Hello/`open()` failed — do not reset).
-///
-/// Inbound `RelayMessage` handling:
-/// - `Task`: registered in the cancel registry BEFORE spawning, then dispatched
-///   through the dedup → scheduler → Policy → execute pipeline in a detached task
-///   so the loop keeps reading and can receive `TaskCancel` messages
-///   (ADR-0001/0002/0004/0013). The scheduler gates concurrency by risk class:
-///   mutate Tasks are strictly serial; read Tasks are bounded-parallel (up to
-///   `READ_CONCURRENCY`). Queue-wait time counts against the Task's timeout clock
-///   (started at receipt). Exactly one `TaskResult` is emitted per Task in every
-///   path: executed, queued-timeout, queued-cancel, in-flight-cancel, dedup-benign.
-///   Admission is capped at [`MAX_INFLIGHT_TASKS`]: a Task arriving while the
-///   daemon is already at that many in flight is refused inline with an
-///   `OUTCOME_FAILURE` result and never registered, spawned, or deduplicated
-///   (safe to retry) — the daemon-side backstop to the Relay's blast cap.
-/// - `TaskCancel`: delivers the cancel signal to the in-flight Task's executor via
-///   the cancel registry (ADR-0013). If the task_id is unknown or already finished,
-///   this is a safe no-op. The inbound loop NEVER touches the scheduler, so
-///   TaskCancel delivery is never blocked by a running Task.
-/// - `PolicyQuery`: evaluated inline against the loaded Policy (ADR-0011). No dedup,
-///   no executor — structurally incapable of recording a marker or spawning a process.
-/// - Other message types: silently ignored for forward-compatibility.
-///
-/// `services` is passed as an `Arc` so spawned per-Task tasks are `'static`;
-/// it is the process-lifetime [`Services`], never rebuilt per connection.
+/// A `Task` is cancel-registered before spawning and emits exactly one
+/// `TaskResult` on every path; past [`MAX_INFLIGHT_TASKS`] it is refused inline.
+/// The loop never touches the scheduler, so `TaskCancel` is never blocked.
+/// `PolicyQuery` is answered inline with no dedup or executor (ADR-0011).
 async fn run_tunnel(
     channel: Channel,
     facts: Facts,
@@ -329,10 +284,8 @@ async fn run_tunnel(
         return TunnelExit::NotEstablished("failed to buffer Hello/PolicySnapshot".into());
     }
 
-    // ...and the TemplateSnapshot right after it: this Node's Template
-    // Operation vocabulary, for the Relay's per-Node discovery view (ADR-0021,
-    // issue #291). Report-only, from the same live set dispatch resolves
-    // against, refreshed on every (re)connect exactly like the Policy view.
+    // ...and the TemplateSnapshot right after it, for the Relay's per-Node
+    // discovery view (ADR-0021): report-only, from the set dispatch resolves.
     if tx
         .send(DaemonMessage {
             body: Some(daemon_message::Body::Templates(
@@ -397,25 +350,16 @@ async fn run_tunnel(
         Err(e) => return TunnelExit::DroppedMidSession(Box::new(e)),
     }
 
-    // Cancel registry: maps in-flight task_ids to their cancel senders.
-    // Registration happens BEFORE spawn so no TaskCancel can arrive in a window
-    // where the task is in flight but not yet registered.
-    //
-    // Shared by Arc across every reconnect (issue #337): it is owned by `ctx`
-    // for the process's lifetime, so a TaskCancel — or the drain's grace-expiry
-    // kill — for a Task that outlives its originating connection still reaches
-    // that Task's executor. Recreating it per-connection made such a cancel a
-    // silent no-op against a fresh empty registry.
+    // Cancel registry, owned by `ctx` for the process's lifetime, so a TaskCancel
+    // or the drain's kill reaches a Task that outlived its connection.
     let registry = ctx.registry.clone();
 
     // Drive the inbound stream. Spawning a detached task per Task keeps the loop
     // readable so TaskCancel and PolicyQuery messages can arrive while a Task is
     // in flight or queued. The inbound loop never touches the scheduler.
     //
-    // The `ctx.shutdown` arm ONLY breaks — it must not move `tx`/`inbound`, or
-    // the borrow checker rejects it against the inbound-message arm below. All
-    // non-shutdown exits `return` directly, so the code after this loop is
-    // reached only via the shutdown break (issue #177).
+    // The `ctx.shutdown` arm only breaks (moving `tx`/`inbound` would not borrow-
+    // check); every other exit returns, so the code after the loop is shutdown's.
     loop {
         tokio::select! {
             biased;
@@ -426,17 +370,10 @@ async fn run_tunnel(
             Ok(Some(msg)) => {
                 match msg.body {
                     Some(relay_message::Body::Task(task_req)) => {
-                        // Admission backstop (issue #338): refuse the Task if the
-                        // daemon is already at MAX_INFLIGHT_TASKS. The check is
-                        // race-free from the admit side because this inbound loop
-                        // is single-threaded — nothing else enters the inflight
-                        // gauge, and `enter()` below happens on this same task
-                        // after the check. A refused Task is NOT registered in the
-                        // cancel registry and NOT recorded in the DedupStore: it
-                        // never ran, so a later re-send must remain free to execute
-                        // (ADR-0004). We keep reading the stream (send the result
-                        // inline and `continue`) rather than applying backpressure,
-                        // so TaskCancel/PolicyQuery keep flowing while at capacity.
+                        // Admission backstop. Race-free: only this single-threaded
+                        // loop enters the gauge. A refused Task is neither
+                        // registered nor recorded, so a re-send may still run, and
+                        // the loop keeps reading so TaskCancel/PolicyQuery flow.
                         if ctx.inflight.count() >= MAX_INFLIGHT_TASKS {
                             warn!(
                                 task_id = log_field::untrusted(&task_req.task_id),
@@ -461,24 +398,15 @@ async fn run_tunnel(
                         // budget, covering both queue-wait time and execution time.
                         let received_at = tokio::time::Instant::now();
                         let task_id = task_req.task_id.clone();
-                        // Register BEFORE spawn: eliminates the window where
-                        // a TaskCancel could arrive before the registry entry exists.
-                        //
-                        // First-writer-wins (issue #337): if the id is already
-                        // registered — the Relay redelivered a still-in-flight
-                        // task_id across a reconnect — `register` returns None and
-                        // leaves the live owner's cancel handle intact. We still
-                        // spawn (the dedup store makes the duplicate a benign
-                        // no-op) but, owning no registration, must NOT deregister
-                        // it: doing so would strip the live Task's cancel handle.
+                        // Register before spawn, so no TaskCancel can precede the
+                        // entry. First-writer-wins: a redelivered in-flight id gets
+                        // None; it still spawns (dedup makes it a no-op) but must
+                        // not deregister the live owner's handle.
                         let cancel_rx = registry.register(&task_id);
                         let owns_registration = cancel_rx.is_some();
-                        // Counts this Task from acceptance until its result is
-                        // enqueued on `tx` (below) — spans strictly more than the
-                        // cancel registry entry, which deregisters BEFORE the
-                        // send. This makes inflight-idle a correct "all results
-                        // enqueued" signal for the graceful-shutdown drain
-                        // (issue #177).
+                        // Counts this Task until its result is enqueued on `tx`,
+                        // past the registry entry, so inflight-idle means "all
+                        // results enqueued" for the shutdown drain.
                         let guard = ctx.inflight.enter();
                         let services = Arc::clone(&services);
                         let registry = registry.clone();
@@ -492,11 +420,8 @@ async fn run_tunnel(
                             let result =
                                 dispatch::dispatch(&task_req, &services, received_at, cancel_rx)
                                     .await;
-                            // Deregister before sending the result so a subsequent
-                            // TaskCancel for this id is a clean no-op — but ONLY if
-                            // this lifecycle owns the registration. A redelivered
-                            // duplicate (owns_registration == false) must leave the
-                            // live owner's entry alone (issue #337).
+                            // Deregister before sending so a later TaskCancel is a
+                            // no-op, but only if this lifecycle owns the entry.
                             if owns_registration {
                                 registry.deregister(&task_id);
                             }
@@ -551,7 +476,7 @@ async fn run_tunnel(
 
     // Reached only via the shutdown break above: stop accepting new Tasks
     // (the loop is gone), drain whatever is in flight under the bounded grace
-    // period, then close the outbound stream cleanly (issue #177).
+    // period, then close the outbound stream cleanly (DI-14).
     //
     // hb_handle is aborted BEFORE the drain so its `tx_hb` clone is released
     // promptly — otherwise it would keep the outbound stream open and the
@@ -582,47 +507,14 @@ async fn run_tunnel(
     TunnelExit::ShutdownComplete
 }
 
-/// Drives the daemon's connect → run → reconnect lifecycle forever, so the
-/// process survives Relay restarts and revocation instead of exiting
-/// (issue #176).
-///
-/// `startup_identity` is the identity `load_enrolled` loaded at process start
-/// (the daemon never enrolls; `relay-daemon join` does). On every
-/// iteration the identity is reloaded from disk to adopt any cert the renew
-/// task rotated in the meantime (ADR-0006 Amendment 3: "adopted on the next
-/// connect"), falling back to `startup_identity` if the reload finds nothing
-/// or errors; this NEVER re-enrolls.
-///
-/// `services` ([`Services`]: Policy, templates, dedup, scheduler) is constructed
-/// once by the caller and shared by `Arc` across every reconnect within this
-/// process's lifetime, so the at-most-once dedup state survives reconnects
-/// (ADR-0004) and the reported Policy/template fingerprints are stable across a
-/// reconnect.
-///
-/// The cert-renewal background task is rebound to the fresh channel and
-/// freshly-reloaded identity on every successful connect: tonic's `Channel`
-/// bakes the TLS client identity in at `connect()` and its internal
-/// `Reconnect` redial reuses that stale cert forever, so a once-spawned renew
-/// task would keep redialing with the original/aging cert after any Relay
-/// restart and silently, permanently break cert rotation. Aborting the
-/// previous renew task mid-renewal is safe: `perform_renewal_with`'s
-/// `persist_identity` write has no intervening `.await`, so there is no torn
-/// write — the new task simply reschedules from the current cert.
-///
-/// `connect_mtls`/`build_channel` are never weakened here (invariant 6): a
-/// wrong-CA or revoked Relay/Node is refused at every attempt, just logged
-/// and retried instead of exiting the process. The one exception is
-/// `IdentityError::EndpointScheme`, a non-transient configuration error that
-/// can never succeed on retry — that remains fatal (fail closed).
-///
-/// `ctx` (issue #177) carries the graceful-shutdown signal, the in-flight
-/// gauge, and the grace period as one bundle rather than three separate
-/// params — see `ShutdownContext`'s doc comment for why. A signal that
-/// arrives while disconnected (no live stream, so no Task can possibly be in
-/// flight) exits immediately; one arriving mid-connect races `connect_mtls`
-/// so the daemon never blocks past the grace period waiting on an unreachable
-/// Relay. Neither path can violate at-most-once (ADR-0004): both fire only
-/// before any Task could have been accepted.
+/// Drives connect → run → reconnect forever, surviving Relay restarts and
+/// revocation. Each iteration reloads the identity to adopt a renewed cert
+/// (ADR-0006), falling back to `startup_identity`; it never enrolls. The renew task
+/// is rebound per channel, since tonic's `Channel` keeps the cert it connected with;
+/// aborting it mid-renewal is safe (the persist has no `.await`). A wrong-CA or
+/// revoked peer is refused and retried (invariant 6); only
+/// `IdentityError::EndpointScheme` is fatal. A shutdown signal before or during
+/// connect exits at once, before any Task could be accepted.
 async fn reconnect_loop(
     config: &Config,
     startup_identity: identity::Identity,
@@ -634,7 +526,7 @@ async fn reconnect_loop(
 
     loop {
         // A signal that arrived while disconnected: no live stream, so no
-        // Task can be in flight — exit immediately (issue #177).
+        // Task can be in flight — exit immediately.
         if ctx.shutdown.is_requested() {
             return Ok(());
         }
@@ -648,9 +540,8 @@ async fn reconnect_loop(
 
         // Race the connect against shutdown: `build_channel` sets no
         // connect_timeout, so without this race a signal arriving mid-connect
-        // to an unreachable Relay would be invisible until connect() resolves
-        // (issue #177). No Task is at risk pre-connect, so returning here is
-        // invariant-#4-safe.
+        // to an unreachable Relay would be invisible until connect() resolves.
+        // No Task is at risk pre-connect (invariant 4).
         let outcome = tokio::select! {
             biased;
             _ = ctx.shutdown.requested_fut() => return Ok(()),
@@ -664,9 +555,7 @@ async fn reconnect_loop(
         match outcome {
             Ok(channel) => {
                 // Rebind the renew task to the fresh channel + freshly-reloaded
-                // identity on every reconnect (ADR-0006 Amendment 3 — see doc
-                // comment above for why a once-spawned renew task would break
-                // cert rotation across Relay restarts).
+                // identity on every reconnect (see the doc comment above).
                 if let Some(h) = renew_handle.take() {
                     h.abort();
                 }
@@ -736,25 +625,15 @@ async fn reconnect_loop(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // `policy check` is a fully offline/synchronous subcommand (issue #93):
-    // it must never dial the Relay or require an identity, so it is
-    // intercepted before Config/network/identity/tracing setup below. It runs
-    // before tracing_subscriber::fmt().init(), so policy_check::run must print
-    // directly to stdout/stderr — a tracing::* call here would be silently
-    // dropped. `args.get(1)/.get(2)` (not direct indexing) keeps normal
-    // `relay-daemon` startup (argv len == 1) panic-free.
+    // The offline subcommands are intercepted before Config, network, identity and
+    // tracing setup: they never dial the Relay, and print directly since tracing
+    // is not yet installed. `args.get(..)` keeps a bare startup panic-free.
     let args: Vec<String> = std::env::args().collect();
 
-    // `--version` is the same kind of fully offline, synchronous subcommand as
-    // `policy check` / `dump-operation-schema` below (issue #249): it prints
-    // the build stamp and exits, touching no Config, identity, network, or
-    // tracing. It is checked first so an operator can always identify a binary
-    // regardless of how the rest of the process would fail.
-    //
-    // The three accepted spellings are deliberately IDENTICAL to the Relay's
-    // (relay/cmd/relay/main.go): the two binaries are operated together, and an
-    // operator should never have to remember which one wants a single dash.
-    // `-version` is the Go `flag` package's idiom, `-V` the short form.
+    // `--version` is checked first, so a binary can always be identified however
+    // the rest would fail. Its three spellings match the Relay's
+    // (relay/cmd/relay/main.go), so an operator never has to remember which
+    // binary wants a single dash.
     if matches!(
         args.get(1).map(String::as_str),
         Some("--version") | Some("-version") | Some("-V")
@@ -847,26 +726,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|e| e.to_string())?;
 
     // Load this Node's Template Operations from the local root-owned template
-    // root (ADR-0021, issue #291) — the same trust root as Policy, never the
-    // wire. A missing root simply means "no templates installed"; any other
-    // failure leaves the Node with NO Template Operations and an `unloadable`
-    // fingerprint, so a broken set is visible fleet-wide instead of silently
-    // serving a partial vocabulary (fail closed).
+    // root (ADR-0021), never the wire. A missing root means no templates; any
+    // other failure leaves no Template Operations and an `unloadable` fingerprint.
     let templates = templates::TemplateSet::load_or_fail_closed(&config.template_dir);
 
-    // Per-Node concurrency scheduler (issue #91, ADR-0012):
-    // mutate Tasks are strictly serial (Semaphore(1));
-    // read Tasks are bounded-parallel (Semaphore(READ_CONCURRENCY = 4)).
-    // The inbound loop never touches the scheduler — cancel delivery is
-    // never blocked by a running or queued Task.
+    // Per-Node concurrency scheduler (ADR-0012): mutate serial, read bounded.
     let scheduler = Scheduler::new();
 
-    // dedup/policy/templates/scheduler are constructed ONCE here, bundled as
-    // the process-lifetime `Services`, and shared by Arc across every
-    // reconnect inside reconnect_loop, so at-most-once dedup state
-    // (ADR-0004) survives reconnects within this process's lifetime. The renew
-    // task is no longer spawned here — reconnect_loop rebinds it to the fresh
-    // channel + identity on every successful connect (ADR-0006 Amendment 3).
+    // Constructed once, shared across every reconnect (see `Services`). The renew
+    // task is spawned per connect by reconnect_loop.
     let services = Arc::new(Services {
         policy,
         templates,
@@ -874,7 +742,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         scheduler,
     });
 
-    // Graceful shutdown (issue #177): a signal listener triggers `shutdown`
+    // Graceful shutdown (DI-14): a signal listener triggers `shutdown`
     // on SIGTERM/SIGINT; `reconnect_loop`/`run_tunnel` react to it, draining
     // any in-flight Task under the bounded `grace` period before exiting.
     let shutdown = Shutdown::new();
@@ -884,7 +752,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         inflight: Inflight::default(),
         grace: shutdown::grace_period(),
         // One registry for the whole process, shared across every reconnect so
-        // cancellation survives a reconnect (issue #337).
+        // cancellation survives a reconnect.
         registry: CancelRegistry::new(),
     };
 
