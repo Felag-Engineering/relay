@@ -1,58 +1,13 @@
 package console
 
-// compare.go is the second half of spec 02: pin two or three Nodes and put
-// them side by side, which is how "why did only that one deny?" is answered
-// in one screen instead of four tabs.
-//
-// # What it diffs, and what it deliberately does not
-//
-// Fingerprints and reported Policy. No Fact is DIFFED. Facts appear on Node
-// detail and nowhere else — that is the v0.6.0 acceptance criterion node.go
-// states to the operator's face — and a screen that diffed
-// hostname/os/kernel/arch/ip across Nodes would be the second page they live
-// on, whatever it was called. What is left is what is actually comparable
-// ACROSS machines for a divergence question: the two fingerprints, and what
-// each daemon reported its engine would apply.
-//
-// The one exception is deliberate and is stated on the screen: the hostname
-// appears as the HEADING that identifies which Node a column is, the same use
-// a fleet row already makes of it (fleet.go's newFleetNode). It is not a row
-// being compared, it is not targetable, and it is self-reported like every
-// other Fact. TestCompare_RendersNoFact enforces exactly that boundary —
-// os/kernel/arch/ip absent entirely, and no Fact as a row key — so the claim
-// on the screen is no stronger than the guard behind it.
-//
-// # It renders only the Nodes it was named, and never enumerates the fleet
-//
-// Every id comes from the URL and is resolved one at a time through
-// Queries.DescribeNode — one audited record per pinned Node, at most
-// maxPins (3). There is no ListNodes call here and there must not be one: an
-// enumerating comparison screen is a fleet surface, and the rule above is only
-// true while this screen cannot become one.
-// TestCompare_ResolvesOnlyThePinnedNodesAndNeverEnumeratesTheFleet is the
-// guard.
-//
-// # Every column it reads is recorded
-//
-// This screen asks through the SAME audited door node detail does: one
-// describe_node read per pinned Node, which is what makes "who compared which
-// Nodes" answerable on the trail.
-//
-// # It states differences; it never adjudicates them
-//
-// Every cell is a string or a set the daemon REPORTED, compared for equality.
-// Nothing here decides whether an Operation would be permitted — that is
-// Policy evaluation, it happens in the daemon's live engine (invariant 12,
-// ADR-0011), and the Relay has no implementation of it to reach for. The
-// screen may say "these two differ here". It may never say "this one would
-// deny".
-//
-// Only the rows that differ are drawn unless the request is rows=all (spec 02,
-// D28). An unchecked checkbox sends nothing, so the form always sends a hidden
-// rows=all and the checkbox adds rows=diff. "The same" is said only when no row
-// differs and no agreeing row agrees on "not reported", which is an absence. When
-// nothing differs but some row agrees only on "not reported", the default view
-// draws the full table rather than a bare "the same".
+// compare.go pins two or three Nodes side by side (02-node-detail.md). It
+// diffs fingerprints and reported Policy and never a Fact: Facts live on Node
+// detail alone, and the hostname appears only as a column heading
+// (TestCompare_RendersNoFact). It resolves only the pinned ids, each through
+// one audited describe_node, and never enumerates the fleet
+// (TestCompare_ResolvesOnlyThePinnedNodesAndNeverEnumeratesTheFleet). It states
+// differences and never adjudicates them: Policy is evaluated only by the
+// daemon (invariant 12). Only differing rows render unless rows=all.
 
 import (
 	"context"
@@ -85,13 +40,10 @@ const (
 // notReported is the cell for a Node whose daemon has not reported its Policy
 // since the Relay last started.
 //
-// It is compared like any other value, so a column that has not been heard from
-// beside one that has marks the row: a blank column must never read as
-// agreement. When NO column has reported — a Relay with no policyview wired,
-// or two Nodes that have both been away since the last restart — every value is
-// this one, nothing differs, and nothing is marked. That is correct and it is
-// also uninformative, so the screen says which case it is in rather than
-// letting an unmarked table read as "these two agree".
+// It is compared like any other value, so an unheard-from column beside a
+// reporting one marks the row: a blank column must never read as agreement.
+// When no column has reported, nothing differs, and the screen says which
+// case it is in rather than letting an unmarked table read as agreement.
 const notReported = "not reported"
 
 // absent is the cell for a dimension this Node's reported Policy has nothing
@@ -124,10 +76,9 @@ type nodePin struct {
 	Known bool
 	Href  string
 
-	// UnpinHref returns to the screen the operator is ON with this Node
+	// UnpinHref returns to the screen the operator is on with this Node
 	// removed. The pin set lives in the query string, so removing one is a
-	// link — this surface has no mutating route and no cookie to write
-	// (v0.6.0: zero mutating routes).
+	// link: this surface has no mutating route and no cookie to write.
 	UnpinHref string
 
 	// Current marks the Node whose page is being drawn. The bar names it as
@@ -145,7 +96,7 @@ type pinState struct {
 	// CompareHref and FleetHref are the bar's two onward links: to the
 	// comparison (two or more pinned) and to the fleet, where the next Node is
 	// picked. Each is empty on the screen it points at. CompareHref is also
-	// empty below two pins, but the bar still DRAWS the Compare action there
+	// empty below two pins, but the bar still draws the Compare action there
 	// (disabled) so one pin is never a dead end; see ShowCompare.
 	CompareHref string
 	FleetHref   string
@@ -180,14 +131,10 @@ func (p pinState) Param() string {
 // parsePins reads a pin set from a query value, and reports whether it named
 // more Nodes than a comparison holds.
 //
-// Deduping mirrors appendTerm's idempotence: pinning the same Node twice is a
-// double click, not a request for two identical columns.
-//
-// It stops AT the cap rather than collecting everything and truncating. The
-// input is a query string, so the only bound on it is the server's header
-// limit — half a million comma-separated entries is a legal request, and
-// building a map of them to then keep three is per-request work an unauthorised
-// shape of URL should not be able to ask for.
+// Pinning the same Node twice is a double click, not two columns. It stops at
+// the cap rather than collecting and truncating: the only bound on a query
+// string is the header limit, and an unauthorised URL must not be able to ask
+// for a map of half a million entries.
 func parsePins(raw string) (ids []string, overflow bool) {
 	seen := map[string]bool{}
 	for rest := raw; rest != ""; {
@@ -218,24 +165,11 @@ type pinResolver func(id string) (hostname string, known bool)
 
 // buildPinState renders the pin bar for the screen at selfPath, which is where
 // an unpin link returns the operator. selfParam is the query key that screen
-// carries its pin in — "pin" everywhere except the comparison itself, whose
-// pin set IS its ?nodes=.
-//
-// Every id is resolved through known, because a pinned id is whatever the
-// link carried and nothing else. An unresolvable one renders as a dead chip
-// that says so: the alternative is a crafted URL drawing `node-prod-7` in a
-// bar that otherwise only ever holds real machines, which is a screen telling
-// an operator a Node exists.
-//
-// resolve is a PARAMETER rather than a read off Deps because the answer is a
-// registry disclosure, and where a screen gets one matters. The two
-// screens on the audited read lane resolve pins from what that lane already
-// gave them — the fleet listing from its own audited page, node detail from
-// an audited describe per pinned id — so the pin bar never becomes a second,
-// unaudited door into the registry. The hostname a chip leads with comes from
-// the same read that answered known, so drawing it discloses nothing more. A
-// nil resolve resolves nothing, which draws every chip dead rather than drawing
-// a claim the screen cannot support.
+// carries its pin in: "pin" everywhere except the comparison, whose pin set is
+// its ?nodes=. An id resolve cannot answer renders as a dead chip, so a
+// crafted URL cannot draw a Node that does not exist. resolve is a parameter
+// so each screen answers from its own audited read and the pin bar never
+// becomes a second, unaudited door into the registry; nil resolves nothing.
 func buildPinState(resolve pinResolver, ids []string, selfPath, selfParam string) pinState {
 	p := pinState{Raw: strings.Join(ids, ","), Full: len(ids) >= maxPins, ShowCompare: selfPath != comparePath}
 	for _, id := range ids {
@@ -255,7 +189,7 @@ func buildPinState(resolve pinResolver, ids []string, selfPath, selfParam string
 		}
 		p.Pins = append(p.Pins, pin)
 	}
-	// The two onward links are built HERE, once, rather than in each screen's
+	// The two onward links are built here, once, rather than in each screen's
 	// template: the first version of this bar was three copies, and the copy on
 	// the comparison screen — the only screen where "pick another" is the whole
 	// point — had already lost the pin set.
@@ -298,7 +232,7 @@ type compareColumn struct {
 
 	// PolicyReported and PolicyReportedAt are the provenance of this column's
 	// Policy cells: whether the daemon has reported since the Relay last
-	// started, and when the Relay received it. They sit in the HEADING rather
+	// started, and when the Relay received it. They sit in the heading rather
 	// than in a diffed row on purpose — two Nodes reporting at different
 	// instants have not diverged, and marking that as a difference would put a
 	// mark on the one row that never means anything.
@@ -452,7 +386,7 @@ func nameComparedFingerprints(ctx context.Context, d Deps, caller capability.Pri
 // pinnedResolution is one pinned id's DescribeNode result — resolved
 // against the audited lane before buildCompareView renders anything, so the
 // pin bar (which needs every id's known/unknown answer) and the columns
-// (which need the detail) come from the SAME set of reads.
+// (which need the detail) come from the same set of reads.
 type pinnedResolution struct {
 	id     string
 	detail capability.NodeDetail
@@ -463,7 +397,7 @@ type pinnedResolution struct {
 // URL, each resolved through the audited read lane: one
 // describe_node record per pinned id, at most maxPins (3) — the same honest
 // accounting pinsResolved (node.go) already documents. An unknown or malformed
-// id resolves to the Unknown list, a dead chip on the pin bar; any OTHER
+// id resolves to the Unknown list, a dead chip on the pin bar; any other
 // error is returned so the page fails closed as a whole.
 func buildCompareView(ctx context.Context, d Deps, caller capability.Principal, ids []string) (compareView, error) {
 	var resolutions []pinnedResolution

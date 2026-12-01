@@ -1,18 +1,11 @@
 package console
 
-// activity_runningnow.go is Activity's Running now section (spec 04, D18): the
-// Jobs still running, longest-running first, five to a page on their own
-// cursor, holding the one Cancel a running Job draws on the page.
-//
-// It exists so a running Job is never out of sight however far back it
-// started: the stream is ordered by time, so a Job that has run for hours sits
-// pages down it, and a time window would hide it altogether. So the section
-// follows ?account= and nothing else.
-//
-// The order, the paging and the total all come from the capability layer's
-// Job query (JobFilter.Order, PageRequest.Cursor, JobPage.Matching), in one
-// audited read. Nothing here sorts, filters or counts what the seam returned:
-// that would be a second implementation of what the read lane already decides.
+// activity_runningnow.go is Activity's Running now section (04-activity.md):
+// the Jobs still running, longest-running first, five to a page on their own
+// cursor, holding the one Cancel a running Job draws on the page. It follows
+// ?account= and nothing else, so a long-running Job is never out of sight.
+// Order, paging and total all come from the capability layer's Job query in
+// one audited read; nothing here sorts, filters or counts.
 
 import (
 	"context"

@@ -1,26 +1,13 @@
 package console
 
-// accounts_confirm.go is the confirmation step for the three acts that reduce
-// authority: revoke a token, disable an Account, lower a role (design
-// 00-foundations, "A destructive act asks a named confirmation"; spec 15, D24).
-//
-// It is a presentation step and not a control. It reads only through
-// d.Accounts, calls no AccountAdmin method, adds no step-up, interprets no
-// caller role and never reads an Account's kind. Pressing a danger button
-// performs nothing: it GETs one of these pages, which names the target and the
-// consequence and holds the single POST form. That form goes to the unchanged
-// write route in accounts_write.go, where the capability layer decides exactly
-// as it would without this page (invariant 10), so a hand-built POST needs
-// only a valid CSRF token and never this page.
-//
-// The page offers its form under exactly the conditions the Accounts screen
-// draws the button, and a page with no form and a link back otherwise. Those
-// branches reuse existing presentation predicates (capability.SelfTargeted,
-// roleTargets) and refuse nothing a POST would accept.
-//
-// The page carries the act's origin forward as a closed value (from=list, or
-// the owning Account's ID on a revoke) so the act returns to the screen it was
-// made from; neither is a URL.
+// accounts_confirm.go is the named confirmation for the three acts that reduce
+// authority: revoke a token, disable an Account, lower a role
+// (00-foundations.md; 15-accounts-and-tokens.md). It is presentation, not a
+// control: it reads only through d.Accounts, interprets no role, and its one
+// POST form goes to the unchanged write route, where the capability layer
+// decides exactly as it would without this page (invariant 10). It offers the
+// form under the same predicates the Accounts screen uses to draw the button,
+// and carries the act's origin as a closed value, never a URL.
 
 import (
 	"errors"
@@ -74,7 +61,7 @@ type accountConfirmView struct {
 	TokenID     string
 	Owner       string
 	Consequence string
-	// Action is the EXISTING write route the form posts to.
+	// Action is the existing write route the form posts to.
 	Action    string
 	CSRFToken string
 	Hidden    []hiddenField

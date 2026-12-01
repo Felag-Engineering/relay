@@ -20,29 +20,14 @@ const (
 	consoleShow  = "show"
 )
 
-// consoleRead reports whether the default leaves this call out (spec 04,
-// "Reads made from this Console"). BOTH halves must hold, and each is read from
-// the row as the lane returned it, never from anything else:
-//
-//   - made from a Console session: the verified lane's Method is what the
-//     authentication boundary recorded when the call was made
-//     (capability.AuthMethodConsoleSession). It proves a Console session
-//     cookie authenticated the call — not that a person was at the keyboard.
-//     A stolen cookie, or software driving an operator's browser, records
-//     the same thing, which is why only reads are ever left out.
-//   - a read: the record kind is audit.KindRead (the non-dispatching read
-//     tools this Console's own page loads are recorded as) AND riskOf — the
-//     one inference behind the risk chip the row renders — answers read.
-//     Only a KindRead row can be left out; riskOf's name check never makes
-//     another row a read. Where the row cannot tell, the answer is "not a
-//     read" and the call stays listed: a mutate, an approval decision, a
-//     Cancel, a refusal or a Preflight is never left out, whatever its
-//     method.
-//
-// Nothing here reads the Account registry or an Account's kind (spec 04: a
-// Kind is never read from the Account registry's current kind), and this rule
-// does not depend on it. The method is never
-// rendered; it decides what is listed and nothing else.
+// consoleRead reports whether the default leaves this call out
+// (04-activity.md, "Reads made from this Console"). Both halves must hold, each
+// read from the row as the lane returned it: the verified Method is
+// capability.AuthMethodConsoleSession (a session cookie authenticated it, not
+// necessarily a person, which is why only reads are left out), and the kind is
+// audit.KindRead with riskOf answering read. Where the row cannot tell, the
+// call stays listed. The Account registry is never read, and the method is
+// never rendered.
 func consoleRead(row capability.AuditRow) bool {
 	if capability.AuthMethod(row.Verified.Method) != capability.AuthMethodConsoleSession {
 		return false
@@ -53,24 +38,12 @@ func consoleRead(row capability.AuditRow) bool {
 	return riskOf(factsOfRow(row)) == jobs.RiskClassRead
 }
 
-// foldRuns folds each run of CONSECUTIVE rows that share a key into one row,
-// preserving order and never reordering.
-//
-// It compares each incoming row ONLY against the last row already in the
-// output — no map[key]index, so a non-adjacent match is UNREACHABLE, not merely
-// un-done. This collapse folds ROWS, so reaching past an adjacent row would
-// either move the merged row (reordering the trail) or leave it in place while
-// silently claiming calls that happened after rows rendered below it — both of
-// which stop a row's position from meaning "when", the one thing these feeds
-// have to be honest about.
-//
-// key returns the row's fold key and whether the row may fold at all; two rows
-// merge only when BOTH are foldable and the keys are ==. rows arrive
-// newest-first, so on a merge the incoming row is OLDER than the run
-// accumulated so far, and fold receives the run and that older row.
-//
-// Builds into a fresh slice (rows[:0:0]) rather than appending in place, so the
-// caller's backing array is never aliased by a shorter result.
+// foldRuns folds each run of consecutive rows that share a key into one row,
+// preserving order. It compares each row only against the last one out, so a
+// non-adjacent match is unreachable: folding past a row would make a row's
+// position stop meaning "when". Two rows merge only when both are foldable and
+// the keys are ==. Rows arrive newest-first, so fold receives the run and an
+// older row. It builds into rows[:0:0] so the caller's array is never aliased.
 func foldRuns[T any, K comparable](rows []T, key func(T) (K, bool), fold func(run *T, older T)) []T {
 	out := rows[:0:0]
 	for _, r := range rows {

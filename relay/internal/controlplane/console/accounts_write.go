@@ -1,97 +1,13 @@
 package console
 
-// accounts_write.go is the Accounts screen's write half (spec 15): the
-// Console's second write seam, after Cancel (cancel.go). It lives in its own
-// file, as that one does, so
-// seams.go's "every seam here is read-only" claim stays true unqualified.
-//
-// A successful act returns to the screen it was made from, with a fixed
-// one-line result chosen by a closed done= key. The destination is built here
-// from an Account ID read through the registry, never from anything the request
-// names. Two writes do not redirect: the mint and a temporary password (a human
-// Account's create, and a re-issue), which reveal a secret once (ADR-0045).
-//
-// # What this file decides: nothing
-//
-// The admin floor on all eight account ControlActions, the self-target rule
-// (capability.ErrSelfTargeted), the last-enabled-admin rule
-// (accounts.ErrLastAdmin, enforced in ONE guarded UPDATE in the store) and
-// every audit row are the capability layer's, exactly as they are for the
-// Control API — and they are re-decided NOWHERE here (invariant 10). Each
-// route's MinRole is mount-time absence at exactly that layer's own admin
-// floor: it subtracts reach and can never widen it.
-//
-// # Step-up: one password per window
-//
-// Every granting act goes through the shared requireStepUp (stepup.go) in
-// stepUpWindowed mode. Owner decision 2026-10-05: a successful step-up
-// stamps the session, and a later granting act inside the configured window
-// proceeds without a password; outside it, or with no stamp, the prompt
-// returns. The window is consoleauth's to decide, never this file's. A
-// password, when submitted, is always verified in the request, and a
-// successful step-up rotates the session id. Each granting act's form carries
-// an inline `password` field, which is why the [StepUp] component cannot
-// express it (components.go): StepUp models a STANDALONE confirmation with its
-// own FormAction, and every granting act here is a form already carrying its
-// own fields (name/kind/role; role; ttl/name), which a nested <form> cannot
-// hold — invalid HTML.
-//
-// WHICH ACTS TAKE A PASSWORD is the owner's decision of 2026-09-19, not this
-// file's derivation: an act that could INCREASE what some principal may do
-// takes step-up (create an Account of any role or kind, RAISE a role,
-// re-enable a disabled Account, mint an API Token); an act that can only
-// REDUCE does not (disable, LOWER a role, revoke a Token), because an
-// emergency brake that costs a password is one people route around.
-//
-// # The role route's read-then-write, closed by a compare-and-set
-//
-// handleSetAccountRole reads the target's current role, decides raise vs
-// lower, then writes. The write is a compare-and-set on exactly the role that
-// decision was made from (capability.SetAccountRoleFrom, one guarded UPDATE in
-// the store), so a concurrent change between the read and the write is refused
-// with accounts.ErrRoleChanged instead of turning an unstepped lower into a
-// raise. The atomicity lives in the store and the capability layer; this
-// adapter only passes back the role it read and decides nothing new.
-//
-//   - It can NEVER be used for self-elevation. capability.ErrSelfTargeted
-//     (decided by capability.SelfTargeted) refuses a role change on the
-//     caller's own Account unconditionally, before the store is touched —
-//     and self-elevation by a hijacked admin session is precisely ADR-0009's
-//     named risk.
-//   - The last-admin guard is orthogonal to whether a change was a raise; it
-//     is a count over enabled admins and says nothing about step-up.
-//   - The compare applies to a stepped raise too: a refused stepped write is a
-//     "review and retry", and inside the step-up window the retry costs no
-//     password. One rule is simpler to audit than a conditional.
-//
-// The one unconditional write is the read-failure branch: with no observed
-// role there is nothing to compare, and step-up was taken (a failed read
-// counts as a possible raise), so every transition on that branch is a stepped
-// one. That write still goes through capability.SetAccountRole, which itself
-// reads the stored role before its own compare-and-set.
-//
-// capability.RoleChangeCouldGrant fails closed on an invalid role on either
-// side, and a FAILED read demands step-up rather than skipping it. The unchanged-role
-// refusal rides the same read and, like the raise/lower decision, does not
-// apply when the read fails.
-//
-// # The mint response, and the one field a secret may occupy
-//
-// mintedView.Token is that field, and the moment accounts.Plaintext.Reveal()
-// runs, every redaction that type provides is GONE — Token is a plain string,
-// and so is each block of the harnessView mintedView carries, which embeds it
-// too. mintedView, harnessView and temporaryPasswordView (temporarypassword.go)
-// are the only view types a secret can occupy. That is why mintedView carries
-// its own LogValue, why a reveal never post-redirect-gets, and why both the
-// success and the audit-failure branch set Cache-Control: no-store explicitly.
-// See mintedView and handleMintAPIToken.
-//
-// # Import-scope
-//
-// This file is the Console's FOURTH importer of internal/authz, and it names
-// exactly one symbol from it — authz.ErrUnauthorized — to recognise a refusal
-// the capability layer already made. The authz allowlist in no_dispatch_test.go
-// is package-wide, not per-file, so this needs no change there.
+// accounts_write.go is the Accounts screen's write half (15-accounts-and-tokens.md),
+// kept apart from seams.go so that file stays read-only. It decides nothing:
+// the admin floor, the self-target and last-admin rules and every audit row
+// are the capability layer's (invariant 10), and each MinRole only subtracts
+// reach. An act that could increase what a principal may do takes step-up
+// (requireStepUp, one password per window); an act that only reduces does
+// not. The mint and a temporary password reveal a secret once and never
+// post-redirect-get (ADR-0045); mintedView carries its own LogValue.
 
 import (
 	"context"
@@ -107,7 +23,7 @@ import (
 )
 
 // AccountAdministrator is the write seam this file holds. Every method
-// mirrors capability.AccountAdmin's signature EXACTLY, so
+// mirrors capability.AccountAdmin's signature exactly, so
 // *capability.AccountAdmin satisfies it with no adapter — the same shape
 // JobCanceller already takes.
 type AccountAdministrator interface {
@@ -122,12 +38,9 @@ type AccountAdministrator interface {
 // The five route patterns, named so accountsOffered and the tests compare
 // against them rather than restating a path (mirrors cancelJobPattern).
 //
-// None of these is "POST /console/accounts", and that is a constraint rather
-// than a style choice: Register mounts a SECOND, bare-path registration for
-// every route that constrains reach, and GET /console/accounts already owns
-// the bare "/console/accounts" — a second one panics at registration. Create
-// lives outside /console/accounts/ because the Account page owns the
-// two-segment shape there (console.go).
+// None is "POST /console/accounts": Register mounts a second, bare-path
+// registration for every constrained route, and GET /console/accounts already
+// owns "/console/accounts", so a second one panics at registration.
 const (
 	createAccountPattern     = "POST /console/new-account/create"
 	setAccountRolePattern    = "POST /console/accounts/{account_id}/role"
@@ -188,7 +101,7 @@ const (
 
 // The two refusals spec 15 *States* asks be explicit rather than generic.
 //
-// These are OUR wording. Spec 15 asks for explicitness, not for particular
+// These are our wording. Spec 15 asks for explicitness, not for particular
 // sentences; nothing here is a quotation from it. They are consts so the tests
 // compare against the const rather than a copy of the prose — the idiom
 // selfPanelNote uses.
@@ -211,30 +124,18 @@ const (
 	noRoleRefusal = "No role was chosen: " + lowerRoleHint + ". The role was not changed."
 )
 
-// accountsOffered reports whether the write half is wired at all. Three seams,
-// all required:
-//
-//   - AccountAdmin is the write seam itself;
-//   - Auth is PAIRED with it: a granting act that cannot be step-up-verified
-//     must not be offered at all;
-//   - Accounts is required because handleSetAccountRole reads the target's
-//     current role through it. A Deps with AccountAdmin wired and Accounts nil
-//     is constructible, and without this the role route is a nil dereference
-//     rather than an honest absence. The read seam belongs in this write-half
-//     predicate for that reason; it is not a tidy-up waiting to happen.
-//
-// Deliberately NOT through routesFor, unlike cancelOffered:
-// routesFor takes a ROLE, and reading the caller's role inside this screen is
-// exactly what this file must never do. It does not need to — all five write
-// routes carry the SAME MinRole as the read route that renders the form, so
-// any session rendering this screen can reach all five, and the mount gate is
-// the whole control.
+// accountsOffered reports whether the write half is wired: AccountAdmin is
+// the write seam; Auth is paired with it, because a granting act that cannot
+// be step-up-verified must not be offered; Accounts is required because
+// handleSetAccountRole reads the target's role through it. It never goes
+// through routesFor, which takes a role: this screen must never read the
+// caller's role, and every write route shares the read route's MinRole.
 func accountsOffered(d Deps) bool {
 	return d.AccountAdmin != nil && d.Auth != nil && d.Accounts != nil
 }
 
 // accountsStepUp is the step-up ask for the four privilege-granting Account
-// acts. undone names, in the operator's terms, what did NOT happen ("Nothing
+// acts. undone names, in the operator's terms, what did not happen ("Nothing
 // was created.", "The role was not changed.") so each refusal says so plainly.
 func accountsStepUp(undone string) stepUpAsk {
 	return stepUpAsk{
@@ -258,21 +159,12 @@ func renderWriteResult(w http.ResponseWriter, pg Page, status int, heading, href
 }
 
 // createRefusal draws a refused create as the New account page, with the
-// refusal above the submit button (spec 15). form is captured by value, so the
-// caller sets StepUpFresh before building the closure.
-//
-// The form re-renders for a refusal the caller can answer by editing or
-// retrying it, and only when the refusal carries no link. It does not for:
-//   - authz.ErrUnauthorized (403): the capability layer refused the caller and
-//     no edit to the form changes that, so the plain page renders it
-//     (invariant 10);
-//   - a refusal with a link: a session that ended, and "could not confirm",
-//     where the Account may exist and a re-render would invite a duplicate;
-//   - 404 and the accounts.IsInvalidToken 409, which have no link and so would
-//     re-render, but create cannot return either.
-//
-// The CSRF token comes from the pg passed in, never from anything captured
-// earlier: after a successful step-up pg holds the rotated session's token.
+// refusal above the submit button. It re-renders only for a refusal with no
+// link that an edit or retry can answer; authz.ErrUnauthorized and a "could
+// not confirm" (the Account may exist, so a re-render invites a duplicate)
+// render the plain page. form is captured by value, so the caller sets
+// StepUpFresh first. The CSRF token comes from pg, never from a capture: a
+// step-up rotates the session.
 func createRefusal(form accountCreateForm) writeRefusalRender {
 	return func(w http.ResponseWriter, pg Page, status int, heading, href, label string) {
 		if href != "" || !refusalAnswerable(status) {
@@ -307,35 +199,14 @@ const (
 	editMint
 )
 
-// editRefusal draws a refused role change, Enable or mint as the Account's edit
-// view, with the refusal in the section it came from, above that section's
-// button. mintName and mintTTL are the refused mint's inputs, echoed when they
-// are ones the form could have sent; the step-up password is never echoed.
-//
-// The edit view re-renders for a refusal the caller can answer by editing or
-// retrying it, and only when the refusal carries no link, or the 409 whose link
-// is Back to Accounts (a self-targeted act, the last administrator, a role that
-// changed): the re-render shows the Account's current state, which those ask
-// the operator to read, and the page carries its own Back to Accounts. The
-// plain result page renders everything else:
-//   - authz.ErrUnauthorized (403): the capability layer refused the caller and
-//     no edit changes that (invariant 10);
-//   - a session that ended, which links to sign-in;
-//   - "could not confirm" (500 with a link): the outcome is unknown, and a
-//     re-render would invite a duplicate grant;
-//   - 404, where the Account is gone.
-//
-// The re-render is the Account page, so it makes that page's recorded
-// query_audit read (auditAccountPageRead) and falls back to the result page,
-// carrying the refusal, when that read fails or cannot be recorded, when the
-// Account or its tokens cannot be read, or when the page has no write controls.
-// Its Account, password-status and API Token reads are the capability layer's
-// ControlAccountRead and ControlAPITokenRead, which record only on refusal, so
-// a re-render whose read the layer refuses may add a refuseControl row to the
-// trail beside the act's own refusal (for example after a refused step-up).
-//
-// The CSRF token comes from the pg passed in, never from anything captured
-// earlier: after a successful step-up pg holds the rotated session's token.
+// editRefusal draws a refused role change, Enable or mint as the Account's
+// edit view, in the section it came from; the step-up password is never
+// echoed. It re-renders for a refusal with no link, or the 409 whose link is
+// Back to Accounts; authz.ErrUnauthorized, an ended session, "could not
+// confirm" (a re-render invites a duplicate grant) and 404 render the plain
+// result page, as does any failure of the Account page's own recorded read.
+// The CSRF token comes from pg, never from a capture: a step-up rotates the
+// session.
 func editRefusal(d Deps, r *http.Request, caller capability.Principal, accountID string, section editSection, fresh bool, mintName, mintTTL string) writeRefusalRender {
 	return func(w http.ResponseWriter, pg Page, status int, heading, href, label string) {
 		linkIsBackToAccounts := status == http.StatusConflict && href == accountsScreenPath
@@ -490,20 +361,11 @@ func accountBack(name string, toList bool) backLink {
 	return backLink{Href: accountPagePath(name), Label: "Back to " + name}
 }
 
-// writeFailedWith renders, through render, a refusal the capability layer (or the domain) made.
-// One switch shared by the four non-mint routes, with its classification
-// aligned to api.writeAccountError so the two surfaces agree on what each
-// refusal MEANS.
-//
-// undone names what did not happen; subject names the object in the
-// operator's terms ("the Account", "this token") for the not-found branch.
-//
-// ident is how the CALLING ROUTE addresses its object, which is not always an
-// id: four routes pass the path id, and create passes the submitted NAME,
-// because a name is the only handle it has before the Account exists. The
-// not-found sentence and the log field are worded for both rather than
-// assuming an id, so create can never render "no Account with the id
-// <a name>".
+// writeFailedWith renders, through render, a refusal the capability layer (or
+// the domain) made, classified as api.writeAccountError does so the two
+// surfaces agree. undone names what did not happen; subject names the object
+// for the not-found branch. ident is the route's handle on its object: the path
+// id, or for create the submitted name, so the wording never assumes an id.
 func writeFailedWith(w http.ResponseWriter, pg Page, err error, route, ident, undone, subject string, render writeRefusalRender) {
 	var (
 		status int
@@ -569,7 +431,7 @@ func writeFailedWith(w http.ResponseWriter, pg Page, err error, route, ident, un
 		return
 	default:
 		// "Did not happen" would be a claim this branch cannot back:
-		// capability/accountadmin.go returns an error on a SUCCESSFUL write
+		// capability/accountadmin.go returns an error on a successful write
 		// whose audit append failed (CreateAccount, SetAccountRole,
 		// SetAccountEnabled and MintAPIToken all do). The honest sentence
 		// that does not require distinguishing the wrapped audit error is
@@ -592,12 +454,8 @@ func writeFailed(w http.ResponseWriter, pg Page, err error, route, ident, undone
 
 // writePrelude is the opening every one of the Account write handlers shares:
 // principal, nil-seam check, ParseForm, page. It returns ok=false having
-// already written the response.
-//
-// Secure has already parsed, and refused any unreadable form of, an authenticated
-// unsafe request, so behind it this ParseForm is a no-op. It stays for a handler
-// mounted without Secure, as the tests mount it, so that one never reads a form it
-// has not parsed.
+// already written the response. Behind Secure the ParseForm is a no-op; it
+// stays for a handler mounted without Secure, as the tests mount it.
 func writePrelude(d Deps, w http.ResponseWriter, r *http.Request, title string) (capability.Principal, Page, bool) {
 	caller, ok := principal(w, r)
 	if !ok {
@@ -630,7 +488,7 @@ func pathID(w http.ResponseWriter, r *http.Request, name string, max int) (strin
 
 // handleCreateAccount implements POST /console/new-account/create.
 //
-// ALWAYS step-up. Creating an Account of ANY role and ANY kind brings a new
+// Always step-up. Creating an Account of any role and any kind brings a new
 // principal into existence, and creating an `operator` machine Account is
 // precisely ADR-0009's warning; "only an admin needs a password" would be the
 // narrower rule, and uniform is harder to get wrong.
@@ -670,10 +528,10 @@ func handleCreateAccount(d Deps) http.HandlerFunc {
 			return
 		}
 
-		// Accepted only as an exact member of the closed set — an ABSENT
+		// Accepted only as an exact member of the closed set — an absent
 		// field included. Never defaulted in either direction: a kind
-		// or a role must be ASKED for.
-		// Kind.Valid and Role.Valid are the DOMAIN's own closed sets, asked
+		// or a role must be asked for.
+		// Kind.Valid and Role.Valid are the domain's own closed sets, asked
 		// rather than restated here, so this surface and accounts.Repository
 		// cannot come to disagree about what the sets are.
 		if !kind.Valid() {
@@ -712,23 +570,13 @@ func handleCreateAccount(d Deps) http.HandlerFunc {
 }
 
 // handleSetAccountRole implements POST /console/accounts/{account_id}/role.
-//
-// Step-up ONLY when the change could raise the role. The target's current role
-// comes from d.Accounts.Account, and the write is a compare-and-set against
-// that same role (see this file's header); capability.RoleChangeCouldGrant says why
-// an unknown role on either side is treated as a raise.
-//
-// A submission of the role the target already holds is refused here, writing
-// nothing and auditing nothing. That is Console-only narrowing: the Control API
-// still accepts, and audits, a no-op role change. A self-targeted request
-// skips this check and falls through, so the capability layer refuses AND
+// Step-up only when the change could raise the role (an unknown role, or a
+// failed read, counts as a raise). The write is a compare-and-set on the role
+// read (capability.SetAccountRoleFrom), so a concurrent change is refused with
+// accounts.ErrRoleChanged rather than turning an unstepped lower into a raise.
+// Resubmitting the held role is refused here without an audit row; a
+// self-targeted request skips that check so the capability layer refuses and
 // audits it (ErrSelfTargeted).
-//
-// An absent role is refused in the hint's own words (lowerRoleHint): the
-// Lower role form's current-role option is disabled, so pressing it with that
-// option selected posts no role. A hand-built empty POST meant as a raise gets
-// the same "lower" wording, which is acceptable because the rendered Raise
-// select is required and the page cannot send it.
 func handleSetAccountRole(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, pg, ok := writePrelude(d, w, r, "Accounts")
@@ -757,7 +605,7 @@ func handleSetAccountRole(d Deps) http.HandlerFunc {
 		}
 
 		// A read failure demands step-up rather than skipping it — fail
-		// closed in the FRICTION direction. It does not refuse the act at
+		// closed in the friction direction. It does not refuse the act at
 		// this layer. That is not a promise that a demote is never blocked by
 		// a failing read: the unconditional capability.SetAccountRole this
 		// branch falls back to reads the stored role before its own
@@ -809,14 +657,11 @@ func handleSetAccountRole(d Deps) http.HandlerFunc {
 }
 
 // handleSetAccountEnabled implements POST /console/accounts/{account_id}/enabled.
-//
-// Step-up iff the act is an ENABLE. Decided from the request alone, before any
-// read, so this route has no TOCTOU, unlike the role route above. Its one read
-// comes after a successful write and only picks the destination.
-//
-// A Disable made from the list's row posts from=list (the confirmation page
-// carries it) and returns to the list; anything else returns to the Account
-// page. PostFormValue reads the body only, so a query-string from is ignored.
+// Step-up iff the act is an enable, decided from the request alone before any
+// read, so this route has no TOCTOU. Its one read, after a successful write,
+// only picks the destination. A Disable from the list's row posts from=list
+// and returns there; anything else returns to the Account page. PostFormValue
+// reads the body only, so a query-string from is ignored.
 func handleSetAccountEnabled(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, pg, ok := writePrelude(d, w, r, "Accounts")
@@ -830,7 +675,7 @@ func handleSetAccountEnabled(d Deps) http.HandlerFunc {
 
 		// Exactly "true" or "false". An absent or unrecognised value is a
 		// refusal, never a default: the boolean must not be inferred from
-		// silence in EITHER direction.
+		// silence in either direction.
 		submitted := r.PostFormValue("enabled")
 		if submitted != "true" && submitted != "false" {
 			editRefusal(d, r, caller, id, editState, stepUpFresh(d, r), "", "")(w, pg, http.StatusBadRequest,
@@ -868,16 +713,11 @@ func handleSetAccountEnabled(d Deps) http.HandlerFunc {
 	}
 }
 
-// ttlChoices is the mint form's CLOSED vocabulary. A human Account's form
-// preselects the capability layer's default lifetime; a machine Account's form
-// has no default (ttlOptions leaves it out).
-//
-// A closed select rather than a free-form number, for the reason
-// api/accounts.go gives for making ttl_seconds a POINTER: a forgotten field
-// must never silently mint an immortal credential. The default arrives as the
-// explicit value "default", never as a missing field. Zero means "does not
-// expire", which is legitimate — it is what a long-lived CI credential wants
-// — but it has to be ASKED for.
+// ttlChoices is the mint form's closed vocabulary. A human Account's form
+// preselects the capability layer's default lifetime; a machine Account's has
+// none. A closed select, so a forgotten field never silently mints an immortal
+// credential: the default arrives as the value "default", and zero ("does not
+// expire") has to be asked for.
 var ttlChoices = []struct {
 	Value   string
 	Label   string
@@ -907,17 +747,10 @@ func ttlFor(value string) (capability.APITokenLifetime, bool) {
 }
 
 // mintedView is the view type in this package with a field a secret can
-// occupy, and Token is that field; the harnessView it carries is the other view
-// type a secret can occupy. It exists for exactly one render.
-//
-// LogValue redacts Token. accounts.Plaintext redacts under String, GoString,
-// LogValue and MarshalJSON — but Token is a PLAIN STRING, because Reveal() has
-// already been called by the time it lands here, so every one of those
-// protections is gone. This method is what puts one of them back on the only
-// shape that still carries the secret, matching accounts.APIToken.LogValue's
-// precedent. It is not decoration: it is the structural half of "the plaintext
-// never reaches a log", and it survives a future handler edit in a way a
-// buffer assertion in one test does not.
+// occupy, and Token is that field; the harnessView it carries is the other.
+// It exists for exactly one render. Token is a plain string because Reveal()
+// has already run, so LogValue puts back the redaction accounts.Plaintext
+// gave: the structural half of "the plaintext never reaches a log".
 type mintedView struct {
 	AccountName string
 	TokenID     string
@@ -953,12 +786,10 @@ func (v mintedView) LogValue() slog.Value {
 
 // handleMintAPIToken implements POST /console/accounts/{account_id}/tokens.
 //
-// ALWAYS step-up: minting brings a new credential into existence.
-//
-// THIS IS THE ONE WRITE ROUTE THAT DOES NOT POST-REDIRECT-GET, because the
-// plaintext must never enter a URL, a Location header, a query string or a
-// browser history entry. It renders 200 with the secret in the body, once,
-// with Cache-Control: no-store set explicitly.
+// Always step-up: minting brings a new credential into existence. It never
+// post-redirect-gets: the plaintext must never enter a URL, a Location header
+// or browser history, so it renders 200 in the body once, with Cache-Control:
+// no-store.
 func handleMintAPIToken(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, pg, ok := writePrelude(d, w, r, "Accounts")
@@ -996,20 +827,14 @@ func handleMintAPIToken(d Deps) http.HandlerFunc {
 		}
 
 		// pg was passed to requireStepUp by pointer, so this render carries the
-		// ROTATED session's CSRF token, with no redirect in between.
+		// rotated session's CSRF token, with no redirect in between.
 		tok, plaintext, err := d.AccountAdmin.MintAPIToken(r.Context(), caller, id, name, lifetime)
 		if err != nil {
-			// MINT CAN FAIL WITH A LIVE CREDENTIAL ALREADY IN THE STORE.
-			// capability.MintAPIToken returns a live tok AND a live plaintext
-			// together with a non-nil error when the mint succeeded and the
-			// audit append failed. So this branch is reachable with a token
-			// that exists and whose secret this process is about to discard
-			// unrendered — which is the right thing to do with it, and is why
-			// the id is logged and the page says to go and look.
-			//
-			// tok.ID is documented "safe to log" (accounts/tokens.go) and it
-			// is the operator's only handle on such a token. plaintext is
-			// never passed to slog in any form.
+			// A mint can fail with a live credential already in the store:
+			// capability.MintAPIToken returns a live tok and plaintext with a
+			// non-nil error when the audit append failed. The secret is
+			// discarded unrendered; tok.ID is logged (safe to log) as the
+			// operator's only handle on it. plaintext never reaches slog.
 			w.Header().Set("Cache-Control", "no-store")
 			if isMintRefusal(err) {
 				writeFailedWith(w, pg, err, mintAPITokenPattern, id, "Nothing was minted.", "Account", refuse(true))
@@ -1027,26 +852,12 @@ func handleMintAPIToken(d Deps) http.HandlerFunc {
 			return
 		}
 
-		// Set BEFORE any write. Render (layout.go) sets only Content-Type, so
-		// nothing overwrites this. Rendered Console pages do not set it today;
-		// this response is the one that must not sit in a shared cache or come
-		// back on a back button.
-		// The Account's NAME, for the heading and the back link, comes from a
-		// read rather than from a hidden form field: echoing a caller-supplied
-		// one back would let the page name an Account that is not the one the
-		// credential belongs to. Best-effort — a failed read costs the link
-		// to the Account page (it falls back to the list), never the render of
-		// the secret, which is the one thing this response exists to do.
-		//
-		// It is not free, and the cost is named rather than discovered: this
-		// is a SECOND ControlAccountRead authorization on the mint path, and a
-		// refusal of it writes its own refuseControl row in the trail. Both
-		// are acceptable — the alternative is echoing a caller-supplied name
-		// back onto the page that reveals a credential.
-		//
-		// The same read gives the Account's kind, which decides whether the
-		// Gleipnir block is rendered; a failed read leaves it empty and drops
-		// only that block.
+		// Set before any write: this response must not sit in a shared cache
+		// or come back on a back button.
+		// The Account's name and kind come from a read, never from a hidden
+		// field, so the page cannot name an Account the credential is not on.
+		// A failed read costs the link and the Gleipnir block, never the
+		// secret's render; a refused read adds its own refuseControl row.
 		accountName := ""
 		var kind accounts.Kind
 		if target, readErr := d.Accounts.Account(r.Context(), caller, id); readErr == nil {
@@ -1111,17 +922,10 @@ func isMintRefusal(err error) bool {
 
 // handleRevokeAPIToken implements POST /console/api-tokens/{token_id}/revoke.
 //
-// NO step-up, and no password field is rendered or read. Revocation grants
-// nothing — it is the incident instrument, and an emergency brake that costs a
-// password is one people route around at exactly the wrong moment (owner
-// decision, 2026-09-19).
-//
-// The route carries only a token ID, so the confirmation page posts the owning
-// Account's ID as a hidden hint that says only where to land. It is accepted
-// only if the registry lists this token on that Account; an empty, overlong or
-// mismatched hint, or a failed read, falls back to the list. A hand-built form
-// therefore cannot make the result line name an Account the token is not on.
-// The write itself never reads the hint.
+// No step-up: revocation grants nothing, and an incident instrument that costs
+// a password is one people route around (accounts-and-access.md). The owning
+// Account's ID arrives only as a landing hint, accepted only if the registry
+// lists this token on that Account; the write never reads it.
 func handleRevokeAPIToken(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, pg, ok := writePrelude(d, w, r, "Accounts")

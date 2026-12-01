@@ -1,34 +1,12 @@
 package console
 
-// cancel.go is the Console's Cancel control (specs 13 and 04): a form
-// on Job detail and on Activity that asks the capability layer to
-// stop a Job's Tasks.
-//
-// This was the Console's FIRST route to reach the capability layer's WRITE
-// path. Every OTHER route in this package (seams.go's header) only ever
-// reads. Cancel is not an execution route: it cannot run anything — it can
-// only ask something already running to stop. Cancel only ever asks:
-// undispatched Tasks are marked cancelled, in-flight ones are asked over their
-// Tunnels, and the request itself changes no outcome that is already true.
-//
-// # Import-scope
-//
-// This file was the Console's FIRST importer of internal/authz. It names
-// exactly one symbol from it: the authz.ErrUnauthorized sentinel, used only to
-// RECOGNIZE a refusal the capability layer already made and RENDER it. It
-// does not construct, name, or call a role gate — no_dispatch_test.go's
-// authz allowlist (package-wide, not per-file) enforces that structurally,
-// not by convention.
-//
-// # Who decides
-//
-// The role floor is operator (execution.md §Cancellation); the SCOPE
-// beyond that floor differs by Account kind — a human Account may cancel any
-// Job, a machine Account only a Job it requested — and that
-// distinction, like the floor itself, is decided in the capability layer,
-// not here. It and the audit row are the capability layer's, exactly as
-// invariant 10 requires: this file renders what capability.Execution.CancelJob
-// decided, and decides nothing itself.
+// cancel.go is the Console's Cancel control (13-job-detail.md, 04-activity.md):
+// a form on Job detail and on Activity that asks the capability layer to stop a
+// Job's Tasks. It cannot run anything; the request changes no outcome that is
+// already true. The role floor (execution.md, Cancellation), the per-kind
+// scope and the audit row are capability.Execution.CancelJob's, never this
+// file's (invariant 10). It imports authz only to recognise
+// authz.ErrUnauthorized, which no_dispatch_test.go's allowlist enforces.
 
 import (
 	"context"
@@ -42,15 +20,9 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// JobCanceller is one of the write seams this package holds (with
-// AccountAdministrator, TagWriter and PolicyAliasWriter). It lives here,
-// rather than on seams.go, because seams.go's header says every seam there is
-// read-only — a write seam is deliberately the exception, and gets its own file
-// to keep that claim true of seams.go without qualification.
-//
-// *capability.Execution satisfies it. The single method mirrors
-// capability.Execution.CancelJob's signature exactly: the role floor and the
-// audit row are decided and recorded there, never here.
+// JobCanceller is one of this package's write seams, kept off seams.go so that
+// file stays read-only. *capability.Execution satisfies it; the role floor and
+// the audit row are decided and recorded there, never here.
 type JobCanceller interface {
 	CancelJob(ctx context.Context, p capability.Principal, jobID string) error
 }
@@ -141,7 +113,7 @@ func handleCancelJob(d Deps) http.HandlerFunc {
 			// "Did not complete" would be a claim this branch cannot back:
 			// CancelJob returns an error here even when disp.cancel itself
 			// succeeded and only RecordCancel failed to write, in which
-			// case Tasks WERE stopped. The raw error is logged, not echoed
+			// case Tasks were stopped. The raw error is logged, not echoed
 			// to the screen, matching readFailed's convention (screen.go)
 			// of naming the failure in the operator's terms rather than
 			// printing the underlying error text.

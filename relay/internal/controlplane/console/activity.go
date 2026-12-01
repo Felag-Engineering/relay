@@ -1,73 +1,13 @@
 package console
 
-// activity.go is the live stream and the audit trail, deliberately ONE surface
-// (spec 04).
-//
-// # Why one screen and not two
-//
-// "What is happening" and "what happened" are the same events read at different
-// distances. Building them as two screens means two renderers of one event type,
-// and two renderers of one event type drift: the live view gains a chip the
-// history view lacks, the history view gains a filter the live view cannot
-// express, and eventually an operator watching the stream and an auditor reading
-// the trail disagree about what the fleet did. Same rows, same chips, one
-// renderer — live tail on is "now", filtered is history.
-//
-// # Where the Job-grained collapse happens
-//
-// IN SQL, not here. auditsink writes ONE DISPATCH RECORD PER NODE RESULT, so a
-// 4,000-Node Job is 4,000 audit rows and any audit page (max 500) of it
-// collapses to a single row — which satisfies "one row" by losing the Jobs
-// list. So dispatch rows are served by capability.QueryJobs, whose store
-// implementation returns one row per Job with an EXACT per-outcome tally
-// computed in the aggregate. The cost is FLAT from 3 Nodes to 10,000: the same
-// "bounded by construction, not capped after the fact" doctrine job.go states.
-//
-// Only tool calls are rows: dispatches, and the approvals, refusals,
-// Preflights, reads and cancels that come from capability.QueryAudit.
-// Freeze transitions, Node revokes, Enrollment Token events and other
-// non-call records stay on the trail without being drawn here (spec 04,
-// Grain; owner decision 2026-10-01). Sign-ins, step-up, Account changes and
-// API Token mints and revokes are NOT among them either — those change who
-// can get in rather than what happened to the fleet, and they are the
-// admin-only Access screen's rows instead (access.go, spec 20, D17).
-//
-// # The two lanes, and their page boundary
-//
-// The two lanes page INDEPENDENTLY, each with its own opaque keyset cursor, and
-// the rendered page is both pages merged by time. Every row from both is
-// rendered — the merge is never truncated, because losing rows from an audit
-// trail is the one thing this screen must never do. The consequence is stated
-// on the page: a page boundary is not a single instant unless a `kind` filter
-// has left only one lane running, which is exactly the Jobs-list case.
-//
-// # Why the live lane renders NOTHING
-//
-// It counts, and the click reloads. Spec 11: "reload the affected region rather
-// than splicing", and "incoming events queue behind an explicit control. Build
-// it once." Any script that built a row would be a SECOND RENDERER of
-// activityRow and a second implementation of NewOutcomeBar's minority-floor and
-// growWeight quantisation — which is what spec 04's fourth acceptance criterion
-// forbids. So the client only ever bumps a counter and sets one data-jobstate
-// attribute on a row already on screen.
-//
-// The trade-off that buys, recorded rather than discovered: THE OUTCOME BAR
-// DOES NOT REPAINT LIVE. A Job that finishes while the page is open says so, in
-// place, and the counts arrive on the explicit reload.
-//
-// # The collapse and Console reads
-//
-// Kept in callfeed.go. The order is fixed:
-// reads made from a Console session are left out in the fetch (fetchActivity),
-// then consecutive identical rows fold, and only then does Cancel attach, so
-// each running Job keeps exactly one Cancel.
-//
-// # There is no Jobs destination
-//
-// This screen filtered to dispatch IS the Jobs list (open decision D6), and it
-// is structural: with `?kind=dispatch` the audit lane is not queried at all.
-// The filter is a linkable URL state rather than a widget an operator has to
-// reconstruct, which is what makes "the Jobs list" a thing you can send someone.
+// activity.go is the live stream and the audit trail as one surface
+// (04-activity.md): one renderer, so the live view and the history cannot drift.
+// Dispatch rows come Job-grained from capability.QueryJobs, which tallies
+// outcomes in the store, so cost is flat from 3 Nodes to 10,000; every other
+// tool call comes from capability.QueryAudit. The two lanes page
+// independently and every row of both renders. The live client only counts
+// and flips one attribute, never builds a row (11-console-shell.md), so the
+// outcome bar repaints on reload. With `?kind=dispatch` it is the Jobs list.
 
 import (
 	"context"
@@ -94,7 +34,7 @@ import (
 // Code constants, unreachable from any request (invariant 11), and both page
 // sizes are far below capability.MaxPageSize, which clamps them again on the
 // way through the read lane. The export re-runs the same filter across at most
-// exportPages pages PER LANE and says so in its own final row: an unbounded
+// exportPages pages per lane and says so in its own final row: an unbounded
 // export is an unbounded read of the trail behind one link.
 const (
 	jobPageSize   = 25
@@ -124,7 +64,7 @@ const (
 	rowRead     rowKind = "read"
 	rowRefusal  rowKind = "refusal"
 
-	// rowAccess is NOT an Activity family: it marks a kind that belongs to
+	// rowAccess is not an Activity family: it marks a kind that belongs to
 	// the Access screen (access.go, spec 20) instead — sign-in, step-up,
 	// account and api-token records. It is deliberately never in
 	// rowKindOrder, so no default Kinds filter and no chip filter this
@@ -133,7 +73,7 @@ const (
 	// ?kind=nonesuch does (spec 04's "not on this screen, for any role").
 	rowAccess rowKind = "access"
 
-	// rowNotACall is NOT an Activity family either: it marks a trail record
+	// rowNotACall is not an Activity family either: it marks a trail record
 	// that is not a tool call — Freeze transitions, Node revokes, Enrollment
 	// Token events, protocol_violation, revoked Node dials, and any kind nobody has classified
 	// (spec 04, Grain; owner decision 2026-10-01). Like rowAccess it is never
@@ -143,7 +83,7 @@ const (
 )
 
 // rowKindOrder is every family, in the order the chips render. It is also the
-// set kindsOfFamily must be TOTAL over.
+// set kindsOfFamily must be total over.
 var rowKindOrder = []rowKind{
 	rowDispatch, rowPlan, rowApproval, rowRefusal, rowRead, rowCancel,
 }
@@ -187,7 +127,7 @@ func kindOf(k string) rowKind {
 	}
 }
 
-// kindsByFamily is the INVERSE of kindOf, computed once from audit.Kinds()
+// kindsByFamily is the inverse of kindOf, computed once from audit.Kinds()
 // rather than hand-written beside it.
 //
 // Derived, not enumerated, because the two lists would have to agree and only
@@ -208,16 +148,13 @@ func buildKindsByFamily() map[rowKind][]string {
 // noSuchAuditKind is a kind no Record can carry. It is what kindsOfFamily
 // returns for a family the audit vocabulary has nothing in.
 //
-// This exists because capability.AuditFilter's contract is that THE ZERO VALUE
-// MATCHES EVERY ROW: an empty Kinds slice means ALL KINDS, not none. So a
-// filter derived from a family with no kinds would not narrow the trail, it
-// would render the WHOLE trail under that family's heading — the exact failure
-// a filter must never have. Matching nothing is the truthful answer, and this
-// is how it is spelled.
+// capability.AuditFilter matches every row for an empty Kinds slice, so a
+// filter from a family with no kinds would render the whole trail under that
+// family's heading. Matching nothing is the truthful answer.
 const noSuchAuditKind = "\x00no-such-audit-kind"
 
-// kindsOfFamily returns the audit kinds a row family covers. It is TOTAL over
-// rowKind and NEVER returns an empty slice — see noSuchAuditKind.
+// kindsOfFamily returns the audit kinds a row family covers. It is total over
+// rowKind and never returns an empty slice — see noSuchAuditKind.
 func kindsOfFamily(f rowKind) []string {
 	ks := kindsByFamily[f]
 	if len(ks) == 0 {
@@ -226,20 +163,14 @@ func kindsOfFamily(f rowKind) []string {
 	return append([]string(nil), ks...)
 }
 
-// activityLaneExcluded is the audit vocabulary the DEFAULT feed does not
-// request from the trail lane, each with a reason:
+// activityLaneExcluded is the audit vocabulary the default feed does not
+// request from the trail lane:
+//   - dispatch and dispatch_intent are served Job-grained by QueryJobs;
+//   - read is the trail's own read records, two of them written by every view
+//     of this screen, left out so it does not fill with itself being read.
 //
-//   - dispatch — served Job-grained by QueryJobs. A dispatch record is
-//     per-Node, and four thousand of them are one row.
-//   - dispatch_intent — the Job-level intent record, also served by
-//     QueryJobs: it is the Job row's Recording state, not a row of its own.
-//   - read — the trail's OWN read records, including the two this screen
-//     writes on every page view (capability's read lane records every query).
-//     Left out of the default feed so the screen does not fill with itself
-//     being read; one click away through the `read` chip.
-//
-// Both are ONE CLICK AWAY, reachable as their own family. activityAccessKinds
-// below is excluded too, but is not: see its own comment.
+// Each is one click away as its own family. activityAccessKinds is excluded
+// too, but is not: see its own comment.
 var activityLaneExcluded = []string{audit.KindDispatch, audit.KindDispatchIntent, audit.KindRead}
 
 // activityAccessKinds is every kind Access (spec 20) owns — accessAllKinds
@@ -272,11 +203,11 @@ func defaultTrailKinds() []string {
 	return out
 }
 
-// activityRow is one rendered event — the ONE renderer, fed by two
+// activityRow is one rendered event — the one renderer, fed by two
 // constructors (dispatchRowFromJob and eventRowFromTrail) and rendered by one
 // template block.
 //
-// It carries NO Stdout, Stderr, Output or Truncated field, at any age. Neither
+// It carries no Stdout, Stderr, Output or Truncated field, at any age. Neither
 // seam behind it has one either (ADR-0025), so there is nothing here to strip.
 type activityRow struct {
 	Kind rowKind
@@ -292,7 +223,7 @@ type activityRow struct {
 	Summary string
 
 	// Principal and Verified are the trust chip. OnBehalfOf is the asserted
-	// lane and is rendered as a SEPARATE, dashed chip — never merged into the
+	// lane and is rendered as a separate, dashed chip — never merged into the
 	// verified one. A jailbroken AI-agent can assert anything it likes; the whole
 	// point of the two-chip grammar is that it cannot make its claim look like
 	// something the Relay checked.
@@ -303,7 +234,7 @@ type activityRow struct {
 	// RequesterKind is "human" or "machine" as the Job row recorded it when
 	// the Job was created (capability.JobSummary.RequesterKind), and empty
 	// everywhere else: on a Job that recorded none, and on every non-dispatch
-	// row, whose audit record carries no kind. It is NEVER looked up from the
+	// row, whose audit record carries no kind. It is never looked up from the
 	// Account registry, which would report the Account's kind today and
 	// relabel history once an Account is converted (04-activity.md, "Kind is
 	// never read from the registry").
@@ -325,15 +256,10 @@ type activityRow struct {
 	JobID   string
 	JobHref string
 
-	// LiveHandle marks the row the live client may flip: the DISPATCH row for
-	// a Job, and only that.
-	//
-	// It is a separate flag from JobID because several trail rows carry a Job
-	// id without being that Job — a job_cancel names the Job it cancelled. The
-	// client looks a row up by '.ev[data-job-id="..."]' and takes the first
-	// match, so putting the handle on every row that mentions a Job would let
-	// a cancellation row be relabelled "completed after this page was
-	// rendered", which is a sentence about the wrong row.
+	// LiveHandle marks the row the live client may flip: the dispatch row for
+	// a Job, and only that. Other rows carry a Job id (a job_cancel names the
+	// Job it cancelled), and the client flips the first '.ev[data-job-id]'
+	// match, so a handle on them would relabel the wrong row.
 	LiveHandle bool
 
 	// OpIsLink says the row's head renders the Operation as a link to the
@@ -343,14 +269,14 @@ type activityRow struct {
 	OpIsLink bool
 
 	// AccountID is the verified Account ID, empty when none was verified. It is
-	// exported ONLY so it joins the collapse key (activityCollapseKey): two
+	// exported only so it joins the collapse key (activityCollapseKey): two
 	// Accounts sharing a display name must never fold into one row. It is never
 	// rendered.
 	AccountID string
 
 	// Calls is how many calls this row stands for: 1 unless the collapse folded
 	// a run of consecutive identical rows into it. FirstWhen is the When of the
-	// OLDEST call in such a run, in the same absolute UTC format as When, and is
+	// oldest call in such a run, in the same absolute UTC format as When, and is
 	// set only when Calls is above 1.
 	Calls     int
 	FirstWhen string
@@ -379,7 +305,7 @@ type activityRow struct {
 	// Resolved is Total minus Unresolved, drawn as "resolved of total" on a
 	// Running row.
 	Resolved int
-	// RawExecTier marks a Job whose ActionKind is Raw Exec. It is the ONLY
+	// RawExecTier marks a Job whose ActionKind is Raw Exec. It is the only
 	// source of "this is the Raw Exec tier"; it is never inferred from a name.
 	RawExecTier bool
 	// AwaitingRecord is a Running row with no audit-joined field joined yet:
@@ -393,17 +319,10 @@ type activityRow struct {
 	RunningHref string
 
 	// Unrecorded marks a dispatch the Relay cannot attribute, and Pending
-	// distinguishes the two reasons — which are DIFFERENT CLAIMS and must not
-	// share a sentence.
-	//
-	// The Job engine writes its audit record after the dispatch returns, so a
-	// Job with Tasks still unresolved has no requester YET; that is normal and
-	// temporary, and the row says the attribution is coming. A Job whose Tasks
-	// have ALL resolved and still has no requester is not waiting for
-	// anything: the trail should carry a dispatch record for it and does not.
-	// Spec 04 legislates about exactly that row — "if attribution is missing,
-	// that is a bug to surface, not a blank to render" — so it is surfaced as
-	// one instead of promising an attribution that will never arrive.
+	// says which of two different claims: a Job with Tasks unresolved has no
+	// requester yet, because the Job engine writes its audit record after the
+	// dispatch returns; one whose Tasks have all resolved and still has none
+	// is missing its record, a bug to surface (04-activity.md), not a wait.
 	Unrecorded bool
 	Pending    bool
 
@@ -411,7 +330,7 @@ type activityRow struct {
 
 	// GrantID is set only when a batch/window Grant released this dispatch.
 	// Rendered separately from ApprovalID because the distinction — "a human
-	// approved THIS plan" versus "a human approved a window this plan fell
+	// approved this plan" versus "a human approved a window this plan fell
 	// inside" — is one an auditor needs and cannot recover from the approval
 	// id alone.
 	GrantID string
@@ -427,10 +346,10 @@ type activityRow struct {
 	Reason string
 }
 
-// activityFilter is this screen's LINKABLE STATE, parsed from the URL and
+// activityFilter is this screen's linkable state, parsed from the URL and
 // rendered back into every link on the page.
 //
-// Everything except Q reaches a SEAM rather than being applied to the fetched
+// Everything except Q reaches a seam rather than being applied to the fetched
 // page, which is the difference between a filter and a highlighter: a filter
 // applied in Go after a page of 50 comes back returns three rows and an
 // "older" link, and an operator reads that as "three things happened".
@@ -448,7 +367,7 @@ type activityFilter struct {
 	// The relative window or explicit range, shared with Access.
 	timeRange
 
-	// Q refines the FETCHED PAGE by substring, and nothing else. It is
+	// Q refines the fetched page by substring, and nothing else. It is
 	// labelled as such on the screen: inventing a second query grammar here
 	// would guarantee it and the read lane's disagree about what
 	// `outcome:denied` means.
@@ -470,17 +389,10 @@ type activityFilter struct {
 	Running runningPos
 }
 
-// lanePos is where one lane is, and whether it has anywhere left to go.
-//
-// Done is not a convenience. The two lanes page INDEPENDENTLY, so one runs out
-// before the other, and an empty cursor in the URL is indistinguishable from
-// "start from the top" — so an exhausted lane silently RESTARTED AT PAGE ONE
-// on the next "Older", re-rendering its newest rows under an older heading and
-// always reporting another page, which made the "Older" chain infinite. That
-// is the mirror image of losing rows from an audit trail, and this screen must
-// not do either. So exhaustion is REPRESENTABLE IN THE URL, as its own
-// parameter rather than as a sentinel value inside an opaque cursor the store
-// owns the encoding of.
+// lanePos is where one lane is, and whether it has anywhere left to go. Done
+// makes exhaustion representable in the URL: the lanes page independently,
+// and an empty cursor means "start from the top", so without it an exhausted
+// lane would restart at page one and make the "Older" chain infinite.
 type lanePos struct {
 	Cursor string
 	Done   bool
@@ -491,7 +403,7 @@ type lanePos struct {
 const queryLaneName = "the audit and Job query lane"
 
 // lanePosAfter is where a lane stands once it has returned next as its next
-// page: an empty next means the lane ran out, which travels as FINISHED rather
+// page: an empty next means the lane ran out, which travels as finished rather
 // than as an empty cursor that the next request would read as page one.
 func lanePosAfter(next string) lanePos { return lanePos{Cursor: next, Done: next == ""} }
 
@@ -535,7 +447,7 @@ func (t timeRange) setParams(v url.Values) {
 // parseTimeRange reads a relative window or an explicit range out of the
 // window, since and until query values, returning a note for anything it could not read.
 //
-// A value it does not understand is DROPPED AND NAMED, never silently
+// A value it does not understand is dropped and named, never silently
 // applied as something else: a time range that quietly became "everything"
 // is how an auditor concludes an event did not happen. The note strings are
 // load-bearing beyond this file — activity_test.go and standing_notes_test.go
@@ -593,7 +505,7 @@ func parseTimeRange(q url.Values, now time.Time) (timeRange, []string) {
 // parseActivityFilter reads the filter out of the URL, returning a note for
 // anything it could not read.
 //
-// A value it does not understand is DROPPED AND NAMED, never silently applied
+// A value it does not understand is dropped and named, never silently applied
 // as something else: a time range that quietly became "everything" is how an
 // auditor concludes an event did not happen.
 func parseActivityFilter(r *http.Request, now time.Time) (activityFilter, string) {
@@ -617,7 +529,7 @@ func parseActivityFilter(r *http.Request, now time.Time) (activityFilter, string
 	}
 
 	var notes []string
-	// The read lane bounds this field and REFUSES a longer one (capability's
+	// The read lane bounds this field and refuses a longer one (capability's
 	// validateOnBehalfOf). Catching it here turns a 500 on a hand-built URL
 	// into a page that says which value was too long, which is the same
 	// courtesy the time range gets below.
@@ -722,7 +634,7 @@ func (f activityFilter) narrowing() bool {
 }
 
 // withKind returns the filter with a different kind and no cursors — what a
-// chip links to. Selecting the current kind CLEARS it, so a chip is a toggle.
+// chip links to. Selecting the current kind clears it, so a chip is a toggle.
 func (f activityFilter) withKind(k rowKind) activityFilter {
 	if f.Kind == string(k) {
 		f.Kind = ""
@@ -744,7 +656,7 @@ type activityView struct {
 	// Note carries anything parseActivityFilter could not read.
 	Note string
 
-	// UnknownKind is set when ?kind= named no family at all. NOTHING is
+	// UnknownKind is set when ?kind= named no family at all. Nothing is
 	// queried in that case: an unrecognised filter must not fall back to
 	// "everything", which is the one direction a filter must never fail.
 	UnknownKind string
@@ -765,15 +677,12 @@ type activityView struct {
 	ResetHref  string
 	ExportHref string
 
-	// ReadsLeftOutHref is set ONLY when no kind filter is set — the one case
-	// in which the feed leaves the `read` family out (activityLaneExcluded).
-	// It is the `read` chip's target with `?console=show` added. Reads made
-	// from this Console are hidden by default, and every load of this screen
-	// is one, so the chip's own target can be a second empty feed; this link
-	// must always lead to the reads. It keeps every other filter (an Account,
-	// a window). The template draws the read-records sentence beside the kind
-	// chips from it: a responder filtering to one Account must be told, where
-	// they are looking, that its enumeration is not in this feed.
+	// ReadsLeftOutHref is set only when no kind filter is set, the one case
+	// in which the feed leaves the `read` family out. It is the `read` chip's
+	// target with `?console=show` added, keeping every other filter: reads
+	// made from this Console are hidden by default, and this link must always
+	// lead to the reads, so a responder filtering to one Account is told its
+	// enumeration is not in this feed.
 	ReadsLeftOutHref string
 
 	Live Live
@@ -824,24 +733,17 @@ type activityView struct {
 	StreamNarrowedBeyondRunningNow bool
 }
 
-// kindChip is one family link. It carries NO COUNT, deliberately: a count is
-// computable only with the entire window in memory. Counting per family
-// across a paginated trail would take one aggregate query per family, each of
-// which writes its own read record — one extra row in the append-only trail
-// for every number it would print. job.go states the rule this follows: a
-// page that prints a number it did not compute has nothing to offer an
-// operator.
-//
-// The cost, stated: the chips now show every family, including ones with no
-// rows in the current range. They are a map of the vocabulary, not a summary
-// of the page.
+// kindChip is one family link. It carries no count: counting per family
+// across a paginated trail takes one aggregate query each, and each writes its
+// own read record into the trail. The chips are a map of the vocabulary, not
+// a summary of the page.
 type kindChip struct {
 	Kind    rowKind
 	Current bool
 	Href    string
 }
 
-// choice is one option in a filter select. Built in Go from the SAME closed
+// choice is one option in a filter select. Built in Go from the same closed
 // vocabularies the rows render from, so a filter can never offer a value no
 // row could carry.
 type choice struct {
@@ -968,7 +870,7 @@ func (v *activityView) fill(d Deps, caller capability.Principal, f activityFilte
 	jobNext, auditNext := fetch.JobNext, fetch.AuditNext
 	v.Rows = fetch.Rows
 
-	// What the filter SELECTS decides whether the Console-read rule is
+	// What the filter selects decides whether the Console-read rule is
 	// stated, not which lane this page position happened to run, so an Older
 	// page whose trail lane is finished still states it.
 	v.ShowConsole = f.ShowConsole
@@ -1002,8 +904,8 @@ func (v *activityView) fill(d Deps, caller capability.Principal, f activityFilte
 	v.RunningNow = buildRunningNow(rn, f, d.now(), cancelOffered(d, accounts.Role(caller.Role)))
 	linkRunningRows(v.Rows, v.RunningNow)
 
-	// BOTH lane positions travel, always, and a lane that came back with
-	// no Next travels as FINISHED rather than as an empty cursor. "Older"
+	// Both lane positions travel, always, and a lane that came back with
+	// no Next travels as finished rather than as an empty cursor. "Older"
 	// is drawn only while some lane has a real next page, so the chain
 	// terminates instead of looping over a restarted lane forever.
 	nextJob, nextAudit := f.Job, f.Audit
@@ -1085,24 +987,12 @@ func activityLive(d Deps, f activityFilter, ranJob bool, rn runningNowView) (Liv
 const liveCountTitle = "Job events, not rows: unfiltered by this page, and one Job can announce itself repeatedly."
 
 // activityCollapseKey is the collapse's key for one row, and whether the row
-// may fold at all.
-//
-// The key is every exported field of the row except When, FirstWhen and Calls:
-// a superset of what the template renders. encoding/json
-// serialises exactly the exported fields and html/template can only read
-// exported fields, so any field the template renders is in the key by
-// construction, with no hand-kept list. Some exported fields are not rendered
-// (AccountID and Resolved among them); including them can only stop a fold,
-// never cause one. The unexported at is left out, and is not
-// rendered. activityRow holds slices (Outcomes.Segments), so == cannot compare
-// rows the way it compares agentCall.
-//
-// A Job row stands for one Job and carries the live handle, so it never
-// folds. A denial is the highest-information row on a trust surface and never
-// folds either (Agents' rule); on this screen a denied outcome reaches the
-// feed mainly on Job rows, which the first rule already excludes, so this is
-// the guard for any trail row that renders one. A Marshal error is
-// "not collapsible": an error never causes a fold.
+// may fold at all. The key is the row's JSON minus When, FirstWhen and Calls:
+// html/template reads only exported fields and encoding/json writes exactly
+// them, so every rendered field is in the key by construction; an extra field
+// can only stop a fold. A Job row (it carries the live handle) and a denial
+// (the highest-information row on a trust surface) never fold, and neither
+// does a row that fails to marshal.
 func activityCollapseKey(r activityRow) (string, bool) {
 	if r.Kind == rowDispatch || r.Outcome == jobs.OutcomeName(jobs.OutcomeDeniedByPolicy) {
 		return "", false
@@ -1115,7 +1005,7 @@ func activityCollapseKey(r activityRow) (string, bool) {
 	return string(b), true
 }
 
-// collapseActivityRows folds each run of CONSECUTIVE identical rows (spec 04,
+// collapseActivityRows folds each run of consecutive identical rows (spec 04,
 // "Polling") into one row carrying its call count. Rows arrive
 // newest-first, so the row folded in is older and FirstWhen ends up the oldest
 // call's When. See foldRuns for why it never reaches past an adjacent row.
@@ -1133,10 +1023,10 @@ func activityLaneKinds(f activityFilter) []string {
 	return kinds
 }
 
-// activityLanes decides which lanes a filter SELECTS. Whether a selected lane
+// activityLanes decides which lanes a filter selects. Whether a selected lane
 // still has anything to give is lanePos's question, answered by the caller.
 //
-// known=false means ?kind= named no family. The caller queries NOTHING in that
+// known=false means ?kind= named no family. The caller queries nothing in that
 // case rather than falling back to both lanes: a filter nobody recognises must
 // narrow to nothing, never widen to everything.
 func activityLanes(f activityFilter) (jobLane bool, trailKinds []string, known bool) {
@@ -1144,7 +1034,7 @@ func activityLanes(f activityFilter) (jobLane bool, trailKinds []string, known b
 	case f.Kind == "":
 		return true, activityTrailKinds, true
 	case f.Kind == string(rowDispatch):
-		// THE JOBS LIST. The audit lane is not queried at all — assertable as
+		// The Jobs list. The audit lane is not queried at all — assertable as
 		// a call count, not as a claim about what rendered.
 		return true, nil, true
 	default:
@@ -1230,7 +1120,7 @@ func fetchJobLane(ctx context.Context, d Deps, caller capability.Principal, f ac
 	}
 	outcome := outcomeFromLabel(f.Outcome)
 	for _, sum := range res.Jobs {
-		// EXACT, because the counts come from the aggregate: the
+		// exact, because the counts come from the aggregate: the
 		// predicate is "this Job produced at least one X". Applied here
 		// and not in the query because JobFilter has no outcome field —
 		// see the page's own note about what that costs.
@@ -1347,8 +1237,8 @@ func newestJobEventID(r EventReader) string {
 
 // matchesQuery is a substring match over the fields an operator would type.
 //
-// Deliberately not a query language, and deliberately applied to the FETCHED
-// PAGE only. The real filter — principal, Operation, outcome, time range, with
+// Deliberately not a query language, and deliberately applied to the fetched
+// page only. The real filter — principal, Operation, outcome, time range, with
 // cursor pagination — is the capability layer's read lane, and inventing a
 // second grammar here would guarantee the two disagree about what
 // `outcome:denied` means.
@@ -1370,7 +1260,7 @@ func matchesQuery(row activityRow, q string) bool {
 	return true
 }
 
-// dispatchRowFromJob builds the Job-grained dispatch row from ONE aggregate
+// dispatchRowFromJob builds the Job-grained dispatch row from one aggregate
 // summary.
 //
 // NodeID stays empty, structurally: capability.JobSummary has no such field. A
@@ -1386,7 +1276,7 @@ func dispatchRowFromJob(sum capability.JobSummary) activityRow {
 		When:      utcStamp(sum.CreatedAt),
 		Operation: operation,
 		Args:      argsSummary(sum.Args, sum.RawExecArgv),
-		// The DECLARED class, from tasks.risk_class — never this package's
+		// The declared class, from tasks.risk_class — never this package's
 		// name inference. A Template Operation the Console has never heard of
 		// is still classified by the catalog that dispatched it.
 		Selector:          sum.Selector,
@@ -1421,7 +1311,7 @@ func dispatchRowFromJob(sum capability.JobSummary) activityRow {
 	row.OpIsLink = row.Operation != ""
 	row.LiveHandle = true
 	// "No audit-joined field has been joined yet": JobSummary documents each
-	// of these as LEFT-JOINed from the per-Job dispatch aggregate and empty
+	// of these as left-joined from the per-Job dispatch aggregate and empty
 	// until it is written. An empty Selector alone is not the signal, since a
 	// recorded dispatch may legitimately carry one. The template draws its
 	// no-dispatch-record-yet note from it.
@@ -1429,10 +1319,10 @@ func dispatchRowFromJob(sum capability.JobSummary) activityRow {
 		len(sum.RawExecArgv) == 0 && sum.ApprovalID == "" && sum.GrantID == "" &&
 		sum.OnBehalfOf == ""
 	if sum.Requester == "" {
-		// The Job engine publishes JobCompleted BEFORE its audit record is
+		// The Job engine publishes JobCompleted before its audit record is
 		// written, so a Job can be on this screen with no requester yet. Say
 		// that, rather than "unattributed", which claims the Relay looked —
-		// but say it ONLY while the Job is still running. See activityRow.
+		// but say it only while the Job is still running. See activityRow.
 		row.Unrecorded = true
 		row.Pending = sum.Unresolved > 0
 	}
@@ -1440,7 +1330,7 @@ func dispatchRowFromJob(sum capability.JobSummary) activityRow {
 }
 
 // jobRowName names a Job row's Operation, and says whether the Job is the Raw
-// Exec tier. The tier is read from ActionKind FIRST and from nothing else: the
+// Exec tier. The tier is read from ActionKind first and from nothing else: the
 // conspicuous tier must never be impersonated by a name an Operation author
 // chose. A denied run_operation of an Operation literally named raw_exec
 // becomes a Job (policy denial is a Task outcome), so the collision is
@@ -1498,17 +1388,11 @@ func eventRowFromTrail(f trailFacts) activityRow {
 		PlanHash:        f.PlanHash,
 	}
 	row.Outcome, row.State = callOutcome(f)
-	// The trail carries no declared risk class, so this lane INFERS one — the
-	// one place this package guesses, with its limits written down in
-	// vocab.go. The Job lane above never calls it.
-	//
-	// The chip is drawn only for the families that DESCRIBE SOMETHING THAT
-	// RUNS. A Freeze engage or a sign-in has no risk class at all, and riskOf
-	// answers "mutate" for both because mutate is the safe direction for an
-	// unrecognised OPERATION — an answer that is right for its question and
-	// meaningless as a badge on a sign-in. Labelling every row on the trail
-	// `mutate` would teach an operator to ignore the chip on the rows where it
-	// is the whole point.
+	// The trail carries no declared risk class, so this lane infers one, the
+	// one place this package guesses (vocab.go); the Job lane never does. The
+	// chip is drawn only for families that describe something that runs:
+	// riskOf answers "mutate" for a sign-in, which is safe for its question
+	// and meaningless as a badge, and would teach an operator to ignore it.
 	risk := riskOf(f)
 	switch row.Kind {
 	case rowDispatch, rowRead, rowRefusal, rowApproval, rowPlan, rowCancel:
@@ -1535,12 +1419,12 @@ func summarize(f trailFacts) string {
 	switch f.Kind {
 	case audit.KindJobCancel:
 		// "cancelled" is a Task outcome word and would claim the Job's fate
-		// (GLOSSARY Cancellation, ADR-0013); the row records only the ask.
+		// (glossary Cancellation, ADR-0013); the row records only the ask.
 		return "asked to cancel Job " + shortHash(f.JobID)
 	case audit.KindApprovalRequested:
 		return "parked a dispatch for approval"
 	case audit.KindApprovalGrantRequested:
-		// A Grant is an ask for STANDING authority over many future
+		// A Grant is an ask for standing authority over many future
 		// dispatches, so it must not read as one Plan waiting for one answer.
 		return "requested an Approval grant"
 	case audit.KindApprovalPendingObserved:
@@ -1567,15 +1451,11 @@ func summarize(f trailFacts) string {
 	case audit.KindPlan:
 		return "resolved a Preflight — nothing executed"
 	case audit.KindRead:
-		// A read that reached a Node arrives as a read-class DISPATCH and is
-		// rolled up by Job through the Job lane. What lands here is the other
-		// family: the non-dispatching tools that read the Relay's own registry
-		// and Operation catalogue.
-		//
-		// readSentence (verb + readTargetOf) is reused rather than
-		// reimplemented, so every surface names one audit row one way. The tool
-		// name lives in OperationName, not ActionKind, which is empty on these
-		// records.
+		// A read that reached a Node is a read-class dispatch on the Job lane.
+		// What lands here is the non-dispatching tools that read the Relay's
+		// own registry and Operation catalogue, named by readSentence so every
+		// surface names one audit row one way. The tool name is in
+		// OperationName; ActionKind is empty on these records.
 		return readSentence(f)
 	default:
 		return f.Kind
@@ -1584,7 +1464,7 @@ func summarize(f trailFacts) string {
 
 // --- Export -----------------------------------------------------------------
 
-// activityCSVHeader is the export's column list. There is NO OUTPUT COLUMN and
+// activityCSVHeader is the export's column list. There is no output column and
 // there can never be one: neither capability.AuditRow nor capability.JobSummary
 // has a field to fill it from (ADR-0025).
 var activityCSVHeader = []string{
@@ -1608,7 +1488,7 @@ func writeActivityCSV(ctx context.Context, w http.ResponseWriter, lane *auditLat
 	// from this Console and never collapses, so its closing line stays true.
 	f.ShowConsole = true
 	var rows []activityRow
-	// Each lane walks from page one to ITS OWN end. A lane that runs out is
+	// Each lane walks from page one to its own end. A lane that runs out is
 	// zeroed rather than re-driven with an empty cursor: an empty cursor is
 	// page one, so the shorter lane would otherwise contribute its first page
 	// again on every iteration — the same row repeated ten times, in the file
@@ -1658,7 +1538,7 @@ func writeActivityCSV(ctx context.Context, w http.ResponseWriter, lane *auditLat
 	for _, row := range rows {
 		_ = cw.Write(activityCSVRecord(row))
 	}
-	// The cap is stated IN THE FILE, because an export is read somewhere this
+	// The cap is stated in the file, because an export is read somewhere this
 	// page's prose is not.
 	note := "# this export holds every row this Relay returned for the filter"
 	if capped {
@@ -1691,15 +1571,11 @@ func activityCSVRecord(row activityRow) []string {
 	return fields
 }
 
-// csvSafe neutralises spreadsheet formula injection.
-//
-// Not theoretical here: an argv element is caller-controlled, arrives in the
-// export verbatim, and legitimately starts with '-'. A field opening with
-// '=', '+', '-', '@', a tab or a carriage return is evaluated as a FORMULA by
-// every major spreadsheet, and this file's whole audience is an auditor
-// opening it in one. The leading apostrophe is the standard neutralisation and
-// it is visible, which is the right trade: a value that looks slightly odd
-// beats a value that executes.
+// csvSafe neutralises spreadsheet formula injection: argv elements are
+// caller-controlled and reach the export verbatim, and a field opening with
+// '=', '+', '-', '@', a tab or a carriage return is evaluated as a formula by
+// every major spreadsheet. The leading apostrophe is the standard, visible
+// neutralisation.
 func csvSafe(v string) string {
 	if v == "" {
 		return v

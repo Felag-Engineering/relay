@@ -147,16 +147,11 @@ func pageDoneSentence(raw string, enabled bool) string {
 }
 
 // auditAccountPageRead makes the Account page's one recorded read: a
-// query_audit over agentCallKinds through the read lane (ADR-0025). It returns
-// d with its read lane latched for the rest of the request and the latch to
-// consult before rendering. A non-nil error means the page must not render; it
-// is capability.ErrReadUnaudited when the read could not be recorded. d.Queries
-// must be non-nil.
-//
-// The page records its read exactly as the list does, and unconditionally, so
-// the route stays under the audited sweeps rather than becoming an exemption.
-// The Account and API Token reads record nothing on success; this is the row
-// that does.
+// query_audit over agentCallKinds through the read lane (ADR-0025), made
+// unconditionally so the route stays under the audited sweeps. It returns d
+// with its read lane latched for the request and the latch to consult before
+// rendering. A non-nil error (capability.ErrReadUnaudited when the read could
+// not be recorded) means the page must not render. d.Queries must be non-nil.
 func auditAccountPageRead(ctx context.Context, d Deps, caller capability.Principal) (Deps, *auditLatch, error) {
 	d, lane := latched(d)
 	if _, err := d.Queries.QueryAudit(ctx, caller,
@@ -292,7 +287,7 @@ func accountPageFor(ctx context.Context, d Deps, caller capability.Principal, p 
 				ExpiresAt:  t.ExpiresAt,
 				Revoked:    t.Revoked(),
 			}
-			// Revoke is offered for any token not ALREADY revoked,
+			// Revoke is offered for any token not already revoked,
 			// including an expired one: revoking an expired token is
 			// harmless and idempotent (capability's RevokeAPIToken), and
 			// refusing it would be a second opinion about token state this
@@ -306,7 +301,7 @@ func accountPageFor(ctx context.Context, d Deps, caller capability.Principal, p 
 		return accountPageView{}, tokErr
 	default:
 		// A store that failed degrades one section rather than refusing
-		// the page: the Account itself IS readable, and pretending
+		// the page: the Account itself is readable, and pretending
 		// otherwise would hide what this operator can still see.
 		v.TokensUnreadable = true
 	}

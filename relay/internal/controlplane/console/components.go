@@ -1,19 +1,12 @@
 package console
 
-// components.go holds the Console's shared components: the pieces that
-// appear on three or more screens each, built once, specified in
-// docs/design/console/00-foundations.md.
-//
-// Each one exists because getting it wrong on one screen and right on another
-// is worse than either. The chip grammars in particular sit within 200px of
-// each other on the approval card, and if they read as the same kind of thing
-// there, an operator will read a caller's CLAIM as something the Relay
-// verified.
-//
-// Everything here renders through html/template. Nothing assembles a string:
-// these components interpolate Node names, label values, Policy rule text and
-// daemon output, all of which are ultimately attacker-influencable — a
-// compromised Node can put anything it likes in a `node:` label.
+// components.go holds the Console's shared components (00-foundations.md):
+// pieces on three or more screens, built once, because wrong on one screen
+// and right on another is worse than either. The chip grammars sit side by
+// side on the approval card, and if they read alike an operator reads a
+// caller's claim as something the Relay verified. Everything renders through
+// html/template and nothing assembles a string: Node names, label values,
+// Policy rule text and daemon output are all attacker-influencable.
 
 import (
 	"errors"
@@ -45,7 +38,7 @@ const (
 	NamespaceTag Namespace = "tag"
 
 	// NamespaceRelay is Relay-set (enrollment-stamped, or admin + step-up) and
-	// immutable to the Node. THE security lane — quarantine, remediation and
+	// immutable to the Node. The security lane — quarantine, remediation and
 	// secret-distribution targeting must use this and only this.
 	NamespaceRelay Namespace = "relay"
 
@@ -62,16 +55,10 @@ type Label struct {
 	Value     string
 
 	// Attention marks a `state:` label that is a reason an operator cannot act
-	// on this Node right now — offline, outdated, certificate expiring.
-	//
-	// Foundations says "`state:` carries the tint of its severity behind its
-	// mono prefix", and the severity is the whole informational content of the
-	// chip: "this Node refuses every Task it is sent" and "this Node's template
-	// set failed to load" are different problems with different urgencies, and
-	// rendering them in one grey says they are the same problem.
-	//
-	// It is presentation and nothing takes a decision from it. The derivation
-	// lives in nodestate, which is the one place `state:` is computed.
+	// on this Node right now (offline, outdated, certificate expiring). It
+	// carries the severity tint, which is the chip's whole content: different
+	// problems must not render in one grey. Presentation only; nodestate is
+	// the one place `state:` is computed.
 	Attention bool
 }
 
@@ -133,13 +120,11 @@ func (l Label) SecurityLane() bool { return l.Namespace == NamespaceRelay }
 
 // Trust is a rendered identity chip: who the Relay says acted.
 //
-// The trust lane owns FILL VERSUS OUTLINE and nothing else, because the
-// namespace lane already owns hue, glyph and the mono prefix, and the two
-// appear within 200px of each other. A solid chip is an identity the Relay
-// authenticated; a dashed one is caller-asserted and nothing checked it.
-//
-// A jailbroken AI-agent can assert anything it likes. It cannot forge the
-// filled one, and the two must never read as equally authoritative.
+// The trust lane owns fill versus outline and nothing else; the namespace
+// lane owns hue, glyph and the mono prefix. A solid chip is an identity the
+// Relay authenticated; a dashed one is caller-asserted and nothing checked it.
+// A jailbroken AI-agent cannot forge the filled one, and the two must never
+// read as equally authoritative.
 type Trust struct {
 	Text string
 
@@ -153,7 +138,7 @@ type Trust struct {
 //
 // This is the entire reason the component exists. At 10,000 Nodes, 14 denies
 // are 0.14% of the bar — a sub-pixel sliver at any realistic width — and they
-// are the ENTIRE REASON anyone is looking at the bar. A proportional bar is
+// are the entire reason anyone is looking at the bar. A proportional bar is
 // correct and useless; this one is deliberately non-proportional in the small,
 // and the deviation table beside it carries the exact counts.
 const minSegmentPercent = 2.5
@@ -172,7 +157,7 @@ type Segment struct {
 	// Label is the outcome's wire name, e.g. "denied_by_policy".
 	Label string
 
-	// Percent is the TRUE share, for the tooltip and for screen readers.
+	// Percent is the true share, for the tooltip and for screen readers.
 	Percent float64
 
 	// Width is the rendered share after the floor is applied. It is not the
@@ -180,34 +165,18 @@ type Segment struct {
 	Width float64
 
 	// Grow is Width quantised to an integer flex weight, which is what the
-	// template actually renders.
-	//
-	// It exists because of the content security policy. `style-src 'self'`
-	// blocks INLINE STYLES, so the obvious `style="width:42.15%"` is not
-	// merely non-conforming — the browser discards it and every segment paints
-	// at zero. That is exactly what happened, and no Go test caught it: the
-	// segment was in the HTML, and the assertion was that the segment was in
-	// the HTML. It took a real browser enforcing the real policy to show that
-	// the bar had never once been visible.
-	//
-	// So the width crosses into CSS as a data attribute matched by a
-	// pre-generated rule (see .oseg[data-grow] in console.css). Quantising
-	// costs nothing real: this bar is already deliberately non-proportional
-	// because of the minority floor, and the exact counts live in the key
-	// beneath it, which is the truth. Using flex-grow rather than a width also
-	// makes the row fill exactly, so rounding cannot leave a gap.
+	// template renders. The content security policy's `style-src 'self'`
+	// discards inline styles, so the width crosses into CSS as a data
+	// attribute matched by a pre-generated rule (.oseg[data-grow] in
+	// console.css). Only a real browser enforcing the policy catches a
+	// regression here. The exact counts live in the key beneath the bar.
 	Grow int
 }
 
-// growSteps is the flex-weight resolution: 40 steps over the bar, so one step
-// is 2.5% — exactly minSegmentPercent. The floor the bar guarantees is
-// therefore one step, the smallest weight growWeight returns, so a floored
-// segment is always drawn at least one step wide; it also means Grow alone
-// cannot distinguish a floored segment from a clamped one — the floor is a
-// property of Width. The stylesheet carries 40 rules, one per step
-// (.oseg[data-grow] in console.css); keep the two in step. Coarser is fine:
-// the bar is deliberately non-proportional and the exact counts live in the
-// key.
+// growSteps is the flex-weight resolution: 40 steps, so one step is 2.5%,
+// exactly minSegmentPercent, and a floored segment is at least one step wide.
+// Grow alone cannot tell a floored segment from a clamped one. The stylesheet
+// carries one .oseg[data-grow] rule per step in console.css; keep them in step.
 const growSteps = 40
 
 // OutcomeBar is a rendered segmented bar.
@@ -292,19 +261,11 @@ func growWeight(widthPercent float64) int {
 
 // DenyBoundary says which of the capability layer's two refusal framings this
 // deny renders: the apply path (a Task was dispatched and the Node refused it)
-// or a Policy preflight (the Node reports it WOULD refuse; nothing was
-// dispatched). It exists so the Console SELECTS a framing and never AUTHORS
-// one — the sentence is the capability layer's, one spelling for every adapter
-// (invariant 10; refusal.go's rule 2).
-//
-// The zero value is deliberately not a path: BoundaryExplanation fails on it
-// rather than returning "", so a block with no boundary text cannot render.
-//
-// What that does NOT buy, stated because the name suggests more than it does:
-// it catches an UNSET boundary only. A Deny given the WRONG one — apply's
-// past-tense "nothing executed" on a preflight verdict — renders silently and
-// correctly-looking. Nothing here can catch that, and no test in this package
-// does.
+// or a Policy preflight (the Node reports it would refuse; nothing was
+// dispatched). The Console selects a framing and never authors one
+// (invariant 10; capability/refusal.go). The zero value is not a path, so an
+// unset boundary cannot render; a wrong one renders silently, and nothing
+// here catches that.
 type DenyBoundary int
 
 const (
@@ -316,22 +277,18 @@ const (
 // Deny is the product's pitch rendered: one refusal, with the rule that made
 // it, verbatim.
 //
-// A deny is NOT AN ERROR. It is the product working correctly, and it renders
-// calm and informative — slate, never red. If a deny ever renders as a
-// failure, the product is arguing against itself.
-//
-// An operator must get from "denied" to "I know exactly which file to change"
-// without leaving the Console, and the Console must be visibly unable to make
-// that change for them: the Relay has no code path that writes Policy to a
-// Node (ADR-0002, invariant 2), so the second link drafts a rule to copy,
-// never a button that applies one.
+// A deny is not an error: it is the product working, and renders calm and
+// slate, never red. An operator must get from "denied" to "which file to
+// change" without leaving the Console, and the Console visibly cannot make
+// that change: the Relay never writes Policy (invariant 2), so the second
+// link drafts a rule to copy, never a button that applies one.
 type Deny struct {
 	NodeID string
 
 	// What was asked for.
 	OperationName string
 
-	// Rule is the deciding rule, VERBATIM, as the daemon reported it. Rendered
+	// Rule is the deciding rule, verbatim, as the daemon reported it. Rendered
 	// in mono and never summarised — a paraphrased rule is a rule an operator
 	// has to go and check.
 	Rule string
@@ -342,7 +299,7 @@ type Deny struct {
 	// A rule is the daemon's stderr and a Node writes its own stderr, so a
 	// screen that renders one per Node — Job detail lists up to 100 — renders
 	// a Node-controlled string as many times. Verbatim is a promise about
-	// FIDELITY, not about length: the bytes shown are exactly the bytes
+	// fidelity, not about length: the bytes shown are exactly the bytes
 	// reported, and the block says when there were more.
 	RuleClipped bool
 
@@ -360,7 +317,7 @@ type Deny struct {
 	DraftRuleHref string
 
 	// Boundary selects the capability layer's framing for this deny. It has no
-	// usable zero value — see DenyBoundary. Note that it is a KEYED-literal
+	// usable zero value — see DenyBoundary. Note that it is a keyed-literal
 	// field like every other: omitting it compiles, and fails at render.
 	Boundary DenyBoundary
 }
@@ -376,18 +333,11 @@ func (d Deny) Location() string {
 	return fmt.Sprintf("%s:%d", d.File, d.Line)
 }
 
-// BoundaryExplanation is the Relay's framing of the boundary that refused this
-// — the SAME BYTES the MCP and Control API adapters emit in
-// refusal_explanation (capability/refusal.go). The Console renders it verbatim
-// and adds nothing: a Console-specific sentence would be the third spelling
-// the shared mapping exists to prevent, and the Console's real advantage over
-// an MCP caller is expressed as affordances — PolicyHref, and DraftRuleHref
-// if the Policy-fix screen is ever built — not as prose.
-//
-// It returns an error rather than "" so an unset Boundary aborts the render:
-// renderScreen buffers and returns a 500 without a body byte, and logs the
-// error (screen.go). The message is deliberately value-free — it reaches a log
-// line, so anything interpolated here is logged.
+// BoundaryExplanation is the Relay's framing of the boundary that refused this:
+// the same bytes the MCP and Control API adapters emit in refusal_explanation
+// (capability/refusal.go), rendered verbatim with nothing added. It returns an
+// error rather than "" so an unset Boundary aborts the render with a 500 and
+// no body byte (screen.go). The message is value-free because it is logged.
 func (d Deny) BoundaryExplanation() (string, error) {
 	var text string
 	switch d.Boundary {
@@ -419,32 +369,26 @@ type PlanVerdict struct {
 	Deny *Deny
 }
 
-// Plan is a rendered Plan: what a dispatch WOULD do, before it does it.
+// Plan is a rendered Plan: what a dispatch would do, before it does it.
 //
 // Plan-before-apply is foundations rule 4 and the mutating path is
-// deliberately slower than the reading path. Once rendered, a Plan is PINNED
+// deliberately slower than the reading path. Once rendered, a Plan is pinned
 // and never reflows (rule 6): a human is reading it in order to decide, and a
 // list that moves under them is a decision made about something else.
 type Plan struct {
 	// Selector as written, in the same syntax the fleet-view filter speaks.
 	Selector string
 
-	// SelectorNote fills the Selector's own SLOT — the same element, holding
-	// prose instead of a Selector — when Selector is empty.
-	//
-	// It exists for one state: a Plan rendered for a Job that has ALREADY
-	// been dispatched. A Job carries no Selector of its own — it lives in the
-	// dispatch audit record, which the Job engine writes only after the
-	// dispatch returns — so a running Job's Selector is not readable yet and
-	// arrives at completion. Filling the slot rather than omitting it is what
-	// keeps foundations rule 6 (a rendered Plan never reflows) true of the
-	// BLOCK: one slot resolves, and nothing moves.
+	// SelectorNote fills the Selector's own slot with prose when Selector is
+	// empty: a Plan for a Job already dispatched, whose Selector lives in the
+	// dispatch audit record written only after the dispatch returns. Filling
+	// the slot keeps 00-foundations.md rule 6 (a rendered Plan never reflows).
 	SelectorNote string
 
 	// Matched is how many Nodes the Selector resolved to; Cap is the
 	// blast-radius cap for this risk class.
 	//
-	// Both are shown so the ARITHMETIC is visible. A cap that silently trims a
+	// Both are shown so the arithmetic is visible. A cap that silently trims a
 	// fan-out is a surprise at the worst possible moment; a cap you can see
 	// coming is a control.
 	Matched int
@@ -454,26 +398,21 @@ type Plan struct {
 	// (ADR-0012).
 	RiskClass jobs.RiskClass
 
-	// Hash is the plan hash, in mono. THIS is what an approval commits to —
+	// Hash is the plan hash, in mono. This is what an approval commits to —
 	// not the prose above it — so it is rendered as the identity of the plan
 	// rather than as a technical detail.
 	//
-	// EMPTY OMITS THE SLOT ENTIRELY. Only an approval retains a plan hash, so
+	// empty omits the slot entirely. Only an approval retains a plan hash, so
 	// a dispatch that was never gated has none, and rendering an empty hash —
 	// or worse, some other identifier in its place — presents a thing an
 	// operator is trained to compare.
 	Hash string
 
-	// Verdicts are the per-Node predictions. EMPTY OMITS THE "N would run · N
-	// would be denied" LINE, because a Plan with no verdicts is a Plan that
-	// predicted nothing: Job detail renders one for a dispatch that has
-	// already happened, where "0 would run" would be a prediction nobody made.
-	//
-	// The consequence, stated because it is easy to trip over: a COMPOSED plan
-	// whose Selector matched zero Nodes also renders no verdict line. If that
-	// screen needs to say "0 would run" out loud, this type grows an explicit
-	// Dispatched flag rather than the renderer guessing from the length of a
-	// slice.
+	// Verdicts are the per-Node predictions. Empty omits the "N would run ·
+	// N would be denied" line: Job detail renders a Plan for a dispatch that
+	// already happened, where "0 would run" is a prediction nobody made. A
+	// composed plan matching zero Nodes therefore shows no verdict line
+	// either; saying "0 would run" needs an explicit flag, not a length check.
 	Verdicts []PlanVerdict
 }
 
@@ -497,15 +436,10 @@ func (p Plan) countVerdicts(allowed bool) int {
 
 // --- The step-up modal ------------------------------------------------------
 
-// StepUp is a re-authentication prompt.
-//
-// A session proves a human authorised the SESSION; step-up proves a human
-// intended THIS ACTION.
-//
-// Action is required and is the whole point: "confirm it is you" with no
-// object is how people are trained to type their password into anything. The
-// prompt must name what it is authorising, so a forged one has to lie about
-// something the operator can check.
+// StepUp is a re-authentication prompt. A session proves a human authorised
+// the session; step-up proves a human intended this action. Action is
+// required: the prompt must name what it authorises, so a forged one has to
+// lie about something the operator can check.
 type StepUp struct {
 	// Action is what is being authorised, in the operator's terms —
 	// "Restart nginx on 412 Nodes", "Revoke node-7f2a".
@@ -528,38 +462,20 @@ type StepUp struct {
 
 // --- The Cancel control ------------------------------------------------------
 
-// JobCancel is the Cancel control's rendered data: a form that posts
-// to one Job's cancel route, plus the CSRF token every Console POST needs.
-// Its type lives in cancel.go, beside cancelJobAction, which is the only
-// builder of Action; this doc lives here beside step-up because the two
-// controls are compared on purpose below.
-//
-// Unlike [StepUp], Cancel carries no re-authentication: step-up exists for a
-// mutate APPLY (ADR-0026), and Cancel is never that — it only asks something
-// already running to stop, which is cheap to engage by design, the same
-// asymmetry ADR-0013 gives the Freeze (engage cheap, release deliberate).
-// There is nothing here to be careful granting, because Cancel can never
-// make the fleet do more than it was already doing.
-//
-// [StepUp] models a STANDALONE confirmation — its own FormAction, one
-// "Authorise" button, and a WindowText that assumes the recent-auth WINDOW
-// model (spec 11). Its expected consumer is the composer's standalone mutate
-// apply; it is not dead by accident.
+// JobCancel is the Cancel control's rendered data; its type lives in
+// cancel.go beside cancelJobAction, the only builder of Action. Unlike
+// [StepUp], Cancel takes no re-authentication: step-up is for a mutate apply
+// (ADR-0026), and Cancel only asks something running to stop, cheap to engage
+// as ADR-0013 makes the Freeze. [StepUp] models a standalone confirmation
+// under the recent-auth window (11-console-shell.md); its expected consumer is
+// the composer's standalone mutate apply.
 
 // --- Pin to compare ---------------------------------------------------------
 
-// The pin bar's type is pinState in compare.go, beside the builder that
-// resolves each pinned id against the registry. Only the MARKUP is here, and
-// it is here for the reason at the top of this file: the bar is on three
-// screens (fleet, node detail, comparison), and the first version of it was
-// duplicated in three templates and had already diverged — the comparison
-// screen's "pick another from the fleet" link dropped the pin set, on the one
-// screen whose whole purpose is adding a third Node.
-//
-// Off the comparison screen the Compare action is always drawn, disabled below
-// two pins, so one pin is never a dead end. The bar only draws with at least
-// one pin and Compare enables at two, so the disabled text is a fixed "Pin 1
-// more"; an unresolvable id still counts toward two, as it does for the link.
+// The pin bar's type is pinState in compare.go; its markup is here because it
+// is on three screens (fleet, node detail, comparison). Off the comparison
+// screen the Compare action is always drawn, disabled below two pins, so one
+// pin is never a dead end; an unresolvable id still counts toward two.
 
 // --- Rendering --------------------------------------------------------------
 
@@ -616,23 +532,17 @@ func newRenderedAge(at, now time.Time) renderedAge {
 
 // --- The live region --------------------------------------------------------
 
-// Live is the shell's live-region component (spec 11 line 113 — "incoming
-// events for a region a user is reading queue behind an explicit control.
-// Build it once").
-//
-// It is built once because two copies of a reconnect loop is two backoff policies, and the second one is the one nobody
-// looks at again.
-//
-// What the client is allowed to do to this region is exactly three things:
-// set data-live, set data-queued, and write a number into the queue counter's
-// textContent. EVERY WORD HERE IS SERVER-RENDERED — the states are sibling
-// elements selected by data-live in CSS, so the script file carries behaviour
-// and no product language at all (dayone.js's rule 2).
+// Live is the shell's live-region component (11-console-shell.md: incoming
+// events queue behind an explicit control, built once, so there is one
+// reconnect and backoff policy). The client may only set data-live, set
+// data-queued, and write a number into the queue counter's textContent.
+// Every word is server-rendered: the states are sibling elements selected by
+// data-live in CSS, so the script carries behaviour and no product language.
 type Live struct {
-	// Wired is whether the event seam exists AND this view has something live
-	// to show. The component renders NOTHING when it is false, deliberately:
+	// Wired is whether the event seam exists and this view has something live
+	// to show. The component renders nothing when it is false, deliberately:
 	// day one's off-state sentence ("Live updates are not available on this
-	// Relay") is day one's, and it would be FALSE on a screen whose live lane
+	// Relay") is day one's, and it would be false on a screen whose live lane
 	// is off merely because the current filter has no live kind in it. A
 	// region that explains itself wrongly is worse than an absent one.
 	Wired bool
@@ -656,7 +566,7 @@ type Live struct {
 	// CountTitle says what the queued counter counts, rendered as the
 	// control's title and never as a sentence (04-activity.md "Live but
 	// stable"). It is a parameter because the honest wording is
-	// screen-specific: the live lane is NOT filtered by the view's filter and
+	// screen-specific: the live lane is not filtered by the view's filter and
 	// one Job announces itself more than once, so a counter presented as
 	// "rows that will appear" would be wrong twice over.
 	CountTitle string
