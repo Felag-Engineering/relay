@@ -237,7 +237,7 @@ func Routes() []Route {
 
 // enableAccount adapts handleSetAccountEnabled's two-argument shape to the
 // Route.Handler signature, so the enable/disable pair stays in the route table.
-// go:noinline is load-bearing: inlined, runtime.FuncForPC resolves the closure
+// The noinline directive is load-bearing: inlined, runtime.FuncForPC resolves the closure
 // to "Routes", which would make role_floor_test.go's route guards vacuous or
 // spuriously failing (handlerFuncName fails outright on that resolution).
 //
