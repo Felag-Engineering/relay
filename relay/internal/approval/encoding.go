@@ -5,35 +5,14 @@ import (
 	"io"
 )
 
-// encoding.go is the shared preimage encoding for the content-addressed hash
-// in this package: HashPlan (plan.go). It is a LIVE STORED BINDING — written
-// into approval_requests.plan_hash and consulted by capability's release
-// lookup — so editing either primitive below silently re-points every hash
-// already on disk. That is exactly what TestEncodingFormatIsPinned
-// (encoding_test.go) exists to turn into a failing test instead of a silent
-// data event.
-//
-// The contract every construction in this package obeys, using only these two
-// primitives:
-//
-//  1. Every field NAME is a compile-time literal. No caller-influenced byte
-//     ever occupies a field name, which is what makes the key/value boundary
-//     unique; folding a caller-controlled argument key into the field name
-//     (write("arg."+k, v)) would make the boundary ambiguous and collidable.
-//  2. Every variable-length VALUE is written as its byte length, a colon, then
-//     its bytes (writeField), so the decoder always knows where a value ends
-//     regardless of its contents.
-//  3. Every repeated block is preceded by a \n-terminated decimal COUNT
-//     (writeCount), so the number of elements is committed before any element
-//     and no value can fabricate an extra one.
-//  4. Consequently the preimage decodes left-to-right deterministically, and
-//     two distinct hashed tuples cannot share one preimage.
-//
-// What these primitives do NOT decide: the FIELD SEQUENCE — which fields get
-// written, in what order, and under what literal names — is each hash
-// function's own. approval_requests still holds rows hashed under the
-// kind=5:grant preimage, so HashPlan must never write that kind value; see
-// TestPlanHashNeverWritesTheGrantKind.
+// The preimage encoding behind HashPlan. Its output is stored in
+// approval_requests.plan_hash, so changing it re-points every stored hash;
+// TestEncodingFormatIsPinned guards that. Field names are always literals,
+// never caller bytes; every value is length-prefixed (writeField) and every
+// repeated block is preceded by its count (writeCount), so a preimage decodes
+// one way and distinct tuples never share one. The field sequence is each hash
+// function's own; HashPlan must never write the stored kind=5:grant value
+// (TestPlanHashNeverWritesTheGrantKind).
 
 // writeField writes one variable-length field as "name=<byte length>:<bytes>\n".
 func writeField(h io.Writer, field, value string) {

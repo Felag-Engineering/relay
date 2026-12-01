@@ -16,22 +16,16 @@ import (
 
 // renewMinFraction and renewMaxFraction bound the fraction of
 // ServerLeafValidity still remaining when the leaf is re-issued. The lead time
-// is drawn uniformly from that range once per issuance — the "jittered
-// fraction of expiry" ADR-0031 §5 asks for — so re-issuance never lands on a
-// round multiple of the process start time.
-//
-// The lower bound is what matters for safety: at one third of the lifetime
-// remaining (8h at ServerLeafValidity), there is a wide window in which any
-// handshake triggers the re-issue, and a leaf that somehow reaches expiry
-// anyway is still replaced on the next handshake rather than served expired.
+// is drawn uniformly from that range once per issuance, the jittered fraction
+// of expiry ADR-0031 §5 asks for. The lower bound leaves a wide window in
+// which any handshake triggers the re-issue.
 const (
 	renewMinFraction = 1.0 / 3.0
 	renewMaxFraction = 1.0 / 2.0
 )
 
 // Rotation reports one re-issuance attempt to the observer supplied by the
-// composition root. It is the seam that makes rotation visible without this
-// package logging anything itself (see the package comment).
+// composition root, so this package never logs.
 //
 // A non-nil Err means the re-issue failed while the current certificate was
 // still valid: the Relay kept serving the certificate it had, and the operator
@@ -54,23 +48,11 @@ type Rotation struct {
 // ServerCertificate is the Relay's own TLS server certificate, re-issued from
 // the in-process CA before it expires (ADR-0031 §5).
 //
-// It exists because a server certificate minted once at process start is a
-// fleet-wide outage on a timer: when the leaf expires, every daemon's chain
-// verification fails and the fleet — correctly — fail-closes off the Relay.
-// Rotation here is not a network protocol and not an operator ritual;
-// the Relay is its own CA, so it is a function call against a key already open
-// in this address space.
-//
-// Serve it through GetCertificate, which crypto/tls calls on every handshake.
-// That placement is what makes the guarantee unconditional: renewal is driven
-// by handshakes rather than by a timer, so a Relay that sat idle past its
-// leaf's expiry still re-issues on the next connection instead of presenting a
-// dead certificate. Existing TLS sessions are undisturbed — they are not
-// re-handshaked, so a rotation never interrupts a live Tunnel.
-//
-// A *ServerCertificate is safe for concurrent use. Readers take no lock; at
-// most one re-issuance runs at a time, and a reader either sees the whole
-// previous certificate or the whole new one, never a mixture.
+// Serve it through GetCertificate, which crypto/tls calls on every handshake:
+// renewal is driven by handshakes, not a timer, so a Relay idle past its
+// leaf's expiry re-issues on the next connection, and live Tunnels are never
+// re-handshaked. It is safe for concurrent use: readers take no lock, at most
+// one re-issuance runs at a time, and a reader sees a whole certificate.
 type ServerCertificate struct {
 	ca          *CA
 	dnsNames    []string
@@ -195,14 +177,8 @@ func (s *ServerCertificate) reissue() (*tls.Certificate, error) {
 // Fingerprint returns the hex-encoded SHA-256 digest of the leaf this holder
 // is currently presenting, or "" before the first one is minted.
 //
-// It reads the published pointer and NEVER calls GetCertificate. That is the
-// whole point of it existing separately: GetCertificate re-issues once the
-// current leaf has reached its renewal instant, so routing a display read
-// through it would let rendering a web page rotate the Relay's TLS identity.
-// A reader wants to know what is being served, not to cause a new one.
-//
-// Lock-free for the reason the type doc gives: current is replaced wholesale
-// and an issued value, once stored, is immutable.
+// It never calls GetCertificate, which may re-issue: a display read must not
+// rotate the Relay's TLS identity.
 func (s *ServerCertificate) Fingerprint() string {
 	cur := s.current.Load()
 	if cur == nil {
@@ -214,7 +190,7 @@ func (s *ServerCertificate) Fingerprint() string {
 // NotAfter returns when the leaf this holder is currently presenting expires,
 // or the zero time before the first one is minted.
 //
-// Like Fingerprint it reads the published pointer and NEVER calls
+// Like Fingerprint it reads the published pointer and never calls
 // GetCertificate or re-issues: a metrics scrape must not be able to rotate the
 // Relay's TLS identity.
 func (s *ServerCertificate) NotAfter() time.Time {

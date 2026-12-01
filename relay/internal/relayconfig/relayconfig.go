@@ -158,7 +158,7 @@ func Load(data []byte) (Config, []Warning, error) {
 
 func joinErrors(errs []*Error) error {
 	slices.SortStableFunc(errs, func(a, b *Error) int {
-		// Absent-key errors (line 0) follow the ones that point into the file.
+		// Absent-key errors (position 0) follow the ones that point into the file.
 		if (a.Line == 0) != (b.Line == 0) {
 			if a.Line == 0 {
 				return 1

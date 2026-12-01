@@ -84,21 +84,12 @@ func HelloReportFromProto(h *relayv1.Hello) (HelloReport, []string) {
 	})
 }
 
-// ParseNodeLabel applies the two-namespace label-authority rule (ADR-0006)
-// AND the well-formedness gate (registry.WellFormedLabel): a label
-// is a node-space label iff its key has a "node:" prefix, the bare key is
-// non-empty, and (bare key, value) is well-formed. On success it returns the
-// bare key (prefix stripped) and true. Otherwise it returns "" and false. It
-// does NOT decide what to do on failure — callers keep their own
-// drop-vs-reject policy (Hello omits the label, Enroll rejects the request).
-//
-// Taking the value is the point: a caller cannot check the key and forget the
-// value. Validating only the key would let a `node:role` value of
-// "web, relay:quarantine=on" render as two Selector predicates, the second
-// spelled relay:.
-//
-// A self-reported key and value are also bounded in length, by the
-// selectors-and-labels Limits shared with tag: (registry.WellFormedNodeLabel).
+// ParseNodeLabel applies the label-authority rule (invariant 7) and the
+// well-formedness and length gate (registry.WellFormedNodeLabel): it returns
+// the bare key and true iff key has a "node:" prefix, a non-empty bare key,
+// and a well-formed value. Callers choose drop or reject on failure. It takes
+// the value so no caller can forget it: a node:role value of
+// "web, relay:quarantine=on" would otherwise render as two Selector terms.
 func ParseNodeLabel(key, value string) (bare string, ok bool) {
 	if !strings.HasPrefix(key, "node:") {
 		return "", false

@@ -117,8 +117,7 @@ func IsKnownNamespace(ns string) bool {
 // Rule pairs a Match with the Requirement it imposes.
 type Rule struct {
 	// Name is an operator-chosen label, carried into the audit record so a
-	// parked Job can say WHICH rule parked it. A gate that cannot explain
-	// itself trains operators to disable it.
+	// parked Job can say which rule parked it.
 	Name string
 
 	Match   Match
@@ -138,7 +137,7 @@ func (r Rule) Validate() error {
 	if r.Match.MinFanOut < 0 {
 		return errors.New("min_fan_out must not be negative")
 	}
-	// The comparison is case-SENSITIVE, unlike hasNamespace's matching of a
+	// The comparison is case-sensitive, unlike hasNamespace's matching of a
 	// dispatch's namespaces, because this validates a rule's own configuration
 	// rather than something the Selector grammar has already normalized.
 	if ns := r.Match.SelectorNamespace; ns != "" && !IsKnownNamespace(ns) {
@@ -150,16 +149,9 @@ func (r Rule) Validate() error {
 // Gate is the evaluated approval-gate configuration: the configured rules
 // deciding which dispatches must park (ADR-0027).
 //
-// The zero Gate has no rules and gates nothing, which is exactly the behaviour
-// of a deployment that has not configured approvals. That is safe by
-// construction rather than by accident: a Gate can only ever ADD a reason to
-// stop, so an empty one leaves the pre-approval pipeline (Selector -> authz ->
-// blast cap -> Policy) exactly as it was.
-//
-// What is NOT safe is an empty Gate that resulted from a configuration the
-// Relay failed to read. The rules come from the configuration file's
-// [[approval.rules]] sections: a file with none gates nothing, but one whose
-// rules cannot be loaded is a startup error, never a silent zero.
+// The zero Gate gates nothing, which is safe because a Gate can only add a
+// reason to stop. Rules come from [[approval.rules]] in the configuration
+// file; rules that cannot be loaded are a startup error, never a silent zero.
 type Gate struct {
 	rules []Rule
 }

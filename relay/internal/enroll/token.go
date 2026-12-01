@@ -274,15 +274,10 @@ func validateLegacyScope(scope []string) error {
 // written form tag:key=value, with the given TTL. It returns the Token record
 // (suitable for storage) and the plaintext credential string, which is of the
 // form id + secretSep + secret. The plaintext is returned exactly once and is
-// never persisted or stored on the Token.
-//
-// The tags are parsed before the minter is looked at, so a relay: label is
-// refused naming the label whoever mints (EN-35), and the rule that only a human
-// Account names an initial tag (EN-44) runs on well-formed tags only. A mint
-// naming no tag is unaffected by it.
-//
-// Create is the storage step and applies no use-limit rule; every mint goes through
-// Minter.Mint, which requires the limit to be named (EN-31).
+// never persisted.
+// Tags are parsed before the minter is looked at, so a relay: label is
+// refused whoever mints (EN-35) before the human-only rule (EN-44) applies.
+// Create applies no use-limit rule; every mint goes through Minter.Mint (EN-31).
 func (s *Service) Create(ctx context.Context, initialTags []string, ttl time.Duration, opts ...Option) (*Token, string, error) {
 	if ttl <= 0 {
 		return nil, "", ErrInvalidTTL
@@ -370,7 +365,7 @@ func (s *Service) validate(ctx context.Context, presented string, check func(con
 		return Grant{}, err
 	}
 
-	// Verify the secret BEFORE disclosing any token state. A party without the correct
+	// Verify the secret before disclosing any token state. A party without the correct
 	// secret must not learn whether the token is revoked, expired, or exhausted.
 	presented256 := sha256.Sum256([]byte(secretPart))
 	if subtle.ConstantTimeCompare(presented256[:], t.SecretHash) != 1 {
@@ -387,11 +382,11 @@ func (s *Service) validate(ctx context.Context, presented string, check func(con
 		return Grant{}, ErrExhausted
 	}
 
-	// Re-validate what the token STORES, not just what Create checked at mint
+	// Re-validate what the token stores, not just what Create checked at mint
 	// time: a token minted before this release may carry a malformed legacy
 	// scope, and a stored token whose initial tags no longer hold, or whose
 	// minter is not human, must not write them on every Node it enrolls. These
-	// sit BEFORE the Uses increment below so a refusal never burns a use. They
+	// sit before the Uses increment below so a refusal never burns a use. They
 	// are safe for the no-oracle property the same way Revoked, Expired and
 	// Exhausted are: they fire only after the secret is verified, and the
 	// handler collapses them into the identical wire rejection.

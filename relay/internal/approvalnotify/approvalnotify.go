@@ -1,43 +1,19 @@
 // Package approvalnotify pushes a Relay-authored notice to an operator's own
-// notification plumbing when a dispatch parks for approval (ADR-0027).
+// notification plumbing when a dispatch parks for approval (ADR-0027). It is
+// the delivery half of the out-of-band envelope, never the decision half:
 //
-// It is the *delivery* half of the out-of-band envelope, and the distinction
-// from the *decision* half is the whole reason this package is as small and as
-// weak as it is:
+//   - Outbound only. Nothing here accepts an answer; a decision lands on the
+//     authenticated /api/v1 endpoint with an Account credential.
+//   - Best-effort. One attempt, a bounded deadline, no retries, no queue: the
+//     park is already durable and audited, so a lost notice costs a poll,
+//     never safety (ADR-0004).
+//   - Never blocking. NotifyParked returns immediately.
 //
-//   - **Outbound only.** Nothing here accepts an answer. A decision lands on the
-//     authenticated /api/v1 endpoint, carrying an Account credential the
-//     requesting session does not hold. If this package could receive
-//     decisions, the guarantee would rest on whoever can forge a callback.
-//   - **Best-effort.** One attempt, a bounded deadline, no retries, no queue.
-//     A park is already durable, audited, and visible in the approval queue
-//     before this runs. Losing a notification costs an approver a poll; it can
-//     never cost safety, and building a delivery guarantee here would put a
-//     store-and-forward mechanism inside a control plane that deliberately has
-//     none (ADR-0004).
-//   - **Never blocking.** NotifyParked returns immediately. A dispatch parking
-//     must not be able to stall on someone else's HTTP server.
-//
-// # What leaves the Relay
-//
-// The body carries the Relay-authored plan summary, which includes the
-// Operation's ARGUMENTS — because arguments are what the approver is deciding
-// about, and an approval request that hid them would be the approval-view
-// fidelity gap with extra steps. It carries no credential, no token, no captured
-// output, and no Node facts beyond the sampled Node IDs already in the summary.
-//
-// That still makes the configured endpoint a disclosure boundary: point it at
-// infrastructure trusted with the same material as the audit trail. The known
-// residual that a secret passed as an Operation ARGUMENT reaches the audit trail
-// verbatim (capability.Execution.Run) reaches this body by the same route.
-//
-// # Signing
-//
-// With a secret configured, each body is signed HMAC-SHA256 over
-// "<timestamp>.<body>" and the receiver can verify both authenticity and
-// freshness. This authenticates the RELAY TO THE RECEIVER — it is not an
-// authorization mechanism and it does not make a callback trustworthy, because
-// there is no callback.
+// The body carries the plan summary, arguments included, and no credential,
+// token or captured output, so the endpoint is a disclosure boundary trusted
+// like the audit trail (threat model R43). With a secret configured, each body
+// is signed HMAC-SHA256 over "<timestamp>.<body>"; that authenticates the Relay
+// to the receiver and authorizes nothing.
 package approvalnotify
 
 import (
@@ -146,10 +122,9 @@ func WithClock(now func() time.Time) Option {
 
 // New validates cfg and returns a Notifier.
 //
-// A configured-but-invalid notifier is an ERROR, never a silently disabled one.
-// The asymmetry mirrors the approval-gate loader: not configuring notification
-// is a choice an operator makes explicitly, but asking for it and not getting it
-// would leave them believing they will be paged when a fleet action parks.
+// A configured-but-invalid notifier is an error, never a silently disabled
+// one: an operator who asked for notification must not believe they will be
+// paged when they will not.
 func New(cfg Config, opts ...Option) (*Notifier, error) {
 	if strings.TrimSpace(cfg.URL) == "" {
 		return nil, errors.New("approvalnotify: url is required")
@@ -251,7 +226,7 @@ func readOpenedSecret(f *os.File, path string) ([]byte, error) {
 // payload is the notification body. Field names are snake_case to match the
 // Control API's JSON, so an integrator reads one vocabulary across both.
 //
-// decision_url points at the Control API route that ANSWERS this request. It is
+// decision_url points at the Control API route that answers this request. It is
 // a convenience for building a link, not a capability: following it still
 // requires an Account credential and still lands on the authenticated endpoint.
 type payload struct {

@@ -35,23 +35,10 @@ const (
 	keyFileName  = "ca-key.pem"
 	certFileName = "ca-cert.pem"
 
-	// The CA store's on-disk modes. These are CEILINGS, deliberately left
-	// umask-masked: os.MkdirAll and os.OpenFile mask the requested mode with
-	// the process umask, so a stricter umask lands a stricter store — the safe
-	// direction for every one of these paths, and left alone on purpose.
-	//
-	// Do NOT "make the declared mode authoritative" with an os.Chmod after
-	// creation. Forcing is only safe where the declared mode is the tightest
-	// one: forcing dirPerm or keyPerm could only ever tighten, but forcing
-	// certPerm would hand an operator running `umask 077` a world-readable
-	// ca-cert.pem where they get 0600 today — looser than what they have, on
-	// the fleet's trust anchor, produced by the CA itself (ADR-0036; the daemon's
-	// identity files follow the same rule).
-	//
-	// The tests therefore assert the direction — no bit beyond the declared
-	// mode, and the security-relevant bits clear outright — never exact
-	// equality, which is what made the suite fail on any developer machine not
-	// sitting at the default 0o022.
+	// The CA store's on-disk modes. They are ceilings the process umask may
+	// tighten, never forced with a later os.Chmod, which would loosen
+	// ca-cert.pem under a strict umask (ADR-0036). Tests assert no bit beyond
+	// the declared mode, never exact equality.
 	dirPerm  os.FileMode = 0o700
 	keyPerm  os.FileMode = 0o600
 	certPerm os.FileMode = 0o644
@@ -62,21 +49,11 @@ const (
 	// LeafValidity is the lifetime issued to Node identity certificates (~2 weeks).
 	LeafValidity = 336 * time.Hour
 
-	// ServerLeafValidity is the lifetime issued to the Relay's OWN TLS server
-	// certificate. It is deliberately a separate constant from LeafValidity,
-	// and deliberately far shorter.
-	//
-	// A Node identity certificate is renewed across the network by a daemon
-	// that must survive being offline, so its lifetime is generous. The
-	// Relay's server certificate is re-issued in-process from a CA key already
-	// open in the same address space (see ServerCertificate, ADR-0031 §5), so
-	// a short lifetime costs one function call and bounds the life of a server
-	// key that is otherwise never rotated.
-	//
-	// The two must never share a constant again: borrowing LeafValidity for
-	// the server leaf, with nothing renewing it, is exactly how a Relay up
-	// longer than fourteen days came to serve an expired certificate and take
-	// the whole fleet fail-closed off it.
+	// ServerLeafValidity is the lifetime issued to the Relay's own TLS server
+	// certificate. It is separate from, and far shorter than, LeafValidity: a
+	// Node certificate is renewed by a daemon that may be offline, while the
+	// server certificate is re-issued in-process (ServerCertificate, ADR-0031
+	// §5), so a short life costs one call and bounds an unrotated key.
 	ServerLeafValidity = 24 * time.Hour
 
 	clockSkew = 5 * time.Minute
@@ -91,17 +68,12 @@ type CA struct {
 }
 
 // Open creates a new CA in dir on the first call, or loads the existing one on
-// subsequent calls (idempotent). The directory is created with mode 0700 if it
-// does not already exist.
-//
-// The directory and the private key are the Relay's generated material
-// (RC-17): each is opened through hostfile's generated-material rule, and Open
-// refuses unless both are owned by the Relay's uid and grant nothing to any
-// other account. The key is read from the descriptor that was checked.
-//
-// Open refuses to proceed when exactly one of the two CA files is present:
-// silently regenerating would orphan already-issued Node certs by replacing
-// their trust root.
+// subsequent calls (idempotent). The directory and the private key are the
+// Relay's generated material (RC-17): Open refuses unless both are owned by
+// the Relay's uid and grant nothing to any other account, and reads the key
+// from the descriptor it checked.
+// Open refuses when exactly one of the two CA files is present: regenerating
+// would orphan already-issued Node certs by replacing their trust root.
 func Open(dir string) (*CA, error) {
 	return open(dir, checkedFiles{})
 }
@@ -223,16 +195,10 @@ func (c *CA) Bundle() []byte {
 // DER bytes — the number `openssl x509 -noout -fingerprint -sha256` prints,
 // minus the colons.
 //
-// Public-certificate data only: this is a digest over the same bytes Bundle
-// already hands to every enrolling daemon, and it involves no key material. It
-// exists so an operator can compare the trust root a machine is about to pin
-// against the one this Relay actually holds (ADR-0031) — the Console's day-one
-// screen and the startup log line both render it.
-//
-// It reuses the same fingerprint helper the server-certificate rotation
-// observer and the enrollment handler use, deliberately: this value is meant to
-// be compared against numbers those paths report, and two implementations of
-// one digest is a fleet-wide trust bug waiting to happen.
+// It is public-certificate data, involving no key material, so an operator
+// can compare the trust root a machine will pin with the one this Relay holds
+// (ADR-0031). Every path that reports this digest uses the one fingerprint
+// helper, so the numbers always compare.
 func (c *CA) Fingerprint() string {
 	return fingerprint(c.cert.Raw)
 }
@@ -310,18 +276,11 @@ func (c *CA) SignCSR(csrPEM []byte, nodeID string) ([]byte, error) {
 
 // IssueServerCertificate mints a server certificate chained to this CA, with
 // ExtKeyUsageServerAuth, ServerLeafValidity, and the given DNS names and IP
-// SANs. The certificate is signed by the CA so daemons can verify it against
-// the ca_bundle they receive at enrollment (ADR-0006).
-//
-// A caller that serves TLS must NOT hold the result static: a certificate
-// minted once at process start expires while the process is still running, and
-// every daemon then fail-closes off the Relay. Serve through
-// ServerCertificate.GetCertificate instead, which re-issues before expiry.
-// This entry point remains for tests and one-shot issuance.
-//
-// The chain is the leaf followed by the CA certificate. A daemon that pins the
-// CA by SHA-256 over its DER (ADR-0031) can check the pin only if the root
-// comes over the wire; a verifier that already holds the CA ignores it.
+// SANs, verifiable against the ca_bundle daemons receive at enrollment.
+// A caller that serves TLS must not hold the result static, since it expires
+// while the process runs; serve through ServerCertificate.GetCertificate. The
+// chain is the leaf then the CA certificate, so a daemon pinning the CA by
+// SHA-256 (ADR-0031) receives the root over the wire.
 func (c *CA) IssueServerCertificate(dnsNames []string, ipAddresses []net.IP) (tls.Certificate, error) {
 	return c.issueServerCertificate(dnsNames, ipAddresses, time.Now(), ServerLeafValidity)
 }

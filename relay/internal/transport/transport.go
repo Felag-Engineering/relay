@@ -10,7 +10,7 @@
 //
 // The interceptors enforce default-deny per-RPC: every method must present a
 // verified client cert and have its CN injected as node_id into the context,
-// UNLESS its FullMethod string appears in the `certless` allowlist. The
+// unless its FullMethod string appears in the `certless` allowlist. The
 // allowlist is the seam for Enrollment: Enroll is the one certless method, and
 // main.go adds relayv1.Enrollment_Enroll_FullMethodName to the set.
 package transport
@@ -63,24 +63,13 @@ type RevokedDialObserver interface {
 }
 
 // ServerCredentials builds TLS transport credentials for the Relay's gRPC
-// server. The server certificate is fetched from getCertificate on every
-// handshake, so a rotation is picked up by the next connection without a
-// restart and without disturbing established ones. ClientAuth is
-// VerifyClientCertIfGiven: presented certs are verified against clientCAs, but
-// the handshake succeeds with no cert too — enabling the certless Enrollment
-// seam. TLS 1.3 is the minimum version.
-//
-// Only the certificate rotates. ClientCAs and ClientAuth are fixed for the
-// life of the process, so no GetConfigForClient callback is needed: the trust
-// anchor and the client-auth posture are exactly the values the operator
-// started the Relay with.
-//
-// When checker is non-nil, VerifyConnection is set to reject any client whose
-// verified cert CN appears in the denylist. Certless connections (no verified
-// chain) skip the check so the Enrollment seam is unaffected. This is the
-// handshake-level rejection mandated by ADR-0006. A revoked certificate is
-// reported to observer (when non-nil) before it is refused; the refusal never
-// depends on the observer.
+// server. getCertificate is called on every handshake, so a rotation reaches
+// the next connection; ClientAuth is VerifyClientCertIfGiven, so the certless
+// Enrollment seam can handshake. TLS 1.3 is the minimum. A non-nil checker
+// rejects at the handshake any verified cert whose CN is revoked (ADR-0006);
+// certless connections skip it.
+// A revoked cert is reported to a non-nil observer before it is refused, and
+// the refusal never depends on the observer.
 func ServerCredentials(getCertificate GetCertificateFunc, clientCAs *x509.CertPool, checker RevocationChecker, observer RevokedDialObserver) credentials.TransportCredentials {
 	cfg := &tls.Config{
 		GetCertificate: getCertificate,
@@ -127,11 +116,9 @@ func NewContextWithNodeID(ctx context.Context, nodeID string) context.Context {
 // when ctx carries no verified TLS peer — for example in interceptor-based
 // unit tests that inject node_id without real TLS.
 //
-// The value matches the fingerprint the Enrollment handler stores
-// (enroll/handler.go:119-123): both hash the raw DER bytes of the leaf cert.
-// A Hello Upsert that recomputes the fingerprint from the same cert therefore
-// never blanks the enrollment-set value (registry.Upsert always overwrites
-// CertFingerprint, so producing the same value is essential for consistency).
+// It hashes the raw DER of the leaf, as the Enrollment handler does, so a
+// Hello Upsert (which always overwrites CertFingerprint) records the same
+// value enrollment set.
 func PeerCertFingerprint(ctx context.Context) (string, bool) {
 	p, ok := peer.FromContext(ctx)
 	if !ok {
@@ -189,10 +176,8 @@ func (w wrappedStream) Context() context.Context { return w.ctx }
 // certificate. The CN of that certificate is stored as node_id in the stream
 // context before calling the handler.
 //
-// When checker is non-nil, a revoked node_id is rejected with
-// codes.Unauthenticated even on an already-established connection (defense in
-// depth: blocks new RPCs on pre-revocation connections, covers any TLS
-// session-resumption gap).
+// A non-nil checker rejects a revoked node_id with codes.Unauthenticated even
+// on an established connection, covering any session-resumption gap.
 func StreamServerInterceptor(certless map[string]struct{}, checker RevocationChecker) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		if _, ok := certless[info.FullMethod]; ok {

@@ -1,21 +1,15 @@
-// Package opvocab is a Relay-side, READ-ONLY mirror of the Native Operation
+// Package opvocab is a Relay-side, read-only mirror of the Native Operation
 // vocabulary that /proto's OperationDescriptor comment states (relay.proto;
 // the message itself is never sent): the fixed set of structured Operations,
-// each with its risk class. /proto remains the single source of truth for the
-// Native vocabulary and classes (invariant 8) — this list is
-// hand-authored, but opvocab_test.go's TestOperations_MatchesGoldenSchema
-// hermetically cross-checks it against the daemon's own golden Operation
-// schema (testdata/operations.schema.json, ADR-0015), so a hand-authoring
-// mistake fails a test instead of silently drifting. opvocab carries no
-// proto or dispatch dependency, following the registry.Facts / jobs
-// domain-mirror precedent so the MCP surface
-// ([internal/controlplane/mcp]) can list Operations without importing the
-// dispatch path.
+// each with its risk class. /proto remains the single source of truth
+// (invariant 8); TestOperations_MatchesGoldenSchema cross-checks this
+// hand-authored list against the daemon's golden Operation schema
+// (testdata/operations.schema.json, ADR-0015). It carries no proto or
+// dispatch dependency, so the MCP surface can list Operations without
+// importing the dispatch path.
 //
-// Raw Exec is deliberately NOT listed here: it is not an Operation
-// (ADR-0003, GLOSSARY.md) and is not in that vocabulary. It is
-// always risk class mutate by definition (arbitrary commands are
-// unclassifiable) and surfaces through its own tool, never this one.
+// Raw Exec is not listed: it is not an Operation (ADR-0003), is always risk
+// class mutate, and surfaces through its own tool.
 package opvocab
 
 import (
@@ -27,61 +21,36 @@ import (
 )
 
 // Descriptor mirrors the Name and Risk that /proto's OperationDescriptor
-// comment states (invariant 8, ADR-0012), plus model-facing legibility PROSE that
-// has no proto counterpart (central decision: NO /proto change).
-// Purpose, ArgConstraints, and Example are ADVISORY — they exist so a model
-// reader (list_operations, MCP) can pick the right Operation and build valid
-// args without trial-and-error (ADR-0001's typed-path-by-default safety
-// assumption). They are NOT the enforcement: the daemon's own validate_*
-// functions (daemon/src/operations/*.rs) are the real gate (ADR-0002,
-// invariant 2). This prose is still hand-authored, but
-// TestOperations_MatchesGoldenSchema (opvocab_test.go) hermetically proves it
-// agrees with the daemon's golden Operation schema — a mismatch here is a
-// legibility bug, not a security hole, but it is exactly the failure ADR-0015
-// exists to catch mechanically rather than by hand-review.
+// comment states (invariant 8, ADR-0012), plus model-facing prose with no
+// proto counterpart. Purpose, ArgConstraints and Example are advisory, so a
+// model can build valid args first time; the daemon's own validators are the
+// gate (invariant 2). TestOperations_MatchesGoldenSchema checks the prose
+// against the daemon's golden Operation schema (ADR-0015).
 type Descriptor struct {
 	Name    string
 	Risk    jobs.RiskClass
 	Purpose string
 	// ArgConstraints maps each documented argument name to
 	// "type, required/optional. constraint prose." A zero-arg Operation
-	// (system.facts) legitimately has an empty-but-non-nil map — that is
-	// INTENTIONAL, not a placeholder still to be filled (see
-	// TestOperations_Legible / TestOperations_MatchesGoldenSchema in
-	// opvocab_test.go).
+	// (system.facts) has an empty, non-nil map (TestOperations_Legible).
 	ArgConstraints map[string]string
 	// Example is a concrete, runnable-shaped usage sample for
 	// list_operations/run_operation's tool description.
 	Example string
 }
 
-// Operations returns the fixed v1 Operation vocabulary, per
-// the OperationDescriptor comment in relay.proto:
-//
-//	system.facts     -> read    (self-reported Node facts; no state change)
-//	file.read        -> read    (reads file contents; no state change)
-//	service.restart  -> mutate  (changes Node state)
-//	pkg.install      -> mutate  (installs a package; changes Node state)
-//
-// Ordering is fixed (not alphabetical) to match the proto comment; callers
-// that need a stable display order should sort explicitly.
-//
-// Every ArgConstraints charset below is copied from the daemon's own
-// validators — daemon/src/operations/service_restart.rs (validate_unit_name)
-// and daemon/src/operations/pkg_install.rs (validate_pkg_name/
-// validate_pkg_version) — and every documented arg key is copied from
-// daemon/src/operations/schema.rs's OP_ARG_* constants (relocated there from
-// dispatch.rs, ADR-0015). Keep both in sync by hand if either side changes;
-// TestOperations_MatchesGoldenSchema (opvocab_test.go) is the mechanical
-// check that catches it if you forget.
+// Operations returns the fixed v1 Operation vocabulary, per the
+// OperationDescriptor comment in relay.proto, in its order. Each ArgConstraints
+// charset and arg key is copied from the daemon's validators and
+// relay-ops/src/operations/schema.rs; TestOperations_MatchesGoldenSchema
+// catches drift.
 func Operations() []Descriptor {
 	return []Descriptor{
 		{
 			Name:    "system.facts",
 			Risk:    jobs.RiskClassRead,
 			Purpose: "Collect the Node's self-reported Facts (OS, kernel, hostname, arch, IPs). Read-only; fans out fleet-wide under the read-cap.",
-			// Empty ArgConstraints is INTENTIONAL: system.facts takes no
-			// arguments at all, not "not yet documented".
+			// system.facts takes no arguments.
 			ArgConstraints: map[string]string{},
 			Example:        "run_operation operation=system.facts (no args)",
 		},
@@ -125,7 +94,7 @@ func Operations() []Descriptor {
 // class, call shape and Template detection.
 //
 // Native vocabulary only (frozen at four, ADR-0021): a Template Operation is
-// per-Node and is NOT resolvable here — a surface that supports templates must
+// per-Node and is not resolvable here; a surface that supports templates must
 // treat !ok as "not native", not as "does not exist".
 func Lookup(name string) (Descriptor, bool) {
 	for _, d := range Operations() {
@@ -136,25 +105,13 @@ func Lookup(name string) (Descriptor, bool) {
 	return Descriptor{}, false
 }
 
-// ValidateArgNames checks a caller's argument NAMES against d's published
+// ValidateArgNames checks a caller's argument names against d's published
 // ArgConstraints: every provided name must be one d declares, and every
-// declared required name must be provided.
-//
-// It lives beside the ArgConstraints convention it reads, and its only callers
-// are in the capability layer (the Native call-shape check and Template
-// resolution). An adapter never calls it (invariant 10, enforced by a forbidigo
-// pattern). Without the check, an unknown arg name is silently dropped and a
-// misspelled REQUIRED name defaults to empty, so the daemon's refusal surfaces
-// as `denied_by_policy` rather than a validation error — sending the AI-agent into a
-// describe_node/narrow/retry loop it could never exit, because the request was
-// malformed rather than forbidden.
-//
-// **Names only — never values.** This is a fail-fast legibility pre-check, not
-// a second Policy decision (ADR-0002/0011, invariant 12): argument *values* are
-// the daemon's live engine's call, and forwarding an unrecognized value stays
-// its refusal to make. Errors name the offending argument and list the valid
-// ones, because the single most useful correction hint is the exact set of
-// names to choose from.
+// declared required name must be provided. Only the capability layer calls it; an adapter never does (invariant 10, a
+// forbidigo pattern). Without it, a misspelled required name would reach the
+// daemon empty and come back as denied_by_policy, not a validation error.
+// It checks names only, never values: it is a legibility pre-check, not a
+// Policy decision (invariant 12). Errors list the valid names.
 func ValidateArgNames(d Descriptor, args map[string]string) error {
 	valid := make([]string, 0, len(d.ArgConstraints))
 	for k := range d.ArgConstraints {

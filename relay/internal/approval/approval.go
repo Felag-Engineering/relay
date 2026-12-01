@@ -3,19 +3,14 @@
 // being asked to approve, and when that answer stops counting. A gate rule only
 // gates; one Decision ends a request.
 //
-// Two things this package deliberately is NOT:
+// It is not authorization: a satisfied Requirement lets one already-legal Plan
+// proceed and never widens what a Node's Policy allows (ADR-0002) or replaces
+// the Selector -> authz -> blast-cap chain in front of it. Everything here can
+// only add a reason to stop. Nor is it delivery: how an approver is reached is
+// the surfaces' concern. This package decides whether to park, what the
+// approval is bound to, and whether a Decision ends the request.
 //
-//   - It is not authorization. A satisfied Requirement lets one already-legal
-//     Plan proceed; it never widens what a Node's Policy allows (ADR-0002) and
-//     never substitutes for the Selector -> authz -> blast-cap chain in front
-//     of it. Everything here can only *add* a reason to stop.
-//   - It is not a delivery mechanism. How an approver is reached — elicitation,
-//     a webhook — is the surfaces' problem ([4/6], [5/6]).
-//     This package decides whether to park, what the approval is bound to, and
-//     whether the Decision received ends the request.
-//
-// Following the jobs package's precedent, it carries no proto dependency and no
-// database/sql dependency, so the store swap stays a single-package change.
+// Like the jobs package, it carries no proto and no database/sql dependency.
 package approval
 
 import (
@@ -49,7 +44,7 @@ var (
 	// a Request it made itself, other than by the two in-band forms of
 	// inBandSelfConfirmation.
 	//
-	// Self-confirmation is for HUMAN REQUESTERS ONLY (ADR-0047 decision 1): an
+	// Self-confirmation is for human requesters only (ADR-0047 decision 1): an
 	// AI-agent confirming its own proposal is the same actor answering twice.
 	// A human may confirm their own request; a machine may not, and no rule can
 	// change that.
@@ -161,7 +156,7 @@ type Decision struct {
 	// Channel is how this decision arrived, recorded rather than assumed so an
 	// auditor can see which surface the answer came from.
 	//
-	// It is set by the SURFACE that received the decision, never by the caller:
+	// It is set by the surface that received the decision, never by the caller:
 	// the Control API's decision endpoint is out-of-band because of what it is,
 	// not because a request body said so. A channel a client could name is a
 	// channel a client could upgrade.
@@ -173,13 +168,11 @@ type Decision struct {
 	PlanHash string
 
 	// DeciderHuman reports whether the deciding Account is a human one. It
-	// gates self-decision (see ErrMachineSelfDecision) and is deliberately
-	// FALSE-BY-DEFAULT: an unset or unknown Account kind is treated as a
-	// machine, so the restrictive answer is the one you get by forgetting to
-	// set it.
+	// gates self-decision (see ErrMachineSelfDecision) and is false by
+	// default: an unset or unknown Account kind is treated as a machine.
 	DeciderHuman bool
 
-	// OnBehalfOf is the ASSERTED approver identity: who the deciding surface's
+	// OnBehalfOf is the asserted approver identity: who the deciding surface's
 	// client says actually answered. It is never verified — a client supplies
 	// it — and it exists so an in-band decision can name a human without
 	// pretending Relay authenticated one (ADR-0029).
@@ -276,9 +269,8 @@ type Request struct {
 	RequestedBy   string
 
 	// Summary is the Relay-authored description the approver was shown. It is
-	// STORED rather than recomputed at read time: the fleet moves, and an audit
-	// trail that re-renders "what was approved" from today's registry would
-	// quietly rewrite history. What the human saw is a fact about the past.
+	// stored, never recomputed: re-rendering it from today's registry would
+	// rewrite what the human saw.
 	Summary string
 
 	// MatchedRules names the Gate rules that parked this dispatch, so the
@@ -286,15 +278,10 @@ type Request struct {
 	// asked?". A gate that cannot explain itself trains operators to disable it.
 	MatchedRules []string
 
-	// ActionKind and RiskClass are the structured facts about what was parked,
-	// stored alongside the rendered Summary rather than left to be read out of
-	// it.
-	//
-	// ActionKind is security-relevant, not decorative: the role floor for
-	// DECIDING a Request is the same floor that Action would have needed to be
-	// REQUESTED (authz.RoleGate), so an operator can never release a Raw Exec
-	// they could not have asked for themselves. Deriving that from prose would
-	// make the ladder depend on string formatting.
+	// ActionKind and RiskClass are the structured facts about what was parked.
+	// ActionKind is security-relevant: the role floor for deciding a Request is
+	// the floor that Action needed to be requested (authz.RoleGate), so an
+	// operator can never release a Raw Exec they could not have asked for.
 	ActionKind jobs.ActionKind
 	RiskClass  jobs.RiskClass
 
@@ -311,18 +298,10 @@ type Request struct {
 
 // NewRequest builds a pending Request for act over nodeIDs.
 //
-// It renders the approver-facing Summary itself (via Summarize) rather than
-// taking one, so the stored prose and the stored ActionKind/RiskClass can never
-// describe different things — the summary is what a human reads and the kind is
-// what the role floor is computed from, and those two disagreeing is precisely
-// the approval-view fidelity gap.
-//
-// There is deliberately no Job ID: a gated dispatch parks BEFORE the Job engine
-// runs, so no Job exists yet. Creating one at park time would leave Pending
-// Tasks in the store for work that may never be approved — rows a restart
-// reconciler could mistake for interrupted work. The Job ID is bound once, by
-// the release claim, before the Job is dispatched (AP-77) — see Release and
-// Repository.BindJob.
+// It renders the Summary itself, so the prose a human reads and the
+// ActionKind the role floor is computed from can never describe different
+// things. There is no Job ID: a gated dispatch parks before any Job exists,
+// and the Job ID is bound once, by the release claim (AP-77, see Release).
 func NewRequest(id, planHash, requestedByID, requestedBy string, act jobs.Action, nodeIDs []string, rules []string, req Requirement, now time.Time) Request {
 	req = req.normalized()
 	return Request{
@@ -341,15 +320,10 @@ func NewRequest(id, planHash, requestedByID, requestedBy string, act jobs.Action
 	}
 }
 
-// PastDeadline reports the pure clock fact: now is at or after ExpiresAt. It
-// says nothing about state.
-//
-// This is separate from Expired on purpose, and the separation is load-bearing.
-// Expired answers "should the sweeper retire this?", which is only meaningful
-// for a pending Request. PastDeadline answers "is this still redeemable?",
-// which must ALSO be asked of an approved one — an approval that outlives its
-// window is exactly the liability ADR-0027's TTL exists to prevent. Folding the
-// two together silently made every granted approval permanent.
+// PastDeadline reports the pure clock fact: now is at or after ExpiresAt,
+// whatever the state. Unlike Expired, which only a pending Request can be, it
+// is also asked of an approved one: an approval must stop being redeemable
+// when its window closes (ADR-0027).
 func (r Request) PastDeadline(now time.Time) bool {
 	return !now.Before(r.ExpiresAt)
 }
@@ -389,16 +363,11 @@ func (r Request) Released() bool {
 
 // Release claims r's one execution for jobID, returning the updated Request.
 //
-// This is the release claim itself (AP-77), not a record of one already
-// decided: the store's BindJob calls this inside the transaction that makes
-// the claim atomic, and jobID becomes the sole Job this approval ever binds.
-//
-// The checks run in a deliberate order. jobID == "" is refused first — a
-// defensive check, since no real caller passes one — because binding an empty
-// ID would read back as unbound and defeat the whole claim. Released is
-// checked NEXT, before Satisfied, so a caller that lost a concurrent claim
-// always learns the winner's Job ID even if the deadline has passed in the
-// meantime.
+// It is the release claim itself (AP-77); BindJob calls it inside the
+// transaction that makes the claim atomic.
+// An empty jobID is refused, since it would read back as unbound. Released is
+// checked before Satisfied, so a caller that lost a concurrent claim learns
+// the winner's Job ID even after the deadline has passed.
 func (r Request) Release(jobID string, now time.Time) (Request, error) {
 	if jobID == "" {
 		return r, ErrNotReleasable
