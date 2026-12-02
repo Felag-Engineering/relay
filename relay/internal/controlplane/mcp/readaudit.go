@@ -5,33 +5,13 @@ import (
 	"fmt"
 )
 
-// Read auditing.
-//
-// The audit trail was dispatch-only: it recorded Job/Task actions, so the four
-// tools that never reach a Node — list_nodes, describe_node, list_operations,
-// get_job — left no record at all beyond a debug log line that is normally
-// switched off.
-//
-// That is a real hole, because **`read` means "cannot change Node state", not
-// "safe to see"**. These tools disclose the fleet's shape: Node names, all
-// three Label namespaces, Facts, and a Node's Policy — what is and is not
-// permitted to run there. `get_job` goes further and returns the captured
-// stdout of a previously-dispatched Task, so a caller can read back command
-// output somebody else produced. After an incident, "who enumerated the fleet,
-// and what did they read back" was unanswerable.
-//
-// **Metadata only, never content.** A read record says who read, which tool
-// they used, what they aimed it at, and when — never what came back. Recording
-// the result would copy the very material this decision is worried about into
-// a trail that outlives the Job (ADR-0025).
-//
-// list_nodes, describe_node, list_operations and get_job go through the
-// capability read lane (ReadLane, mcp.go): the record and the read are the
-// same call, made there rather than through this seam. This file's
-// ReadAuditor/auditRead serve only an answered retry's Job-bound re-attach
-// (run_operation/raw_exec, tools_execution.go), which reads back a
-// previously-dispatched Job's own Task rows rather than the registry or a
-// display-only cache.
+// Read auditing (ADR-0025). `read` means "cannot change Node state", not "safe
+// to see": the read tools disclose the fleet's shape, a Node's Policy, and via
+// get_job another caller's captured output. A read record is metadata only
+// (who, which tool, aimed at what, when), never what came back. The four read
+// tools record through the capability read lane (ReadLane, mcp.go); this
+// file's ReadAuditor and auditRead serve only an answered retry's Job-bound
+// re-attach (tools_execution.go).
 
 // ReadEvent is one non-dispatching read-tool call.
 //
@@ -47,31 +27,17 @@ type ReadEvent struct {
 
 // ReadAuditor records a read-tool call. The composition root supplies an
 // adapter that resolves the acting Account from ctx and appends to the audit
-// trail.
-//
-// Narrow and **write-only**: the read surface can append its own access
-// records and cannot read, amend, or delete anything, including its own. An
-// append-only trail whose writer can also edit it is not append-only.
-//
-// It takes only a context and an event — no Principal — so this package never
-// names a capability type on its read path, keeping the read files within the
-// narrow surface no_dispatch_test.go enforces.
+// trail. It is write-only: the read surface can append its own records and
+// read, amend or delete nothing. It takes no Principal, so this package names
+// no capability type on its read path (no_dispatch_test.go).
 type ReadAuditor interface {
 	RecordRead(ctx context.Context, e ReadEvent) error
 }
 
-// auditRead records one read-tool call. A non-nil return fails the tool call.
-//
-// **Fail closed.** An unauditable read must not silently happen — that is the
-// entire point of auditing reads, and it matches the precedent the capability
-// layer already sets for Plan, whose audit-write failure fails the Plan. The
-// cost is real and worth stating plainly: a Relay that cannot write its audit
-// trail stops answering read tools rather than answering them invisibly. On
-// this side of the system that is the right way round (AGENTS.md: prefer the
-// more restrictive option).
-//
-// A nil auditor skips the record and logs at debug only: behaviour kept for the
-// answered retry's re-attach, the one caller left.
+// auditRead records one read-tool call. A non-nil return fails the tool call:
+// an unauditable read must not silently happen (ADR-0025), so a Relay that
+// cannot write its audit trail stops answering rather than answering
+// invisibly. A nil auditor skips the record and logs at debug only.
 func auditRead(ctx context.Context, a ReadAuditor, tool string, e ReadEvent) error {
 	logPrincipal(ctx, tool)
 	if a == nil {

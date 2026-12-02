@@ -1,76 +1,13 @@
 package console
 
-// accounts.go is the Accounts screen, read half (spec 15): who holds an
-// identity on this control plane, with what authority, and what credentials
-// authenticate as them.
-//
-// # Why this screen is admin-only, and why a viewer gets a 404
-//
-// The route's MinRole is admin because ControlAccountRead and
-// ControlAPITokenRead are floored at admin on EVERY surface (authz.go). The
-// mount gate therefore narrows to exactly the capability layer's own floor and
-// widens nothing (invariant 10) — it is mount-time absence, not a second
-// opinion about authorization, and every request it admits still meets
-// AuthorizeControl inside the capability layer.
-//
-// A viewer gets the byte-identical 404 [gated] gives every other constrained
-// route, never a 403: a 403 would confirm the screen exists, which is itself
-// the disclosure (ADR-0009's absent-beats-forbidden).
-// Nothing in this file compares a role. If a read is refused, what renders is
-// the capability layer's own refusal text.
-//
-// # The table renders unconditionally
-//
-// There is no "you have no Accounts" branch, because that Console cannot be
-// reached: this route serves only a signed-in human Account, and the first is
-// the admin `relay init` creates. So a Console that is serving this route is a
-// Console with at least one Account, an else-branch here would be dead copy,
-// and the honest first-boot shape is one row under a <thead> rather than an
-// empty state. dayone_test.go carries the
-// matching named skip, and TestAccounts_DayOneShowsTheFirstAdmin pins the
-// shape that skip hands over.
-//
-// # The last tool call, and what it honestly cannot say
-//
-// Spec 15 asks for the time of a machine Account's last tool call. That is not
-// on accounts.Account — LastSeenAt is last AUTHENTICATION, which the screen
-// renders separately — so it comes from the audit trail: ONE QueryAudit over
-// agentCallKinds, with the newest call per Account taken from that single
-// page, one page, newest call per
-// Account.
-//
-// The cost is stated on screen rather than hidden. An Account whose most
-// recent call is older than the page renders "no tool call in the last N
-// recorded calls" — never blank, never a zero, and never a claim that it has
-// never called. Two alternatives were rejected: one QueryAudit per machine
-// Account (correct for arbitrarily old calls, but it writes N read records per
-// page view, inflating the very trail Activity renders), and a
-// LastToolCallByAccount method on the read lane (the right answer, and not
-// built).
-//
-// # What must not appear here (spec 15, "Must not appear")
-//
-// No token value and no SecretHash — tokenRow below has no field one could
-// occupy, which is the structural half of that claim, and
-// TestAccounts_NoConsoleFileNamesSecretHash is the other. No Relay
-// configuration of any kind (invariant 11): the role block is prose about
-// where the boundary falls, never an inventory of editable values.
-//
-// This file is the list (D35): one table, and each row carries Edit (a link to
-// the Account page, accounts_page.go) and either Disable (a GET to its
-// confirmation page, marked from=list so the act returns to the list) or Enable
-// (a link to the Account page's state section). No row control posts. The
-// forms for an existing Account live on its page. What stays absent is a role
-// or PERMISSION editor of any kind — the three roles are ADR-0010's closed set
-// and a custom-permission builder is a second authorization model — and any
-// Relay configuration whatsoever. The one place a minted credential appears is
-// accounts_write.go's mint response, never this screen.
-//
-// Edit, Enable and New account are links; with the Console's external script
-// (accounts.js) they open the linked page's content in a dialog instead, and
-// nothing else about them changes. A refused act from either page re-renders
-// that page with the refusal above the act's button (accounts_write.go,
-// createRefusal and editRefusal).
+// accounts.go is the Accounts list (15-accounts-and-tokens.md). MinRole admin
+// matches the capability layer's own floor for ControlAccountRead and
+// ControlAPITokenRead and widens nothing (invariant 10); a viewer gets the
+// same 404 as every gated route, never a 403 (ADR-0009). No role editor, no
+// token value or SecretHash, and no Relay configuration renders here
+// (invariant 11; TestAccounts_NoConsoleFileNamesSecretHash). A last tool call
+// older than the one audit page read renders as "none in the last N recorded
+// calls", never as "never called".
 
 import (
 	"net/http"
@@ -123,15 +60,11 @@ type accountsWriteControls struct {
 	TTLs        []ttlOption
 }
 
-// accountCreateForm is the New account page's form. The same definition serves
-// the plain page (no echo) and the refused re-render, which carries the caller's
-// own submission back. The echoes are bounded by handleCreateAccount and
-// escaped by html/template. handleCreateAccount never copies the password into
-// the form.
-//
-// The option lists are built from accounts.RoleViewer/Operator/Admin and
-// accounts.KindHuman/KindMachine rather than hand-typed strings, so a screen
-// and the domain cannot come to disagree about what the closed sets are.
+// accountCreateForm is the New account page's form, for the plain page and
+// the refused re-render that echoes the caller's own submission (bounded by
+// handleCreateAccount, which never copies the password into it). The option
+// lists come from the accounts constants, so a screen and the domain cannot
+// disagree about the closed sets.
 type accountCreateForm struct {
 	CSRFToken    string
 	CreateAction string
@@ -148,7 +81,7 @@ type accountCreateForm struct {
 }
 
 // ttlOption is one entry in the mint form's closed lifetime select. The
-// VALUE is what the handler parses (ttlFor, accounts_write.go); the label is
+// value is what the handler parses (ttlFor, accounts_write.go); the label is
 // what an operator reads.
 type ttlOption struct {
 	Value string
@@ -157,13 +90,8 @@ type ttlOption struct {
 	Selected bool
 }
 
-// accountRow is one Account.
-//
-// The two times are time.Time and not preformatted strings: the template calls
-// {{stamp .LastAuthAt}}, and stamp (screen.go) owns the screen-wide rendering
-// of a zero time as "—". Formatting either of them in Go here would be a
-// SECOND rendering of "never", which is how two places on one Console come to
-// disagree about what a blank cell means.
+// accountRow is one Account. The times stay time.Time so stamp (screen.go)
+// remains the only rendering of a zero time as "—".
 type accountRow struct {
 	Name  string
 	Kind  string
@@ -200,8 +128,8 @@ type accountRow struct {
 // accountChange is the Account page's role and state controls. Built when the
 // write half is wired; the list carries none.
 //
-// The ACTIONS, not the raw id, so an Account id never lands in a rendered form
-// VALUE — the id is in the path, escaped once by the builder that made it.
+// The actions, not the raw id, so an Account id never lands in a rendered form
+// value: the id is in the path, escaped once by the builder that made it.
 type accountChange struct {
 	// Role is the held role, shown as the disabled "(current)" option.
 	Role string
@@ -233,13 +161,9 @@ type accountChange struct {
 }
 
 // tokenRow is one API Token, as far as a screen is ever allowed to see one.
-//
-// THERE IS NO FIELD A SECRET COULD OCCUPY: no []byte, no SecretHash, no
-// Plaintext. accounts.APIToken carries a SecretHash and capability's mint
-// carries a Plaintext; neither crosses into this type, so "no token value ever
-// renders" is a property of the struct rather than a rule the template has to
-// keep remembering. TestAccounts_ATokenRowHasNoFieldASecretCouldOccupy is the
-// guard.
+// It has no field a secret could occupy (no SecretHash, no Plaintext), so "no
+// token value ever renders" is a property of the struct;
+// TestAccounts_ATokenRowHasNoFieldASecretCouldOccupy is the guard.
 type tokenRow struct {
 	ID   string
 	Name string
@@ -255,7 +179,7 @@ type tokenRow struct {
 	Revoked bool
 
 	// RevokeAction is this token's confirmation page. Empty when the write
-	// half is not wired. A NAME, an id and a path — still no field a secret
+	// half is not wired. A name, an id and a path: still no field a secret
 	// could occupy.
 	RevokeAction string
 }
@@ -282,26 +206,10 @@ func handleAccounts(d Deps) http.HandlerFunc {
 		}
 		d, lane := latched(d)
 
-		// The trail read is FIRST and UNCONDITIONAL, and the reason is what
-		// the screen is rather than what a fixture contains: spec 15 asks for
-		// a machine Account's last tool call by name, so that column is part
-		// of this screen, and a page that read the trail only when it happened
-		// to hold a machine Account would render a column whose absence looked
-		// exactly like "this Account has made no calls".
-		//
-		// Two properties follow from making it unconditional. "Exactly one
-		// query_audit per page view" becomes a property rather than a
-		// coincidence of the Accounts the Relay holds; and the route stays
-		// provably audited under the real-lane sweep, which a conditional read
-		// could not be — against a fixture with no machine Account it would
-		// record nothing and the sweep would have nothing to assert.
-		//
-		// The third option, rejected: classify the trail read as EXEMPT with a
-		// why (read_audit_test.go). Rejected on properties, not on taste — an
-		// exempt route is skipped by the real-lane sweep, so the read would go
-		// unproven, and it drops out of
-		// TestConsole_AnUnauditableReadRefusesTheScreen entirely, which would
-		// leave a read this Relay cannot audit free to render the screen.
+		// The trail read is first and unconditional: a read made only when a
+		// machine Account exists would render an absent column exactly like
+		// "this Account has made no calls", and could not be proven audited by
+		// the real-lane sweep or TestConsole_AnUnauditableReadRefusesTheScreen.
 		pg, err := d.Queries.QueryAudit(r.Context(), caller,
 			capability.AuditFilter{Kinds: agentCallKinds},
 			capability.PageRequest{Limit: accountsCallPage})
@@ -313,7 +221,7 @@ func handleAccounts(d Deps) http.HandlerFunc {
 			return
 		}
 
-		// Keyed on the VERIFIED Account id, which is the join the trail
+		// Keyed on the verified Account id, which is the join the trail
 		// supports. The link below carries the same id, which is what
 		// /console/activity?account= filters on (D18). The page is
 		// newest-first by contract (capability.AuditPage), and this takes the
@@ -400,7 +308,7 @@ func allRoleNames() []string {
 }
 
 // roleTargets splits the closed role set, minus the one held, into the roles a
-// change would RAISE to and the roles it would LOWER to. Presentation only —
+// change would raise to and the roles it would lower to. Presentation only:
 // it decides which form offers which target, and handleSetAccountRole
 // re-decides from the stored role. It reuses capability.RoleChangeCouldGrant, so an
 // invalid held role fails closed: every target lands in raise and costs a
@@ -420,8 +328,8 @@ func roleTargets(held accounts.Role) (raise, lower []string) {
 }
 
 // ttlOptions projects the mint form's closed lifetime vocabulary
-// (ttlChoices, accounts_write.go) onto the view, so the handler that PARSES a
-// value and the template that OFFERS one read from a single list.
+// (ttlChoices, accounts_write.go) onto the view, so the handler that parses a
+// value and the template that offers one read from a single list.
 //
 // The default entry is left out unless kind is human: a machine Account's
 // lifetime has no default (capability.ErrAPITokenTTLRequired).
@@ -501,27 +409,12 @@ var accountsTmpl = newScreen("accounts", `
 `)
 
 // isAgentCallKind reports whether an audit Kind describes a call somebody
-// made THROUGH a control surface, as opposed to something the Relay did.
-//
-// It is the SOURCE of the last-tool-call read's kind filter (agentCallKinds
-// below), not a per-row test: it runs once per audit Kind at var-init, and the
-// Kinds filter does the selecting in SQL.
-//
-// Sign-ins, Freeze transitions and Account changes are control-plane events
-// and belong on Activity. An approval expiring is the clock, not a caller.
-//
-// # The eight tools are six families
-//
-// `cancel_job` and the Preflight once matched neither arm and rendered NOWHERE,
-// against the retired Agents screen's first acceptance criterion — every one
-// of the eight tools renders with a request line and a result line. Both are calls in
-// exactly the sense this function means: an Account asked a control surface for
-// something and the Relay recorded the ask. They are now families of their own
-// (rowCancel, rowPlan; spec 04, Row kinds), so they are admitted by family like
-// the rest, and rowOther stays out: it is the catch-all for every audit kind
-// nobody has classified yet, and admitting it would put a kind added to
-// internal/audit next month on the trust surface with nobody having decided it
-// belonged.
+// made through a control surface, as opposed to something the Relay did. It
+// runs once per Kind at var-init to build agentCallKinds. Sign-ins, Freeze
+// transitions, Account changes and approval expiry are not calls. rowOther is
+// never admitted: it is the catch-all for unclassified kinds, and admitting it
+// would put a new audit kind on this trust surface with nobody having decided
+// it belonged.
 func isAgentCallKind(kind string) bool {
 	switch kindOf(kind) {
 	case rowDispatch, rowRead, rowRefusal, rowApproval, rowPlan, rowCancel:
@@ -533,31 +426,16 @@ func isAgentCallKind(kind string) bool {
 	}
 }
 
-// agentCallKinds is the last-tool-call read's kind filter, DERIVED from audit.Kinds()
-// through isAgentCallKind rather than hand-listed — the same derived-not-
-// enumerated shape buildKindsByFamily (activity.go) uses. Deriving it means
-// the filter and the predicate cannot drift, and a kind added to
-// internal/audit is classified by isAgentCallKind rather than by a second
-// hand-kept list nobody remembers to update.
-//
-// Eight kinds today, against AuditFilter.validate's cap of 32.
-// approval_expired stays excluded exactly as isAgentCallKind decides.
+// agentCallKinds is the last-tool-call read's kind filter, derived from
+// audit.Kinds() through isAgentCallKind so the filter and the predicate cannot
+// drift. Eight kinds today, against AuditFilter.validate's cap of 32.
 var agentCallKinds = buildAgentCallKinds()
 
-// buildAgentCallKinds panics if isAgentCallKind admits nothing.
-//
-// This is not a defensive nicety. capability.AuditFilter's documented
-// zero-value semantics are that an EMPTY Kinds slice matches EVERY ROW, not
-// none — the same trap noSuchAuditKind (activity.go) exists to prevent for
-// row families. An empty agentCallKinds would therefore not narrow the filter
-// to nothing, it would silently WIDEN it to the whole trail: login, token
-// mint, Account and Freeze records — including login_failed's asserted
-// submitted usernames — would land on this read's trust surface into the
-// last-tool-call read. A future refactor of kindOf that
-// renamed a row family and left isAgentCallKind's switch matching nothing
-// would produce exactly that, silently, with every existing test still
-// green. A Relay that cannot derive its own AI-agent-call kind set must not
-// start serving this read with a filter that means "everything".
+// buildAgentCallKinds panics if isAgentCallKind admits nothing: an empty Kinds
+// slice matches every row on capability.AuditFilter's contract, so it would
+// widen this read to the whole trail, login_failed's submitted usernames
+// included. A Relay that cannot derive its AI-agent-call kinds must not serve
+// this read.
 func buildAgentCallKinds() []string {
 	var out []string
 	for _, k := range audit.Kinds() {

@@ -14,7 +14,7 @@ import (
 
 var _ audit.PasswordAppender = (*sqliteAudit)(nil)
 
-// Each method below validates before BeginTx and then runs ONE transaction,
+// Each method below validates before BeginTx and then runs one transaction,
 // which takes the write lock at BEGIN (sqliteDSN), so the check inside it and
 // the write after it cannot interleave with another writer. A record that
 // cannot be written rolls the password change back (ADR-0045 decisions 2, 10).

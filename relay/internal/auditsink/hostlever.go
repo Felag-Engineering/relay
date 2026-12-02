@@ -1,18 +1,11 @@
 package auditsink
 
-// hostlever.go builds the audit records for the host-side credential lever,
-// `relay init` (the first admin's creation, Console password and first API
-// Token, and a recovery re-mint), and for the host's configuration reload
-// (SIGHUP).
-//
-// These are record BUILDERS, not Sink methods: Sink.append is a write of its
-// own, and the fail-closed rule for these acts needs the record and the
-// credential change in ONE transaction, which only the store can open. The
-// caller hands the built record to the store, which writes both or neither.
-//
-// No builder takes a password, hash, token value or other secret, so a record
-// structurally cannot carry one. The reload builders admit only members of the
-// configuration schema's closed key set and fixed stage phrases.
+// Record builders for the host-side credential lever, `relay init`, and for
+// the configuration reload (SIGHUP). They build rather than write, because the
+// fail-closed rule needs the record and the credential change in one store
+// transaction. No builder takes a password, hash, token or other secret, so no
+// record can carry one; the reload builders admit only the configuration
+// schema's closed key set and fixed stage phrases.
 
 import (
 	"errors"

@@ -13,28 +13,14 @@ import (
 // It is not an Account and holds no role.
 const PrincipalLocalHost = "local-host"
 
-// Attribution is the identity carried on every audit record, in **two
-// structurally distinct lanes** (ADR-0027 decision 10, docs/specs/approval.md).
-//
-// The distinction is the whole point, not a nicety:
-//
-//   - **Verified** — the Relay authenticated this itself. The acting Account,
-//     its role at the time, and the credential presented. A caller cannot
-//     influence these fields by any means short of holding the credential.
-//   - **Asserted** — the caller *claimed* this. Free-form, unauthenticated,
-//     and stored verbatim.
-//
-// Blurring the two is how audit trails become fiction. A jailbroken AI-agent
-// can assert anything it likes; it cannot forge the verified fields. That does
-// not make the asserted lane worthless — for an honest orchestrator it is the
-// join key back to the harness's own session logs, where the literal
-// instruction lives. The prompt never crosses the MCP boundary; only tool
-// calls do, so the asserted lane is the only thread back to intent.
-//
-// **The asserted lane is never an authorization input.** Nothing in Policy,
-// the Authorizer, the blast cap, or the Freeze may read it. It is recorded and
-// nothing else, and TestAssertedLaneIsNotAnAuthorizationInput pins that the
-// authz path cannot see it.
+// Attribution is the identity carried on every audit record, in two
+// structurally distinct lanes (ADR-0027 decision 10, approval.md). Verified is
+// what the Relay authenticated itself: the Account, its role and the
+// credential presented. Asserted is what the caller claimed, unauthenticated
+// and stored verbatim: an AI-agent can assert anything, but cannot forge the
+// verified lane. The asserted lane is never an authorization input: nothing in
+// Policy, the Authorizer, the blast cap or the Freeze may read it
+// (TestAssertedLaneIsNotAnAuthorizationInput).
 type Attribution struct {
 	Verified Verified
 	Asserted Asserted
@@ -55,40 +41,23 @@ type Verified struct {
 	// this" is unanswerable from a mutable row read months afterwards.
 	Role string
 
-	// TokenID is the public identifier of the credential presented — never the
-	// secret, never its hash. It answers "which of this Account's five tokens
-	// was used", which is what turns "revoke the compromised one" into a
-	// targeted act rather than a guess.
-	//
-	// Empty when the action did not come through a token boundary (a local
-	// signal on the Relay host, e.g. the Freeze lever), and for an OAuth
-	// session, which presents no API Token at all.
+	// TokenID is the public identifier of the credential presented, never the
+	// secret or its hash, so a compromised token can be revoked by name. Empty
+	// when no token boundary was crossed (a local signal on the Relay host) and
+	// for an OAuth session.
 	TokenID string
 
-	// Source is WHERE the identity acted from: the peer address the Relay
-	// read off the connection, or, for an act at the Relay host's terminal,
-	// the name of the host-local command. Method tells the two apart, never
-	// the shape of this value.
-	//
-	// Verified rather than asserted because the Relay observes it directly. A
-	// value taken from a proxy header would be a claim and would belong in the
-	// other lane; nothing populates this field from a header.
-	//
-	// Empty for a record written outside a network boundary that names no
-	// command — a local signal on the Relay host, e.g. the Freeze lever.
-	//
-	// Required by docs/design/console/12-login.md: a sign-in trail without a
-	// source cannot tell a brute force from a forgetful operator.
+	// Source is where the identity acted from: the peer address the Relay read
+	// off the connection, or the name of a host-local command; Method tells the
+	// two apart. It is verified because the Relay observes it directly, and is
+	// never populated from a proxy header, which would be a claim. Empty for a
+	// local signal on the Relay host.
 	Source string
 
-	// Method is HOW the identity was established: a capability.AuthMethod
-	// value (ADR-0024). Empty for a record written outside an authentication
-	// boundary that names no method.
-	//
-	// Recorded because each method calls for a different incident response:
-	// a compromised static credential is revoked here, while a compromised IdP
-	// account is dealt with at the IdP and only then reflected here. A trail
-	// that cannot tell them apart cannot tell you which lever to pull.
+	// Method is how the identity was established: a capability.AuthMethod value
+	// (ADR-0024), empty outside an authentication boundary. It tells the
+	// incident responder which lever to pull: a static credential is revoked here,
+	// an IdP account at the IdP.
 	Method string
 }
 
@@ -102,13 +71,9 @@ type Asserted struct {
 	// its trust level.
 	OnBehalfOf string
 
-	// Traceparent is the W3C trace context header, if the caller sent one. It
-	// makes a dispatch joinable to the caller's own distributed trace.
-	//
-	// Bounded and character-checked, but deliberately **not** parsed against
-	// the W3C grammar: a future traceparent version must not start failing
-	// here, and this field's value is as a join key, not as something the
-	// Relay reasons about.
+	// Traceparent is the W3C trace context header, if the caller sent one, as a
+	// join key to the caller's trace. Bounded and character-checked but not parsed
+	// against the W3C grammar, so a future version does not start failing here.
 	Traceparent string
 
 	// SessionRef is the caller's own session identifier — the AI-agent's
@@ -126,14 +91,10 @@ func (a Asserted) IsZero() bool {
 	return a == Asserted{}
 }
 
-// MaxAssertedFieldBytes bounds every asserted field.
-//
-// Callers must not be able to size an audit record (the
-// unbounded-deny-reason lesson): an unbounded field on a write-amplified,
-// append-only table is a storage-exhaustion primitive handed to the least
-// trusted input in the system. 256 bytes is far above any legitimate team
-// name, session id, ticket ref, or traceparent (the W3C header is 55
-// characters) and far below anything that matters at volume.
+// MaxAssertedFieldBytes bounds every asserted field, so the least trusted
+// input cannot size a record on an append-only table. 256 bytes is far above
+// any legitimate team name, session id, ticket ref or traceparent (55
+// characters).
 const MaxAssertedFieldBytes = 256
 
 // ErrAssertedFieldTooLong is returned when an asserted field exceeds
@@ -145,18 +106,10 @@ var ErrAssertedFieldTooLong = errors.New("audit: asserted attribution field too 
 var ErrAssertedFieldInvalid = errors.New("audit: asserted attribution field contains control characters")
 
 // ValidateAsserted checks every asserted field against the bound and the
-// character rule, returning a named error rather than silently fixing it.
-//
-// **Refuse, don't truncate.** A truncated join key joins to nothing, so
-// silently shortening one produces an audit record that looks complete and
-// isn't — worse than the caller being told to fix their header. The caller
-// controls these values entirely and the fix is trivial.
-//
-// The character rule is the security-relevant half: a newline or a carriage
-// return in an audit field is a log-forging vector, letting a caller inject
-// what looks like a second record into any line-oriented view of the trail.
-// Control characters more broadly can corrupt a terminal rendering the trail
-// during an incident, which is exactly when it must be readable.
+// character rule and refuses rather than truncates: a truncated join key joins
+// to nothing yet looks complete. The character rule is the security half: a
+// newline in an audit field forges a second record in any line-oriented view,
+// and control characters corrupt a terminal rendering the trail.
 func ValidateAsserted(a Asserted) error {
 	for _, f := range []struct{ name, value string }{
 		{"on_behalf_of", a.OnBehalfOf},

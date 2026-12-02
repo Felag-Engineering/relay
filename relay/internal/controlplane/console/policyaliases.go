@@ -3,13 +3,9 @@ package console
 // policyaliases.go is the Console's Policy alias display and its one write
 // seam. An alias is display only and is always drawn beside the full
 // fingerprint it names (QRY-33); where none is set, a neutral letter names the
-// fingerprint on that page alone.
-//
-// The write is the capability layer's PolicyAliasAdmin, which decides the admin
-// and human-Account floor, the name rules, uniqueness and the audit record
-// (invariant 10). This file decides nothing: it names authz.ErrUnauthorized and
-// the alias sentinels only to recognise a refusal the capability layer already
-// made, and it narrows only what is drawn.
+// fingerprint on that page alone. The write is the capability layer's
+// PolicyAliasAdmin, which decides everything (invariant 10); this file only
+// recognises a refusal it already made and narrows what is drawn.
 
 import (
 	"context"
@@ -23,12 +19,9 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/capability"
 )
 
-// PolicyAliasWriter is one of the Console's write seams, with JobCanceller
-// (cancel.go), AccountAdministrator (accounts_write.go) and TagWriter
-// (tags.go). Like them it lives outside seams.go so that file's "every seam
-// here is read-only" stays true.
-//
-// *capability.PolicyAliasAdmin satisfies it with no adapter.
+// PolicyAliasWriter is the Console's Policy alias write seam, kept out of
+// seams.go, which holds read seams only. *capability.PolicyAliasAdmin
+// satisfies it with no adapter.
 type PolicyAliasWriter interface {
 	SetPolicyAlias(ctx context.Context, p capability.Principal, fingerprint, name string) error
 	ClearPolicyAlias(ctx context.Context, p capability.Principal, fingerprint string) error
@@ -124,16 +117,12 @@ func letterAt(i int) string {
 	return string(b)
 }
 
-// readPolicyAliases reads every held alias through the recorded lane, once, when
-// a human caller's page draws a well-formed fingerprint. A page that draws none
-// makes no read. A machine principal makes no read either: a machine Account can
-// render Console HTML on the bearer lane (page's doc, layout.go), and the
-// adapter does not hand an AI-agent an administrator's name for a Policy
-// (invariant 10: an adapter narrows only). It is drawn the neutral letter and
-// the full hash, no name and no editor. Human is the capability layer's own
-// fail-closed predicate, so an empty or unrecognised Kind is treated as machine.
-// An unwired alias source is no aliases and no editor, not a failure; any other
-// error is the caller's to render with readFailed.
+// readPolicyAliases reads every held alias through the recorded lane, once,
+// when a human caller's page draws a well-formed fingerprint. A machine
+// principal, which can render Console HTML on the bearer lane, makes no read:
+// the adapter does not hand an AI-agent an administrator's name for a Policy
+// (invariant 10). Human() fails closed on an unrecognised Kind. An unwired
+// alias source is no aliases and no editor; any other error is returned.
 func readPolicyAliases(ctx context.Context, d Deps, caller capability.Principal, draws bool) (aliases map[string]string, available bool, err error) {
 	if !draws || !caller.Human() {
 		return nil, false, nil
@@ -148,16 +137,10 @@ func readPolicyAliases(ctx context.Context, d Deps, caller capability.Principal,
 	return aliases, true, nil
 }
 
-// policyAliasesOffered reports whether caller is shown the Edit alias control.
-// QRY-35 offers the write to a human admin only: a machine Account with the
-// admin role can render Console HTML on the bearer lane (page's doc, layout.go),
-// so the role alone would draw it a control.
-//
-// This only narrows what is drawn (invariant 10). The human-only floor stays the
-// capability layer's: on the bearer lane the Secure CSRF check refuses a
-// machine admin's POST before routing, and PolicyAliasAdmin's kind floor is the
-// backstop behind it. Human is the capability layer's own fail-closed
-// predicate, so an empty or unrecognised Kind is offered nothing.
+// policyAliasesOffered reports whether caller is shown the Edit alias control:
+// a human admin only (QRY-35), since a machine admin can render Console HTML on
+// the bearer lane. This only narrows what is drawn; the Secure CSRF check and
+// PolicyAliasAdmin's kind floor refuse a machine admin's POST regardless.
 func policyAliasesOffered(d Deps, caller capability.Principal) bool {
 	if d.AliasWriter == nil || !caller.Human() {
 		return false

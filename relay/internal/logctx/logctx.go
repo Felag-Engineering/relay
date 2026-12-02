@@ -101,14 +101,10 @@ func Or(l *slog.Logger) *slog.Logger {
 }
 
 // Handler wraps a slog.Handler and adds the correlation values found in the
-// record's context. A key the call site, or a With call, already supplied is
-// never duplicated.
-//
-// After WithGroup, the correlation attrs are added to the record and so nest
-// inside the innermost open group, as every attr of a record after WithGroup
-// does; the Handler does not hoist them, which would mean re-implementing the
-// group bookkeeping that belongs to the wrapped handler. Keys preset before
-// the group still suppress the context value.
+// record's context, never duplicating a key the call site or a With already
+// supplied. After WithGroup the correlation attrs nest inside the innermost
+// open group, like every other attr; hoisting them would re-implement the
+// wrapped handler's group bookkeeping.
 type Handler struct {
 	inner   slog.Handler
 	preset  map[string]bool

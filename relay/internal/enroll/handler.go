@@ -36,12 +36,8 @@ type Registrar interface {
 	SetRelayLabels(nodeID string, labels map[string]string) error
 
 	// RecordEnrollment and RecordRenewal persist the certificate provenance the
-	// Relay itself knows: what it just signed, and when.
-	//
-	// Two methods rather than one with a flag. This server is the only caller of
-	// either, and it calls one from Enroll and the other from Renew — so
-	// "renewal preserves the join date" is a property of which function each
-	// path can reach, not of a boolean somebody has to get right.
+	// Relay itself knows: what it just signed, and when. They are two methods,
+	// not one with a flag, so only Enroll's path can set the join date.
 	RecordEnrollment(nodeID string, cert registry.Certificate, at time.Time) error
 	RecordRenewal(nodeID string, cert registry.Certificate, at time.Time) error
 }
@@ -49,9 +45,7 @@ type Registrar interface {
 // InitialTagWriter writes an Enrollment Token's initial tags on a Node, as the
 // act of the Account that minted the token. The composition root adapts the
 // capability layer's TagWriter to it, so a token's tags are written by the tag
-// write and are ordinary tags afterwards (EN-41, ADR-0050).
-//
-// CheckInitialTags is the part of that decision that does not need the Node: it
+// write and are ordinary tags afterwards (EN-41, ADR-0050). CheckInitialTags is the part of that decision that does not need the Node: it
 // runs before the use is counted, so a refusal that is certain leaves no Node
 // and burns no use. WriteInitialTags records the tags, naming the token by its
 // public ID in each audit record.
@@ -102,28 +96,23 @@ const (
 	AttemptAtCapacity           AttemptReason = "at_capacity"
 	AttemptRevokedMidEnrollment AttemptReason = "revoked_mid_enrollment"
 	AttemptInternal             AttemptReason = "internal"
-	// AttemptInvalidScope: the token's STORED legacy scope or initial tags do not
-	// hold — a fault in a token this Relay minted, never in the daemon's
-	// request. Deliberately not AttemptMalformed, which means "the caller sent
-	// something malformed" and would send an operator to debug the wrong side.
+	// AttemptInvalidScope: the token's stored legacy scope or initial tags do
+	// not hold, a fault in a token this Relay minted, never in the daemon's
+	// request, so it is not AttemptMalformed.
 	AttemptInvalidScope AttemptReason = "invalid_scope"
 )
 
 // AttemptEvent is one Enroll attempt, accepted or rejected.
 //
-// SECURITY NOTE: the distinct Reason here goes ONLY to AttemptObserver, over
-// the in-process event bus and on to the Console's authenticated surface —
-// never onto the wire. Every rejection Enroll actually RETURNS to the
-// enrolling daemon still collapses to the same codes.PermissionDenied
-// (below); this event exists beside that response, not instead of it, so
-// the no-oracle property enrollment relies on stays exactly as it was
-// before this type existed.
+// The distinct Reason goes only to AttemptObserver and the Console's
+// authenticated surface, never onto the wire: every rejection Enroll returns
+// to the daemon still collapses to codes.PermissionDenied, so enrollment
+// stays no-oracle.
 type AttemptEvent struct {
 	Accepted bool
 	Reason   AttemptReason
-	// TokenID is the PUBLIC half of the presented credential (see tokenID's
-	// extraction below at (d)) — never the plaintext, and never the secret
-	// half. Empty when the credential did not parse.
+	// TokenID is the public half of the presented credential, never the
+	// secret half. Empty when the credential did not parse.
 	TokenID string
 	NodeID  string
 	// Source is the caller's IP (peerIP(ctx)).
@@ -185,14 +174,10 @@ func WithPostEnrollRevocationCheck(checker TokenRevocationChecker, denylister No
 }
 
 // WithRateLimiter attaches a per-IP + global rate limiter to the Server. The
-// limiter is checked as the very first statement in Enroll — before any token
-// validation or CSR signing — so a throttled caller cannot use error distinctions
-// to test whether an Enrollment Token is valid (no oracle). The rejection is
-// identical regardless of token validity (codes.ResourceExhausted).
-//
-// Panics if l is nil (matching the WithPostEnrollRevocationCheck convention).
-// Pass a nil limiter field (the default) to skip rate-limiting, preserving
-// backward compatibility for servers constructed without this option.
+// limiter is checked first in Enroll, before any token validation or CSR
+// signing, so the codes.ResourceExhausted rejection is identical whatever the
+// token's validity (no oracle). Panics if l is nil; a Server built without
+// this option does not rate-limit.
 func WithRateLimiter(l RateLimiter) ServerOption {
 	if l == nil {
 		panic("enroll: WithRateLimiter: limiter must not be nil")
@@ -288,14 +273,10 @@ func WithServerClock(now func() time.Time) ServerOption {
 // issuedCertificate reads back what the CA actually signed: the SHA-256
 // fingerprint of the DER bytes, and the expiry.
 //
-// Reading the certificate rather than recomputing from ca.LeafValidity is the
-// point. The record then describes what a Node is holding, not what this code
-// would issue today, so changing the validity constant cannot retroactively
-// rewrite the fleet's expiries.
-//
-// A malformed certificate yields a zero NotAfter, which the domain reads as
-// "not recorded" (registry.Node.CertProvenanceKnown) — never as an expiry at
-// the epoch, which would render as catastrophically overdue.
+// fingerprint of the DER bytes, and the expiry, so the record describes what
+// a Node holds rather than what ca.LeafValidity would issue today. A
+// malformed certificate yields a zero NotAfter, read as "not recorded"
+// (registry.Node.CertProvenanceKnown), never as an expiry at the epoch.
 func issuedCertificate(certPEM []byte) registry.Certificate {
 	block, _ := pem.Decode(certPEM)
 	if block == nil {
@@ -360,7 +341,7 @@ const tokenIDLen = 32
 
 // looksLikeTokenID reports whether s has the exact shape Create produces:
 // tokenIDLen lowercase hex characters, no more, no less. e.TokenID reaches
-// this function BEFORE Validate has confirmed the id names a real token
+// this function before Validate has confirmed the id names a real token
 // (e.g. on the AttemptUnknown path), so it must be validated by shape
 // alone, not by a repository lookup.
 func looksLikeTokenID(s string) bool {
@@ -376,20 +357,12 @@ func looksLikeTokenID(s string) bool {
 	return true
 }
 
-// attempt publishes e via s.attempts, the ONE place an AttemptEvent is
-// built. e.TokenID reaches this function as SplitN(presented, secretSep,
-// 2)[0] of the RAW, UNAUTHENTICATED, PRE-VALIDATION request field (d,
-// below) — attacker-controlled in both length and content up to gRPC's
-// message-size limit, and the bus retains published events for the full
-// retention window. A genuine token id is always exactly tokenIDLen
-// lowercase hex characters (token.go's Create), so anything else —
-// oversized, wrong charset, containing secretSep, empty — is blanked
-// before publish. This is lossless for every real token and bounds both
-// the bytes this pre-auth endpoint can push into the bus and the
-// control-character/newline injection surface a future SSE renderer
-// would otherwise inherit.
-//
-// A nil s.attempts (the default) is a no-op, matching s.observer.
+// attempt publishes e via s.attempts, the one place an AttemptEvent is built;
+// a nil s.attempts is a no-op. e.TokenID comes from the unauthenticated
+// request, attacker-controlled in length and content, so anything that is not
+// exactly tokenIDLen lowercase hex is blanked before publish. That is lossless
+// for every real token and bounds what this pre-auth endpoint can push into
+// the retained event bus, control characters included.
 func (s *Server) attempt(ctx context.Context, e AttemptEvent) {
 	if s.attempts == nil {
 		return
@@ -405,12 +378,12 @@ func (s *Server) attempt(ctx context.Context, e AttemptEvent) {
 // enrollment writes), writes the token's initial tags as the minting Account's act,
 // and returns the issued certificate, CA bundle, and the relay: label assigned.
 //
-// Sign and registry writes happen ONLY after the token validates; any rejection leaves
+// Sign and registry writes happen only after the token validates; any rejection leaves
 // no certificate and no registry entry (fail-closed).
 func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relayv1.EnrollResponse, error) {
 	source := peerIP(ctx)
 
-	// a. Rate-limit check: runs BEFORE any token validation or CSR signing so that
+	// a. Rate-limit check: runs before any token validation or CSR signing so that
 	//    a throttled rejection cannot be used to probe whether an Enrollment Token
 	//    is valid (no oracle). Nil limiter is skipped to preserve backward
 	//    compatibility for servers constructed without WithRateLimiter.
@@ -428,28 +401,13 @@ func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relay
 		return nil, status.Error(codes.InvalidArgument, "enrollment_token and csr are required")
 	}
 
-	// c. Parse self_labels (no side effects). Require a "node:" prefix, a
-	//    non-empty bare key, AND a well-formed (bare key, value) pair
-	//    (registry.WellFormedLabel) to enforce the structural
-	//    boundary: a daemon can never inject relay-space labels (ADR-0006
-	//    two-namespace invariant), and it can never enroll a label that
-	//    would render as more than one Selector term. The relay-space
-	//    sibling of this refuse-vs-drop argument lives at Service.Validate:
-	//    the stored token is refused before Validate returns, for the same
-	//    fail-closed reason — this is one-shot and supervised, so a
-	//    rejection here tears down nothing that was already up.
-	//
-	//    WHY enrollment REJECTS where Hello (tunnel.go) DROPS: enrollment is
-	//    one-shot, pre-identity and supervised — a human is watching the
-	//    install, and a rejection here leaves no certificate and no registry
-	//    row at all (fail-closed on the whole request, not just the label).
-	//    Softening this to a per-label drop would let a Node join with
-	//    silently fewer labels than it asked for, which is the same
-	//    silent-targeting-drift this issue exists to close, just moved to a
-	//    different moment. Hello is long-lived, unattended and
-	//    reconnect-driven, where a hard refusal costs reachability instead —
-	//    a cost enrollment does not pay, because failing here does not tear
-	//    down anything that was already up.
+	// c. Parse self_labels (no side effects). Each must be a well-formed
+	//    node: label (registry.WellFormedLabel), so a daemon can never write
+	//    another namespace (invariant 7) or a label that renders as more than
+	//    one Selector term. One bad label refuses the whole request, where
+	//    Hello drops it (selectors-and-labels.md): enrollment is one-shot and
+	//    supervised, and a per-label drop would let a Node join with silently
+	//    fewer labels than it asked for.
 	nodeLabels := make(map[string]string, len(req.GetSelfLabels()))
 	for _, l := range req.GetSelfLabels() {
 		bare, ok := protoconv.ParseNodeLabel(l.GetKey(), l.GetValue())
@@ -543,18 +501,7 @@ func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relay
 		return nil, status.Error(codes.InvalidArgument, "invalid CSR")
 	}
 
-	// h. Read back what was actually signed: the SHA-256 fingerprint of the DER
-	//    bytes, and the expiry the CA set.
-	//
-	//    Read from the certificate rather than recomputed from ca.LeafValidity,
-	//    so the record says what this Node is holding rather than what the code
-	//    would issue today. If the validity constant changes, already-issued
-	//    Nodes keep their true expiry instead of being retroactively rewritten.
-	//
-	//    The nil-block branch is unreachable: SignCSR guarantees valid PEM on
-	//    success. A parse failure leaves NotAfter zero, which the domain reads as
-	//    "not recorded" (registry.Node.CertProvenanceKnown) rather than as an
-	//    expiry at the epoch.
+	// h. Read back what was actually signed (see issuedCertificate).
 	issued := issuedCertificate(certPEM)
 	fp := issued.Fingerprint
 
@@ -582,19 +529,10 @@ func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relay
 		return nil, status.Error(codes.Internal, "enrollment failed")
 	}
 
-	// j2. Record the certificate provenance. AFTER the Upsert, because that is
-	//     what creates the row; a failure here is logged and not fatal, since the
-	//     Node is enrolled and working and refusing it would strand a machine
-	//     over a bookkeeping write. The cost of the miss is bounded: the next
-	//     renewal records the expiry, and that is at most one leaf lifetime away.
-	//
-	//     Deliberately publishes NO AttemptEvent: this is not a terminal
-	//     branch — Enroll falls through to (k), the revocation recheck, and
-	//     (n) IncEnrollment, then returns success. Publishing here would emit
-	//     a phantom rejection ahead of the real Accepted:true event for what
-	//     is, from the enrolling daemon's point of view, a successful
-	//     enrollment — exactly the false alarm the Console's day-one screen
-	//     must not show.
+	// j2. Record the certificate provenance, after the Upsert that creates the
+	//     row. A failure is logged, not fatal: refusing would strand an enrolled
+	//     Node over bookkeeping, and the next renewal records the expiry. It
+	//     publishes no AttemptEvent, since Enroll goes on to succeed.
 	if err := s.registry.RecordEnrollment(nodeID, issued, s.now()); err != nil {
 		s.logger().WarnContext(ctx, "recording enrollment certificate provenance failed",
 			"node_id", nodeID, "err", err)
@@ -636,7 +574,7 @@ func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relay
 	if s.revocationChecker != nil {
 		revoked, err := s.revocationChecker.IsRevoked(ctx, tokenID)
 		if err != nil || revoked {
-			// Fail closed: on an indeterminate check OR a confirmed revocation,
+			// Fail closed: on an indeterminate check or a confirmed revocation,
 			// revoke the just-minted identity.
 			s.denylistMintedNode(nodeID)
 			// Log the raw check error (nil on the confirmed-revocation path) so the
@@ -685,11 +623,9 @@ func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relay
 // node_id and CN are derived exclusively from the verified TLS peer cert
 // (ADR-0006 invariant: identity = client cert, never the CSR subject).
 //
-// The registry is NOT touched: no Upsert, no label changes, no new EnrollingTokenID.
-// This structurally preserves provenance and labels from initial enrollment.
-// The registry's CertFingerprint reflects the renewed cert only after the daemon's
-// next Hello Upsert (on reconnect). Operators must not treat the fingerprint as a
-// liveness assertion of the current live client cert.
+// The registry is not upserted: provenance and labels from enrollment are
+// preserved. CertFingerprint reflects the renewed cert only after the
+// daemon's next Hello, so it is no assertion about the live client cert.
 func (s *Server) Renew(ctx context.Context, req *relayv1.RenewRequest) (*relayv1.RenewResponse, error) {
 	// a. Reject an empty CSR immediately.
 	if len(req.GetCsr()) == 0 {

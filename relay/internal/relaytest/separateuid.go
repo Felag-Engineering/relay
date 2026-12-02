@@ -1,32 +1,13 @@
 package relaytest
 
-// The separate-uid real-binary harness. A test that starts a real Relay binary starts it
-// through a RelayLayout, so the Relay runs as TestUser over fixtures root owns: it can write
-// neither its configuration nor its binary, which is the property the Relay's start-time check
-// enforces on the files it reads (ADR-0043). No binary carries a way round that check; the
-// harness is the only way a test meets it.
-//
-// The layout is in two places. The files the check reads are under /run, because the check
-// refuses a file below any directory the Relay can write and /tmp is world-writable; /run is
-// root-owned and writable by nobody else. The binaries are under /tmp, because /run is often
-// mounted noexec (it is on GitHub's runners) and the check never looks at the binary:
-//
-//	<base>/        root:root              0755  /run/relaytest.*
-//	  etc/         root:relaytest         0750  the configuration, root:relaytest 0640
-//	  state/       relaytest:relaytest    0700  the CA directory and the store
-//	  io/          relaytest:relaytest-io 2770  the devharness socket and the Relay's log
-//	<bin>/         root:root              0755  /tmp/relaytest-bin.*: root-owned copies of
-//	                                            the binaries under test
-//
-// The test is in TestIOGroup and in nothing else the Relay owns, so it reaches the socket and
-// the log only through that group, and no member of that group can read or write the
-// configuration, the CA or the store. A public file the test needs from state/ (the CA
-// certificate) is copied out through sudo.
-//
-// Without passwordless sudo, setpriv, the accounts (scripts/relaytest-user.sh) or the group
-// membership the test cannot run at all: the Relay refuses to start over files its own uid
-// could write. The test is skipped and the skip recorded in make verify's skip ledger, never
-// passed over; SudoRequiredEnv set to "1" (CI only) makes it a failure instead.
+// The separate-uid real-binary harness: a test starts a real Relay through a RelayLayout, so it
+// runs as TestUser over root-owned fixtures it cannot write, the property its start-time check
+// enforces (ADR-0043); no binary carries a way round that check. Checked files live under a
+// root-owned /run directory, since the check refuses anything below a writable directory; the
+// binaries are root-owned copies under /tmp, since /run is often noexec. The test reaches the
+// socket and the log only through TestIOGroup, which cannot touch the configuration, CA or store.
+// Without passwordless sudo, setpriv, the accounts (scripts/relaytest-user.sh) or the group, the
+// test is skipped into make verify's skip ledger, or fails when SudoRequiredEnv is "1" (CI).
 
 import (
 	"bytes"

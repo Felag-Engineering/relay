@@ -71,17 +71,11 @@ func PrincipalFromContext(ctx context.Context) (capability.Principal, bool) {
 }
 
 // Authenticator validates the bearer credential presented on the control
-// plane.
-//
-// Every credential it accepts belongs to exactly one Account — a per-Account
-// API Token, an OAuth session, or a Console session. There is no shared
-// credential, so there is no shared-secret comparison path, no digest held in
-// memory, and no identity that several callers share. Every authenticated
-// request attributes to exactly one Account, and every credential can be
-// revoked without affecting any other caller (ADR-0023).
-//
-// The Authenticator holds no secret material of any kind. It delegates to a
-// TokenVerifier, which itself compares only hashes.
+// plane. Every credential it accepts (API Token, OAuth session, Console
+// session) belongs to exactly one Account: there is no shared credential, so
+// every request attributes to one Account and every credential is revocable
+// alone (ADR-0023). It holds no secret material; its TokenVerifier compares
+// only hashes.
 type Authenticator struct {
 	tokens TokenVerifier
 
@@ -171,19 +165,13 @@ func NewAuthenticator(tokens TokenVerifier, opts ...AuthOption) *Authenticator {
 // either the success or failure path — only hashes are ever compared.
 func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The Console's sign-in page and its stylesheet are the only routes
-		// reaching this wrapper that may be answered without a credential — a
-		// sign-in page behind the authentication it establishes is a locked
-		// door with the key inside. RFC 9728 metadata, the health bit and the
-		// fixed GET / redirect (Config.RootRedirect) answer too, but they are
-		// registered outside Middleware (server.go).
-		//
-		// "Public" means NEVER REFUSED, not "never authenticated": a
-		// credential that resolves is still injected, so the sign-in page can
-		// recognise someone who is already signed in and send them on rather
-		// than asking them to authenticate twice. A public handler that needs
-		// a Principal and finds none still gets the defensive 500 in
-		// console.principal, never an unattributed action.
+		// The Console's sign-in page and its stylesheet are the only routes reaching
+		// this wrapper that may be answered without a credential. RFC 9728 metadata,
+		// the health bit and the GET / redirect also answer, but are registered outside
+		// Middleware (server.go). "Public" means never refused, not never
+		// authenticated: a credential that resolves is still injected, and a public
+		// handler that needs a Principal and finds none gets console.principal's
+		// defensive 500, never an unattributed action.
 		if a.console != nil && a.console.public(r) {
 			if res, ok := a.authenticateRequest(r); ok {
 				ctx := a.contextWith(r.Context(), res)
@@ -200,11 +188,9 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 
 		res, ok := a.authenticateRequest(r)
 		if !ok {
-			// EVERY failure lands here with the same generic refusal:
-			// malformed header, unknown token, wrong secret, revoked token,
-			// expired token, expired or unknown session, disabled Account,
-			// unreadable store. Distinguishing them would tell an attacker
-			// that a credential is real and only its Account is switched off.
+			// Every failure (malformed header, unknown, revoked or expired credential,
+			// disabled Account, unreadable store) gets the same generic refusal:
+			// distinguishing them would tell an attacker a credential is real.
 			a.countRefusal(r)
 			a.refuse(w, r)
 			return
@@ -219,11 +205,9 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Asserted attribution is read AFTER authentication, never before: an
-		// unauthenticated caller must not be able to reach validation logic,
-		// and a malformed header on an unauthenticated request should still
-		// answer 401 rather than 400 (which would reveal that the credential
-		// was fine).
+		// Asserted attribution is read after authentication, never before: an
+		// unauthenticated caller must not reach validation logic, and a malformed
+		// header on an unauthenticated request answers 401, not a revealing 400.
 		asserted, err := assertionsFromRequest(r)
 		if err != nil {
 			badAssertedAttribution(w, err)
@@ -249,22 +233,14 @@ func (a *Authenticator) contextWith(ctx context.Context, res authResult) context
 	return ctx
 }
 
-// authenticateRequest picks the credential lane from the SHAPE of the request
-// and runs exactly that one.
-//
-// An Authorization header means a machine caller and is only ever checked
-// against the token/OAuth verifiers; its absence, with the Console mounted,
-// means a browser and is only ever checked against a session. A request
-// carrying a bearer header is never resolved as a session even if it also
-// carries a cookie — so a browser cannot be talked into presenting a stolen
-// session alongside a header, and a script cannot fall back to one.
-//
-// Shape picks the lane; it does not decide the lane's REACH. The cookie lane
-// is additionally bounded by where the Console is: a credential binds
-// to the surface that issued it, and a session cookie the browser attaches to
-// every path — the `__Host-` prefix forces Path=/ — is a credential for the
-// Console and for nothing else on this listener. The token lanes carry no such
-// bound: an API Token is a control-plane credential by construction.
+// authenticateRequest picks the credential lane from the shape of the request
+// and runs exactly that one. An Authorization header means a machine caller,
+// checked only against the token/OAuth verifiers; its absence, with the Console
+// mounted, means a browser, checked only against a session. A bearer request is
+// never resolved as a session, even with a cookie. The cookie lane is further
+// bounded to the Console's paths: the `__Host-` cookie rides every path, but is
+// a credential for the Console alone. An API Token is a control-plane
+// credential by construction.
 func (a *Authenticator) authenticateRequest(r *http.Request) (authResult, bool) {
 	source := SourceAddress(r)
 
@@ -306,20 +282,11 @@ func SourceAddress(r *http.Request) string {
 }
 
 // refuse renders an authentication failure in the shape the caller can act on:
-// a request for a Console page that presents no bearer header is sent to the
-// sign-in page; everything else gets the generic 401 challenge.
-//
-// Both conditions are needed. Scope is where the request was going:
-// `/mcp` and `/api/v1` answer with the challenge whether or not a Console is
-// mounted, because its `resource_metadata` pointer is how an MCP harness
-// discovers the OAuth flow (ADR-0024), and a harness sent to an HTML sign-in
-// page instead cannot start it. The bearer header is the shape the lane was
-// chosen by (authenticateRequest): a caller that presented one is a machine
-// caller even on a Console path, and a sign-in page is no use to it.
-//
-// The DISTINCTION IS PRESENTATION ONLY. Both paths refuse identically and
-// disclose nothing about why: nothing about whether a credential was
-// recognised, expired or revoked decides which one is taken.
+// a Console-scoped request with no bearer header is sent to the sign-in page;
+// everything else gets the generic 401 challenge, whose `resource_metadata`
+// pointer is how an MCP harness discovers the OAuth flow (ADR-0024). The
+// distinction is presentation only: both refuse identically, and nothing about
+// why a credential failed decides which path is taken.
 func (a *Authenticator) refuse(w http.ResponseWriter, r *http.Request) {
 	if a.console != nil && a.console.scope(r) && !hasBearer(r) {
 		a.console.unauthorized.ServeHTTP(w, r)
@@ -373,18 +340,12 @@ func hasBearer(r *http.Request) bool {
 	return ok
 }
 
-// authenticate turns a presented credential into the acting identity.
-//
-// The Account is read fresh by the verifier on every call rather than cached
-// here, which is what makes a role change or a disablement take effect on the
-// very next request instead of at the next restart.
-// Two credential kinds share this boundary: per-Account API Tokens
-// and OAuth sessions. They are routed by PREFIX, never tried in turn — the
-// rule ADR-0023 set for the retired seeded credential, for the same reasons. A
-// `glp_`-shaped credential is only ever checked against the token verifier, and
-// anything else only against the OAuth resolver. Trying both would make a
-// failure's cost depend on which check rejected it, and would let a near-miss
-// on one kind be scored against the other.
+// authenticate turns a presented credential into the acting identity. The
+// verifier reads the Account fresh on every call, so a role change or
+// disablement takes effect on the next request. API Tokens and OAuth sessions
+// are routed by prefix, never tried in turn (ADR-0023): a `glp_`-shaped
+// credential goes only to the token verifier, anything else only to the OAuth
+// resolver, so a near-miss on one kind is never scored against the other.
 func (a *Authenticator) authenticate(ctx context.Context, credential string) (capability.Principal, bool) {
 	if accounts.LooksLikeAPIToken(credential) {
 		// TokenService.Verify refuses a revoked or expired token and a missing
@@ -417,19 +378,11 @@ func (a *Authenticator) authenticate(ctx context.Context, credential string) (ca
 }
 
 // principalFromAccount projects a stored Account into the capability layer's
-// acting identity.
-//
-// It lives here, at the authentication boundary, rather than in package
-// capability: that package's import allowlist is deliberately narrow (jobs +
-// registry). It does not consult Enabled — the verifier has already refused a
-// disabled Account before this is reached.
-//
-// Kind is copied through because ADR-0027's confirmation ladder needs to know
-// whether a person is behind the Account (rung 2 is human-only), and this is the
-// only place in the process that holds the stored Account and the acting
-// identity at the same time. It is carried as the Account's own wire value, not
-// re-derived downstream: a fact established at authentication must not be
-// guessed at by whichever surface happens to need it.
+// acting identity. It lives at the authentication boundary because package
+// capability's import allowlist is deliberately narrow. It does not consult
+// Enabled: the verifier has already refused a disabled Account. Kind is copied
+// through, never re-derived downstream, so human-only rules can tell a person
+// from a machine Account.
 func principalFromAccount(a accounts.Account) capability.Principal {
 	return capability.Principal{
 		AccountID: a.ID,

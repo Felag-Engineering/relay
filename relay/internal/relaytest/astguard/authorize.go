@@ -38,14 +38,12 @@ var authorizerTypeNames = map[string]bool{
 }
 
 // ControlAuthorizationViolations returns one message for each identifier in
-// file that names an Authorizer decision method or a host-signal lever
-// (EngageFreezeLocal, ReleaseFreezeLocal), and for each reference to the
-// capability package's Authorizer or ControlAuthorizer type or to authz.RoleGate
-// or authz.NewRoleGate. An adapter never holds or calls the Authorizer: the
-// capability layer's entry point for the act strips caller-asserted attribution
-// and records the refusal (invariant 10, EX-7). It matches identifiers, so a call, a method value, a declared
-// interface method and a method an adapter type declares all fire, while a
-// comment naming one does not. Callers walk non-test files only.
+// file that names an Authorizer decision method, a host-signal lever
+// (EngageFreezeLocal, ReleaseFreezeLocal), capability's Authorizer or
+// ControlAuthorizer type, or authz.RoleGate/NewRoleGate. An adapter never
+// holds or calls the Authorizer (invariant 10, EX-7). It matches identifiers,
+// so calls, method values and declared methods all fire, while a comment does
+// not. Callers walk non-test files only.
 func ControlAuthorizationViolations(fileName string, file *ast.File) []string {
 	const tail = ": an adapter never holds or calls the Authorizer; it asks the capability " +
 		"layer's entry point for the act, which strips caller-asserted attribution and " +

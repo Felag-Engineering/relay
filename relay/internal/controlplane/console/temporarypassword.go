@@ -1,22 +1,12 @@
 package console
 
-// temporarypassword.go is the Console's fifth write seam: the temporary
-// password a human Account is issued at its creation (accounts_write.go) or by
-// re-issue while its human has never set their own (ADR-0045 decisions 1 and
-// 4). Only the Console is handed it; the Control API and MCP are not
-// (decision 11).
-//
-// # The one view a temporary password may occupy
-//
-// temporaryPasswordView.Password is a plain string, because Reveal has already
-// run by the time it lands there. Like mintedView it is a reveal-once response:
-// 200, Cache-Control no-store, never a redirect, so the value cannot enter a
-// URL, a Location header or a history entry. It carries its own LogValue.
-//
-// # What this file decides: nothing
-//
-// The admin and human-only floors, the "has never set their own" rule and every
-// audit row are the capability layer's (invariant 10).
+// temporarypassword.go is the Console write seam for the temporary password a
+// human Account is issued at creation (accounts_write.go) or by re-issue while
+// its human has never set their own (ADR-0045 decisions 1 and 4). Only the
+// Console is handed it (decision 11). The capability layer decides the floors,
+// the "never set their own" rule and every audit row (invariant 10). The
+// password is shown in one reveal-once view: 200, Cache-Control no-store, never
+// a redirect, so it cannot enter a URL, a Location header or a history entry.
 
 import (
 	"context"
@@ -112,7 +102,7 @@ func createHuman(d Deps, w http.ResponseWriter, r *http.Request, pg Page, caller
 // handleIssueTemporaryPassword implements
 // POST /console/accounts/{account_id}/temporary-password.
 //
-// ALWAYS step-up, windowed like every granting Account act: issuing brings a
+// Always step-up, windowed like every granting Account act: issuing brings a
 // credential into existence. Like the mint it does not post-redirect-get.
 func handleIssueTemporaryPassword(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +130,7 @@ func handleIssueTemporaryPassword(d Deps) http.HandlerFunc {
 			return
 		}
 
-		// The Account's NAME, for the heading and the back link, comes from a
+		// The Account's name, for the heading and the back link, comes from a
 		// read, never from the request. Best-effort: a failed read costs the
 		// link to the Account page, never the reveal.
 		name := ""

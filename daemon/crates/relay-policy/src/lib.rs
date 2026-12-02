@@ -1,25 +1,15 @@
 //! Daemon Policy engine — last line of defense (ADR-0002).
 //!
-//! Implements the **per-Node Policy** that decides what may run on this Node:
+//! The per-Node Policy that decides what may run on this Node: locally-rooted and
+//! remotely-immutable (invariant 2: the Relay may query it, never modify it),
+//! deny-by-default and deny-beats-allow with argument-level granularity
+//! (invariant 3).
 //!
-//! - **Locally-rooted**: loaded from a root-owned local file; no network path.
-//! - **Remotely-immutable**: the Relay may query the Policy (v0.0.4) but may
-//!   **never** modify it over the wire. Only humans / config management may edit
-//!   the Policy file on the Node.
-//! - **Deny-by-default**: any Operation or Raw Exec not covered by an allow rule
-//!   is denied without requiring an explicit deny entry.
-//! - **Deny-beats-allow**: a matching deny rule always overrides an allow rule.
-//! - **Argument-level granularity**: allow and deny rules constrain individual
-//!   argument positions, not just the operation name.
-//! - **Raw Exec regex-gated** (ADR-0001): Raw Exec commands are only permitted
-//!   when an allow regex matches the joined `argv.join(" ")` **in full** — the
-//!   daemon enforces the whole-command match itself (ADR-0019, amended
-//!   2026-09-16) — and no deny regex matches the joined command, any raw argv
-//!   element, or any canonical element (the joined command re-split on
-//!   whitespace — ADR-0019); the Deny reason names which form matched. Every
-//!   argv element must be free of whitespace, and `argv[0]` must be
-//!   non-empty: any offending element is refused before the allow pass runs
-//!   (ADR-0019, amended 2026-09-16).
+//! Raw Exec is regex-gated (ADR-0001, ADR-0019): it runs only when an allow regex
+//! matches the whole of `argv.join(" ")`, enforced by the daemon itself, and no
+//! deny regex matches the joined command, any raw argv element, or any canonical
+//! element (the joined command re-split on whitespace). An argv element holding
+//! whitespace, or an empty `argv[0]`, is refused before the allow pass.
 //!
 //! Every verdict comes from one function, [`Policy::decide`], over a typed
 //! [`Request`]; it returns an [`Explained`] naming the pass and rule that
@@ -43,8 +33,7 @@ use crate::hardened_open::{open_hardened, HardenedRejection};
 use crate::model::{compile_allow_args, compile_deny_args, CompiledAllow, CompiledDeny, DenyScope};
 use crate::natives as operations;
 
-// Crate-private aliases so the `crate::x::...` paths in the moved files resolve
-// unchanged.
+// Crate-private aliases for the module paths the engine uses.
 use crate as policy;
 pub(crate) use relay_log as log_field;
 pub(crate) use relay_proto as gen;
@@ -69,13 +58,9 @@ mod ban_probe;
 
 /// Top-level Policy file as deserialized from TOML.
 ///
-/// Every on-disk struct rejects an unknown key, so a mistyped table such as
-/// `[[denny]]` is a parse error and the whole Policy is deny-all, never an
-/// empty rule that leaves an allow standing.
-///
-/// All fields default to empty so a minimal file (e.g. just `[raw_exec]`) is
-/// valid. The `Default` derive is required because the containing struct uses
-/// `#[serde(default)]` on nested-struct fields.
+/// Every on-disk struct rejects an unknown key, so a mistyped `[[denny]]` makes
+/// the whole Policy deny-all, never an empty rule that leaves an allow standing.
+/// All fields default to empty, so a minimal file (just `[raw_exec]`) is valid.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
@@ -217,15 +202,9 @@ pub enum Decision {
 
 /// Proof that [`Policy::decide`] allowed one exact Raw Exec argv.
 ///
-/// Running Raw Exec requires one, and only `decide` mints one — on Allow, for
-/// the argv it evaluated — so the argv that runs is by construction the argv
-/// Policy allowed, and a call that skipped the gate does not compile. It has no
-/// constructor, no `Clone`, no `Default` and no deserializer. `Debug` prints
-/// the argument count only: an argv may hold a secret.
-///
-/// The positive control and both negative cases name the type by the same path,
-/// so a typo in it fails the first and cannot make the others pass:
-///
+/// Only `decide` mints one, on Allow, so the argv that runs is the argv Policy
+/// allowed. No constructor, `Clone`, `Default` or deserializer; `Debug` prints the
+/// count only. The doctests are the only proof; all name the type by one path:
 /// ```
 /// let policy = relay_policy::from_toml_str("[raw_exec]\nallow = [\"^/bin/true$\"]\n").unwrap();
 /// let argv = vec!["/bin/true".to_string()];
@@ -298,16 +277,9 @@ pub enum PolicyError {
     #[error(transparent)]
     Parse(#[from] toml::de::Error),
 
-    /// A `[raw_exec]` regex pattern failed to compile.
-    ///
-    /// An invalid regex in the Policy file is treated as a load failure
-    /// (fail-closed): a partial policy that skips a bad pattern would silently
-    /// widen the allow surface.
-    ///
-    /// `hint` is empty except for the one known allow-side edge case (a
-    /// verbose-mode pattern ending in an unterminated `#` comment — see
-    /// [`compile_allow_regex`]), where it names the fix so the error is
-    /// actionable rather than a bare "unclosed group" from the wrapped text.
+    /// A `[raw_exec]` regex pattern failed to compile: a load failure, since
+    /// skipping a bad pattern could silently widen the allow surface. `hint` names
+    /// the fix for the one known allow-side edge case ([`compile_allow_regex`]).
     #[error("invalid regex pattern {pattern:?}: {source}{hint}")]
     InvalidRegex {
         pattern: String,
@@ -430,42 +402,12 @@ pub struct Fragment {
     pub text: String,
 }
 
-/// Compute the Policy fingerprint of a Policy file and its fragments.
-///
-/// Returns a 64-character lowercase-hex string with no prefix — the same
-/// format used for cert fingerprints in `transport.go`. `fragments` must
-/// already be in composition order (file name, byte order).
-///
-/// **Canonical form:** the fingerprint is over the **raw bytes**, not a
-/// canonicalized or compiled form. Consequences:
-/// - Identical bytes → identical fingerprint (strict byte-identity).
-/// - Cosmetic edits (whitespace, comments, key reorder) **change** the
-///   fingerprint — intended; policy-as-code pushes the same files everywhere,
-///   so byte-identity is exactly the drift signal an operator needs.
-/// - An empty / deny-all Policy produces the SHA-256 of the empty string:
-///   `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
-///
-/// **A Policy file and no fragment** (the Policy directory is absent or
-/// empty): the SHA-256 of the Policy file's raw bytes alone, so a Node without
-/// fragments reports what `sha256sum` of its Policy file prints.
-///
-/// **Otherwise** (one or more fragments, or no Policy file): the SHA-256 of a
-/// stream that opens with [`FINGERPRINT_DOMAIN`] and then holds one record per
-/// source present, the Policy file first when there is one, then each fragment
-/// in order: `<label> NUL <byte length in decimal ASCII> LF <raw bytes>`. The
-/// label is `policy.toml` for the Policy file and `policy.d/<file name>` for a
-/// fragment. With no Policy file its record is absent, not empty, so a missing
-/// Policy file and an empty one fingerprint differently. Records are
-/// length-prefixed and a file name cannot hold NUL, so the encoding is
-/// injective. It cannot collide with the raw-bytes form, because a parsed
-/// Policy is valid TOML: a stream with a record holds a NUL, which TOML cannot,
-/// and one with none is the domain tag alone, which is not TOML either. Fragment
-/// file names are part of the fingerprint, so a stray or renamed file shows as
-/// drift; the Policy file's name and the directory paths are not.
-///
-/// The TOML serializer is excluded from the daemon binary for musl size
-/// (ADR-0007); re-adding it plus a stable field-ordering round-trip for
-/// canonicalization adds weight on a security-adjacent path for no gain.
+/// The Policy fingerprint: 64 lowercase hex over raw bytes, so a cosmetic edit is
+/// drift; `fragments` in composition order. With no fragment, `sha256sum` of the
+/// Policy file; otherwise SHA-256 of [`FINGERPRINT_DOMAIN`] then per source
+/// `<label> NUL <decimal length> LF <bytes>`, labelled `policy.toml` (absent if
+/// there is no file) or `policy.d/<name>`. Injective, and never equal to a raw
+/// form (TOML holds no NUL). Fragment names count; directory paths do not.
 fn policy_fingerprint(policy_file: Option<&str>, fragments: &[&Fragment]) -> String {
     let digest = match policy_file {
         Some(policy_file) if fragments.is_empty() => {
@@ -514,16 +456,10 @@ pub fn from_toml_str(s: &str) -> Result<Policy, PolicyError> {
 /// Parse and compile one Policy file and its fragments into ONE [`Policy`]
 /// with one fingerprint.
 ///
-/// Pure function — no filesystem access. The rules of each of the four lists
-/// (`[[operation]]`, `[[deny]]`, `[raw_exec].allow`, `[raw_exec].deny`) are
-/// concatenated in composition order: the Policy file, then the fragments by
-/// file name. Deny-beats-allow across files needs no logic of its own:
-/// [`Policy::decide`] runs its deny pass over the whole composed deny list
-/// before any allow (invariant 3). `fragments` are sorted here, so no caller
-/// can get the order wrong and the daemon and `policy check` agree.
-///
-/// A fragment error is [`PolicyError::FragmentInvalid`] and names the
-/// fragment; an error in the Policy file keeps its own variants.
+/// Pure. Each rule list is concatenated in composition order (the Policy file,
+/// then fragments sorted here by name, so the daemon and `policy check` agree);
+/// [`Policy::decide`]'s deny pass over the whole list gives deny-beats-allow across
+/// files (invariant 3). A fragment error is [`PolicyError::FragmentInvalid`].
 pub fn compose(policy_file: &str, fragments: &[Fragment]) -> Result<Policy, PolicyError> {
     compose_sources(Some(policy_file), fragments)
 }
@@ -700,39 +636,19 @@ fn assemble(parts: Vec<Parts>, has_policy_file: bool, fingerprint: String) -> Po
     policy
 }
 
-/// Compiles a `[raw_exec] deny` pattern verbatim — deny semantics are
-/// unchanged by the ADR-0019 amendment (2026-09-16): a deny still matches
-/// wherever its pattern matches (joined command, raw element, or canonical
-/// element), never a full match.
+/// Compiles a `[raw_exec] deny` pattern verbatim: a deny matches wherever its
+/// pattern matches (joined command, raw element or canonical element; ADR-0019).
 fn compile_deny_regex(pattern: &str) -> Result<Regex, regex::Error> {
     Regex::new(pattern)
 }
 
-/// Compiles a `[raw_exec] allow` pattern so it matches only the WHOLE joined
-/// command (ADR-0019, amended 2026-09-16): allow patterns no longer match as
-/// a substring anywhere in `argv.join(" ")`.
+/// Compiles a `[raw_exec] allow` pattern to match only the whole joined command
+/// (ADR-0019). The pattern is validated alone first, so wrapping can never make an
+/// invalid one (`a)|(?:b`) valid. Then `\A(?:pattern)\z`: `\A`/`\z` hold under any
+/// inline flag (an `(?m)` cannot reach past them), and the group keeps `a|b` whole.
 ///
-/// Two steps, in order:
-/// 1. Validate `pattern` alone with `Regex::new`. This must run FIRST:
-///    wrapping a pattern that is invalid on its own must never turn it into a
-///    valid one. `a)|(?:b` is invalid alone but would become valid once
-///    wrapped in a bare `(?:...)` group — validating first closes that.
-/// 2. Compile `\A(?:pattern)\z`. `\A`/`\z` are used instead of `^`/`$` so the
-///    anchors hold no matter what inline flags the author sets (an `(?m)`
-///    inside the group cannot make `^`/`$` match a line boundary and thereby
-///    reach past the wrapper); the non-capturing group keeps a top-level
-///    alternation whole, so `a|b` wraps to `\A(?:a|b)\z`, matching the whole
-///    command against "a" OR "b", not `\Aa` OR `b\z`.
-///
-/// **Known edge case (fail-closed, not a bug):** a verbose-mode (`(?x)`)
-/// pattern that ends in a `#` end-of-line comment with no trailing newline
-/// swallows the appended `)\z` into that comment, so the wrapped compile
-/// fails and the whole Policy is refused as `InvalidRegex`. There is no
-/// silent-success case here: the wrapped regex either compiles to the
-/// intended full match or fails to compile at all, so this only ever costs
-/// availability (a load failure), never a security property — but see the
-/// module's test for what a load failure does to the Node's Policy (deny-all,
-/// ADR-0002's fail-closed loader).
+/// A `(?x)` pattern ending in an unterminated `#` comment swallows the `)\z` and
+/// fails to compile: fail-closed (deny-all), never a silent widening.
 fn compile_allow_regex(pattern: &str) -> Result<Regex, regex::Error> {
     Regex::new(pattern)?;
     Regex::new(&format!(r"\A(?:{pattern})\z"))
@@ -769,15 +685,9 @@ fn compile_regexes(
         .collect()
 }
 
-/// Textual hint for the one known [`compile_allow_regex`] edge case: a
-/// verbose-mode (`(?x)`) pattern whose last line is an unterminated `#`
-/// comment. Wrapping appends `)\z` *after* the author's pattern text, and a
-/// verbose-mode end-of-line comment with no trailing newline swallows
-/// whatever follows it on that line — turning a pattern that compiles alone
-/// into one that does not once wrapped. Purely textual (never re-runs the
-/// compiler), so it may miss unusual spellings of the flag; it exists to make
-/// a confusing "unclosed group" error actionable, not to classify every
-/// `InvalidRegex`.
+/// Textual hint for the one known [`compile_allow_regex`] edge case, a `(?x)`
+/// pattern ending in an unterminated `#` comment. Purely textual, so it may miss
+/// unusual flag spellings; it only makes an "unclosed group" error actionable.
 fn verbose_trailing_comment_hint(pattern: &str) -> String {
     let looks_verbose = [
         "(?x)", "(?x:", "(?xi)", "(?ix)", "(?xs)", "(?sx)", "(?xm)", "(?mx)",
@@ -798,7 +708,7 @@ fn verbose_trailing_comment_hint(pattern: &str) -> String {
 }
 
 /// Attaches [`verbose_trailing_comment_hint`] to an `InvalidRegex` error from
-/// the ALLOW list. Only the allow side's wrapping ([`compile_allow_regex`])
+/// the allow list. Only the allow side's wrapping ([`compile_allow_regex`])
 /// can turn this pattern shape from compiling into non-compiling, so the hint
 /// is computed here rather than generically in [`compile_regexes`].
 fn with_allow_regex_hint(err: PolicyError) -> PolicyError {
@@ -825,68 +735,14 @@ fn with_allow_regex_hint(err: PolicyError) -> PolicyError {
 /// fragments from `<parent of the Policy file>/policy.d`.
 pub const POLICY_DIR_NAME: &str = "policy.d";
 
-/// Load and compile a Policy from the file at `path` and the fragments in the
-/// directory `dir`, composed into one [`Policy`] by [`compose`].
-///
-/// **Local only** — takes two `&Path`s; there is no network branch. The Policy
-/// is read once, here; nothing re-reads it, so a change to the file or to a
-/// fragment is applied by restarting the daemon.
-///
-/// **The Policy file** is opened exactly once and validated by `fstat` on that
-/// *open descriptor*, and the bytes are read from the same descriptor. This
-/// closes the metadata/read TOCTOU race that a path-based check-then-read has —
-/// the bytes validated are always the bytes loaded. Fail-closed checks
-/// (ADR-0002), in order, performed by the shared [`open_hardened`] (the same
-/// open Template Operation files use):
-/// 1. Refuses to load if the final path component is a symlink. Enforced via
-///    `O_NOFOLLOW` at `open()` (an `ELOOP` open error, not an `lstat`
-///    afterward — re-checking the path after open would reopen the race).
-/// 2. Refuses to load if the opened file is not a regular file (FIFO, device,
-///    socket, directory), via the `fstat`'d file type. `O_NONBLOCK` at
-///    `open()` guarantees this check can't be starved by a FIFO with no
-///    writer (regular-file reads are unaffected by `O_NONBLOCK`).
-/// 3. Refuses to load if the file has group- or world-write bits set (`mode &
-///    0o022 != 0`). Logged via `tracing::error!` with path and mode; file
-///    contents are never logged.
-/// 4. Refuses to load if the file owner is neither root (uid 0) nor the
-///    daemon's effective uid (`rustix::process::geteuid()`). The euid branch
-///    allows the check to pass on a non-root CI runner while remaining
-///    more-restrictive than the floor requirement (group/world-write only).
-///
-/// **The Policy directory** `dir` holds the fragments; every entry in it is a
-/// fragment (no suffix filter, no recursion), so nothing in it is silently
-/// ignored. An absent directory means no fragments. Each fragment is opened
-/// through the same [`open_hardened`], so the same four checks apply to it.
-/// The directory itself is checked by path: it must be a real directory (not a
-/// symlink), not group- or world-writable and owned by root or the daemon's
-/// euid, because whoever can write it can delete a root-owned deny fragment.
-///
-/// **A missing Policy file** (nothing at `path`, not even a dangling symlink)
-/// beside one or more fragments composes the fragments alone, through
-/// [`compose_fragments`] (DI-20). A missing Policy file with no fragment is
-/// the `NotFound` [`PolicyError::Io`], so the caller runs deny-all; beside a
-/// directory that could not be read it is that directory's error.
-///
-/// **Two kinds of failure.** A fragment that is a symlink, not a regular file,
-/// group- or world-writable or owned by a third party, and an insecure
-/// directory, return an error whose [`PolicyError::refuses_start`] is `true`:
-/// the daemon exits non-zero, whether or not the Policy file exists. A
-/// fragment that cannot be read or parsed, a directory that cannot be listed,
-/// and every other Policy-file failure (unreadable, unparsable, insecure),
-/// return an error for which it is `false`: the caller runs deny-all. A
-/// refusal anywhere wins over any deny-all error — the whole directory is
-/// scanned first — so a loud failure is never masked by a quiet one. There is
-/// no partial load and no last-known-good.
-///
-/// **Residual (documented, not closed here):** parent-directory writability.
-/// `O_NOFOLLOW` only guards the final path component — a rename-swap of the
-/// Policy file within an attacker-writable *parent* directory remains
-/// possible even though the file itself is root-owned and mode-correct. The
-/// directory checks are by path, so the same rename-swap class applies to
-/// `dir`. This is mitigated operationally by requiring both to live in a
-/// root-owned directory (e.g. `/etc/relay-daemon/`); fully closing it would
-/// require an `openat`-style walk from a validated directory descriptor, which
-/// is out of scope here.
+/// Load the Policy file at `path` and the fragments in `dir` into one [`Policy`]
+/// ([`compose`]); local only, read once, applied at restart (DI-15). Every file
+/// goes through [`open_hardened`]. Every entry of `dir` is a fragment; the
+/// directory must be real, non-writable and owned by root or the euid, since its
+/// writer could delete a deny fragment. A missing Policy file beside fragments
+/// composes them alone (DI-20). An insecure fragment or directory
+/// [`PolicyError::refuses_start`] and wins over any deny-all failure; nothing loads
+/// partially. Parent rename-swap is threat-model R6.
 pub fn load_policy(path: &Path, dir: &Path) -> Result<Policy, PolicyError> {
     let (fragments, directory_error) = match read_policy_directory(dir) {
         Ok(fragments) => (fragments, None),
@@ -1082,7 +938,7 @@ fn read_policy_directory(dir: &Path) -> Result<Vec<Fragment>, PolicyError> {
 }
 
 // ---------------------------------------------------------------------------
-// Lint API (collect-all diagnostics for `relay-daemon policy check`, #93)
+// Lint API (collect-all diagnostics for `relay-daemon policy check`)
 // ---------------------------------------------------------------------------
 
 /// Severity of a single lint finding.
@@ -1100,8 +956,8 @@ pub enum LintSeverity {
 /// One lint finding, naming the offending rule by section + index + name.
 ///
 /// Serde-parsed structs carry no source line numbers, so the rule is
-/// identified positionally, e.g. `[[operation]] #1 (name="pkg.remove")`,
-/// `[raw_exec].allow[0]`, `[[deny]] #0 (name="file.read")`.
+/// identified positionally, e.g. `[[operation]] #<n> (name="pkg.remove")` or
+/// `[raw_exec].allow[<n>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LintFinding {
     pub severity: LintSeverity,
@@ -1111,15 +967,10 @@ pub struct LintFinding {
 
 /// The result of linting a Policy file, or a Policy file and its fragments.
 ///
-/// A TOML parse error means nothing else is checkable, so `parse_error` is
-/// mutually exclusive with `findings` being non-empty: when `parse_error` is
-/// `Some`, `findings` is always empty.
-///
-/// `parse_errors` holds one entry per source that failed to parse, the Policy
-/// file first and then the fragments by name; a fragment's entry opens with
-/// `<name>: `, the name Debug-escaped as the daemon logs it. `parse_error` is
-/// the same entries joined with a newline, and is `Some` exactly when
-/// `parse_errors` is not empty.
+/// A parse error leaves nothing checkable, so `findings` is empty whenever
+/// `parse_error` is `Some`. `parse_errors` holds one entry per failing source (the
+/// Policy file, then fragments by name, each prefixed `<name>: ` Debug-escaped);
+/// `parse_error` is them joined by newlines, `Some` exactly when any exist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LintReport {
     pub parse_error: Option<String>,
@@ -1146,69 +997,25 @@ impl LintReport {
     }
 }
 
-/// Lints a Policy file, collecting **all** findings rather than failing
-/// closed on the first bad rule.
-///
-/// Contrast [`from_toml_str`], which is fail-closed for runtime loading (stops
-/// at the first bad regex): a pipeline linter needs to report every problem
-/// in one pass, not one problem per invocation.
-///
-/// Checks, in order:
-/// 1. TOML parse — on failure, `parse_error` is set and nothing else is
-///    checked (an unparsable file has no rules to lint).
-/// 2. Invalid `[raw_exec]` regex patterns (`Error`) — compiled with the same
-///    `regex::Regex` engine `from_toml_str` uses, so the lint verdict matches
-///    load-time behavior.
-/// 3. Unknown Operation names in `[[operation]]` and `[[deny]]`, checked
-///    against the vocabulary — see [`lint_with_vocabulary`] for the
-///    Error-vs-Warning rule, which depends on whether the caller supplied the
-///    Node's Template Operation names.
-/// 4. Allow rules fully shadowed by a `[[deny]]` rule of the same name
-///    (`Warning`) — see `lint_shadowed_allows`.
-/// 5. `[[deny]]` rules whose `args` contain a `"*"` or an empty inner list and
-///    can therefore never fire (`Warning`) — see [`lint_deny_arg_noops`].
-/// 6. A `[raw_exec]` allow pattern not anchored `^...$` (`Warning`) — its
-///    meaning changed with the ADR-0019 amendment (2026-09-16): allow patterns
-///    now match the WHOLE command, so an unanchored pattern no longer matches
-///    as a substring anywhere in it — see [`lint_raw_exec_allow_anchoring`].
-///
-/// **Known limitations** (documented, not attempted):
-/// - Shadowing by the *union* of multiple deny rules (set-cover) is not
-///   detected; only single-deny-rule shadowing is. This is conservative — it
-///   may miss a shadowed allow, but never flags one that isn't actually dead.
-/// - `[raw_exec]` allow-vs-deny regex shadowing is not attempted: regex
-///   language subset containment is undecidable in general.
-///
-/// Production callers go through [`lint_with_vocabulary`] (the CLI always knows
-/// whether a template root was supplied); this no-vocabulary shorthand is kept
-/// for the lint suite, which exercises the Policy-only checks directly.
+/// Test-only shorthand for [`lint_with_vocabulary`] with no template vocabulary.
+/// Unlike the fail-closed [`from_toml_str`], linting collects every finding: parse
+/// errors, invalid regexes (`Error`), unknown names, allows shadowed by a single
+/// deny, deny no-ops ([`lint_deny_arg_noops`]) and unanchored allows
+/// ([`lint_raw_exec_allow_anchoring`]). Shadowing by a union of denies, and regex
+/// allow-vs-deny shadowing, are not attempted.
 #[cfg(test)]
 pub fn lint(toml: &str) -> LintReport {
     lint_with_vocabulary(toml, &[], false)
 }
 
 /// [`lint`], plus the Template Operation names that complete this Node's
-/// vocabulary (ADR-0021, issue #292).
+/// vocabulary (ADR-0021).
 ///
-/// `template_names` are the names a template set supplies; `vocabulary_complete`
-/// says whether the caller actually knows the whole vocabulary (i.e. a template
-/// root was supplied — even an empty one), which decides how an unrecognized
-/// name is reported:
-///
-/// - **`vocabulary_complete == true`** — the caller enumerated the Node's
-///   natives *and* templates, so a name in neither is provably unrunnable
-///   there: `Error`, exactly as before templates existed.
-/// - **`vocabulary_complete == false`** — the linter was given only a Policy
-///   file. Since ADR-0021 the vocabulary is **per-Node**, so an unrecognized
-///   name may be a perfectly good Template Operation on the target Node, or a
-///   typo, and this linter cannot tell them apart. Reporting it as an `Error`
-///   would fail pipelines for correct Policy; reporting nothing would lose the
-///   typo check. It is therefore a `Warning` that names the fix (`--templates`),
-///   and `--strict` still fails the pipeline on it.
-///
-/// The rule for `[[deny]]` names is the same. A deny for a name this vocabulary
-/// lacks is still flagged rather than silently accepted: a no-op deny rule an
-/// operator believes is protecting them is the dangerous reading.
+/// With `vocabulary_complete` (a template root was supplied, even empty) a name
+/// outside the vocabulary is provably unrunnable: `Error`. Without it, the name may
+/// be a Template on the target Node, so it is a `Warning` naming `--templates`,
+/// which `--strict` still fails. `[[deny]]` names follow the same rule: a no-op deny
+/// an operator believes protects them must not pass silently.
 pub fn lint_with_vocabulary(
     toml: &str,
     template_names: &[String],
@@ -1247,19 +1054,10 @@ impl LintSource<'_> {
 /// [`lint_with_vocabulary`] over a Policy file and its fragments, linted as
 /// the daemon would load them: one pass reports every problem in every source.
 ///
-/// - A source that fails to parse is reported in `parse_error` and nothing else
-///   is checked, as for a lone Policy file; every failing source is listed.
-/// - The per-rule checks (regexes, anchoring, unknown names, deny no-ops) run
-///   over each source, and a finding in a fragment has its location prefixed
-///   with `<fragment name>: ` (Debug-escaped). Locations count rules per file,
-///   which is what an operator editing the file needs; the composed Policy
-///   numbers them across files.
-/// - The shadowed-allow check runs across sources: an allow in any source is
-///   shadowed by a deny in any source, because the daemon composes them into
-///   one deny list.
-///
-/// Fragments are linted in name order. With no fragment the report is exactly
-/// [`lint_with_vocabulary`]'s.
+/// A parse failure in any source stops the per-rule checks; every failing source is
+/// listed. Per-rule checks run per source, locations counted per file and prefixed
+/// with the fragment name; shadowing is checked across sources, as the daemon
+/// composes one deny list. With no fragment the report is [`lint_with_vocabulary`]'s.
 pub fn lint_composed(
     policy_file: &str,
     fragments: &[Fragment],
@@ -1405,12 +1203,9 @@ fn lint_sources(
 /// The ADR-0018 lexical canonical-form test for a path argument: absolute, and
 /// with no empty, `.`, `..`, or trailing-slash segment.
 ///
-/// Pure and I/O-free — it does NOT fold case or Unicode (ADR-0018 records that
-/// as a narrow residual), and it is deliberately the SINGLE definition used
-/// by [`Policy::decide`]'s path precondition, which every dispatch path
-/// (Native and Template `path`-typed slots, issue #293) reaches through
-/// `decide`. Outside `decide` only the catalog tests call it — never a second
-/// notion of "canonical".
+/// Pure; it does not fold case or Unicode (an ADR-0018 residual). The single
+/// definition behind [`Policy::decide`]'s path precondition for Native and
+/// Template path slots; never add a second notion of "canonical".
 pub fn path_is_canonical(path: &str) -> bool {
     path == "/"
         || (path.starts_with('/')
@@ -1439,15 +1234,9 @@ pub fn non_canonical_path_denial(path: &str) -> Decision {
 
 /// Checks every pattern in a `[raw_exec]` allow/deny list for regex validity.
 ///
-/// Compiled with the same function `from_toml_str` uses for that section
-/// (`compile_allow_regex` for "allow", `compile_deny_regex` for "deny"), so
-/// the lint verdict can never diverge from load-time behavior. Only the
-/// ALLOW section's wrapping (`compile_allow_regex`) can turn a
-/// verbose-mode/trailing-`#`-comment pattern from compiling into
-/// non-compiling — `compile_deny_regex` never wraps, so a deny pattern that
-/// fails to compile is invalid on its own, and the wrapping hint would
-/// misattribute the cause. `is_allow` gates the hint accordingly, matching
-/// `with_allow_regex_hint`'s loader-side scoping.
+/// Compiled with the same function the loader uses for that section, so the
+/// verdict never diverges from load time. `is_allow` gates the trailing-comment
+/// hint, since only the allow side wraps (as in `with_allow_regex_hint`).
 fn lint_raw_exec_regexes(
     patterns: &[toml::Spanned<String>],
     section: &str,
@@ -1471,24 +1260,11 @@ fn lint_raw_exec_regexes(
     }
 }
 
-/// Flags a `[raw_exec]` allow pattern that COMPILES (an invalid pattern is
-/// already an `Error` from [`lint_raw_exec_regexes`]) but is not anchored at
-/// both ends — its meaning changed with the ADR-0019 amendment (2026-09-16):
-/// allow patterns now match the WHOLE joined command (the daemon wraps every
-/// pattern as `\A(?:pattern)\z`), so an unanchored pattern no longer matches
-/// as a substring anywhere in the command. `Warning`, not `Error`: the file is
-/// still valid and evaluates exactly as written, just possibly not as the
-/// author intended before this release; `--strict` makes it a pipeline gate.
-///
-/// A leading inline flag group (`(?i)^...$`) is skipped before the start-anchor
-/// check, so a flag-prefixed anchored pattern does not false-alarm under
-/// `--strict` (see [`strip_leading_flag_group`]).
-///
-/// **Known limit (documented, conservative):** a textually anchored top-level
-/// alternation (`^a|b$`) does not warn even though only the `b` branch is
-/// actually anchored at the start (the pattern parses as `(^a)|(b$)`) — its
-/// meaning still narrowed by the ADR-0019 amendment, same as an unanchored
-/// pattern, but this textual check cannot see inside the alternation.
+/// Warns on a compiling `[raw_exec]` allow pattern not anchored at both ends:
+/// allow patterns match the whole command (ADR-0019), so an unanchored one may not
+/// mean what its author thinks. A leading flag group is skipped
+/// ([`strip_leading_flag_group`]). Limit: a textually anchored top-level
+/// alternation (`^a|b$`) does not warn, though it parses as `(^a)|(b$)`.
 fn lint_raw_exec_allow_anchoring(
     patterns: &[toml::Spanned<String>],
     findings: &mut Vec<LintFinding>,
@@ -1517,22 +1293,18 @@ fn lint_raw_exec_allow_anchoring(
 /// `\A`) and the end (`$` or `\z`, the latter's own leading backslash not
 /// itself escaped).
 ///
-/// `\A`/`\z` count as anchors deliberately: they mean the same thing an
-/// unwrapped `^`/`$` did before this release, and warning on them would be a
-/// false alarm under `--strict` for an author who already wrote the
-/// full-match form. See [`lint_raw_exec_allow_anchoring`]'s doc comment for
-/// this test's documented limits.
+/// `\A`/`\z` count, so an author who wrote the full-match form gets no false alarm.
 fn allow_pattern_is_anchored(pattern: &str) -> bool {
     let body = strip_leading_flag_group(pattern);
     let starts_anchored = body.starts_with('^') || body.starts_with(r"\A");
 
     let ends_anchored = if let Some(rest) = pattern.strip_suffix('$') {
         // An escaped `\$` must not count: count the run of trailing
-        // backslashes immediately before the `$` — an EVEN count means the
+        // backslashes immediately before the `$` — an even count means the
         // `$` itself is unescaped (each pair is a literal backslash).
         rest.chars().rev().take_while(|&c| c == '\\').count() % 2 == 0
     } else if let Some(rest) = pattern.strip_suffix(r"\z") {
-        // Same test for the backslash that introduces `\z` itself: an ODD
+        // Same test for the backslash that introduces `\z` itself: an odd
         // number of further backslashes before it would escape it away.
         rest.chars().rev().take_while(|&c| c == '\\').count() % 2 == 0
     } else {
@@ -1542,17 +1314,9 @@ fn allow_pattern_is_anchored(pattern: &str) -> bool {
     starts_anchored && ends_anchored
 }
 
-/// Strips a single leading inline flag group (`(?i)`, `(?im)`, `(?-s)`, ...)
-/// from `pattern`, if present, so [`allow_pattern_is_anchored`] checks for `^`
-/// / `\A` after it rather than treating a flag-prefixed anchor as unanchored
-/// (an author writing `(?i)^/bin/echo$` means the same full-match intent as
-/// `^/bin/echo$`).
-///
-/// Deliberately narrow: only a group whose contents are drawn from the
-/// regex crate's flag letters (`imsxU`) and `-` (separating positive from
-/// negative flags) counts. A scoped flag group (`(?i:...)`), a non-capturing
-/// group (`(?:...)`), a named group, or a lookaround is left untouched and
-/// falls through to the ordinary anchor check on the pattern as written.
+/// Strips a single leading inline flag group (`(?i)`, `(?-s)`, ...) so
+/// `(?i)^/bin/echo$` counts as anchored. Deliberately narrow: only `imsxU` and `-`;
+/// a scoped, non-capturing or named group or a lookaround is left untouched.
 fn strip_leading_flag_group(pattern: &str) -> &str {
     let Some(rest) = pattern.strip_prefix("(?") else {
         return pattern;
@@ -1569,29 +1333,11 @@ fn strip_leading_flag_group(pattern: &str) -> &str {
     }
 }
 
-/// Flags `[[deny]]` rules that can never fire — a silent no-op the operator
-/// likely believes is protecting them (issue #343). On the last line of
-/// defense (Policy, ADR-0002), a deny that looks active but matches nothing is
-/// a false sense of security, and catching exactly that is the lint's job.
-///
-/// `Policy::decide`'s deny pass matches each argument position by EXACT VALUE
-/// (`denied_vals.contains(arg)`); unlike the allow pass, it gives deny args no
-/// wildcard semantics. So two constructs are dead:
-///
-/// - **`"*"` in a position** matches only the literal argument string `"*"`,
-///   never "any value" as it would in an allow rule. An operator who writes
-///   `args = [["*"]]` to mean "deny every value here" gets a rule that denies
-///   almost nothing.
-/// - **an empty inner list `[]`** at a position is satisfiable by no value at
-///   all, so the whole `all-positions-match` test can never succeed and the
-///   deny never fires.
-///
-/// Both are `Warning`s (promoted to failure by `--strict`), matching the
-/// shadowed-allow lint. The legitimate unconditional deny — an empty OUTER
-/// args list (`args = []`, "block every invocation", handled at
-/// `decide`'s deny pass) — is explicitly NOT flagged; only a non-empty rule
-/// with a dead inner position is. Real exact-match denies
-/// (`args = [["nginx"]]`) contain neither construct and are never flagged.
+/// Warns on `[[deny]]` rules that can never fire: a silent no-op an operator
+/// believes protects them. Deny args match by exact value, with no wildcard, so
+/// `"*"` in a position matches only the literal `"*"`, and an empty inner list
+/// matches nothing. The unconditional deny, an empty outer `args = []`, is not
+/// flagged.
 fn lint_deny_arg_noops(denies: &[toml::Spanned<DenyRuleRaw>], findings: &mut Vec<LintFinding>) {
     for (di, deny) in denies.iter().map(|s| s.get_ref()).enumerate() {
         // `args = []` is the legitimate unconditional deny-all, not a no-op.
@@ -1629,12 +1375,9 @@ fn lint_deny_arg_noops(denies: &[toml::Spanned<DenyRuleRaw>], findings: &mut Vec
 /// `[[deny]]` rule of the same name (see `DenyScope::covers`), in the same
 /// source or in any other: the daemon composes all of them into one deny list.
 ///
-/// A deny covers an allow iff the allow can never fire: an empty `args` blocks
-/// the whole operation; otherwise for every position the allow lists, the deny
-/// either lists no such position (vacuous) or its value set subsumes the
-/// allow's. A `"*"` allow position is never subsumed, because a deny has no
-/// wildcard. The finding sits at the allow; its message names the deny by its
-/// per-file index, and its fragment when it is in one.
+/// A deny covers an allow iff the allow can never fire; a `"*"` allow position is
+/// never subsumed, since a deny has no wildcard. The finding sits at the allow and
+/// names the deny by its per-file index and fragment.
 fn lint_shadowed_allows(sources: &[LintSource<'_>], findings: &mut Vec<LintFinding>) {
     for source in sources {
         for (ai, allow) in source
@@ -1677,13 +1420,9 @@ fn lint_shadowed_allows(sources: &[LintSource<'_>], findings: &mut Vec<LintFindi
 /// matches, as `(form label, matched text)`; `None` if the pattern matches no
 /// form.
 ///
-/// The three forms are tried in the same order the deny pass has always
-/// evaluated them — joined command, raw argv element, canonical element — so
-/// this decides nothing new; it only records *which* disjunct fired, for the
-/// Deny reason. Reporting it matters because a canonical element (ADR-0019)
-/// need not appear anywhere in argv: attributing a deny to `^--force$` on the
-/// argv `["prog", "--force x"]` without saying "canonical element" leaves an
-/// operator unable to reconcile the verdict with what they sent.
+/// Tried in the deny pass's order (joined, raw element, canonical element); it only
+/// records which fired, since a canonical element (ADR-0019) need not appear in
+/// argv and the reason must let an operator reconcile it with what they sent.
 fn first_raw_deny_match<'a>(
     re: &Regex,
     joined: &'a str,
@@ -1719,19 +1458,10 @@ const REASON_FRAGMENT_BUDGET: usize = 120;
 
 /// Bound a caller-controlled fragment before it is quoted into a Deny reason.
 ///
-/// Used for every caller-controlled string this module quotes: the text a deny
-/// pattern matched, `argv[0]` in the ADR-0019 guard reason, the structured-
-/// Operation args rendering in the deny-by-default reason, and the path in
-/// `non_canonical_path_denial`. The reason
-/// travels as `PolicyVerdict.deciding_rule` and into the audit trail, while the
-/// fragment can be arbitrarily long (a `.*` deny against a megabyte of argv
-/// matches the whole joined command; the guard reason needs no pattern at all,
-/// so an empty Policy still emits it). Truncation keeps the explanation useful
-/// without letting a caller choose the size of an audit record.
-///
-/// Cuts on a **character** boundary via `char_indices` and marks the cut — a
-/// byte-index slice (`&text[..BUDGET]`) would panic on multi-byte input, which
-/// here is attacker-controlled argv.
+/// Every caller-controlled string quoted into a reason goes through here: the
+/// reason reaches `PolicyVerdict.deciding_rule` and the audit trail, and a caller
+/// must not choose the size of an audit record. Cuts on a character boundary, as a
+/// byte slice would panic on attacker-controlled multi-byte argv.
 fn reason_fragment(text: &str) -> String {
     match text.char_indices().nth(REASON_FRAGMENT_BUDGET) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
@@ -1762,10 +1492,7 @@ impl Policy {
     /// Whether Raw Exec is enabled at all on this Node: `true` iff the
     /// `[raw_exec]` block has at least one allow pattern.
     ///
-    /// Report-only / display-only (ADR-0002): this reads the live engine's own
-    /// loaded state for the `PolicySnapshot` the Relay displays; it never
-    /// evaluates or grants anything itself. An empty (or absent) `allow` list
-    /// means Raw Exec is denied-by-default, matching `decide`'s Raw Exec chain.
+    /// Report-only (ADR-0002), for the `PolicySnapshot`; it grants nothing.
     pub fn raw_exec_enabled(&self) -> bool {
         !self.raw_allow.is_empty()
     }
@@ -1773,16 +1500,14 @@ impl Policy {
     /// The `[raw_exec] allow` regex patterns, in composition order: the Policy
     /// file, then fragments by name.
     ///
-    /// Report-only / display-only (ADR-0002) — for the `PolicySnapshot` the
-    /// Relay displays; not used for evaluation (the compiled `Regex` on
-    /// `CompiledRe` is what `decide` uses).
+    /// Report-only (ADR-0002), for the `PolicySnapshot`; not used for evaluation.
     pub fn raw_allow_patterns(&self) -> Vec<String> {
         self.raw_allow.iter().map(|c| c.pattern.clone()).collect()
     }
 
     /// The `[raw_exec] deny` regex patterns, in composition order.
     ///
-    /// Report-only / display-only (ADR-0002) — see [`Policy::raw_allow_patterns`].
+    /// Report-only (ADR-0002) — see [`Policy::raw_allow_patterns`].
     pub fn raw_deny_patterns(&self) -> Vec<String> {
         self.raw_deny.iter().map(|c| c.pattern.clone()).collect()
     }
@@ -1790,11 +1515,8 @@ impl Policy {
     /// The distinct `[[operation]]` allow-rule names, in first-appearance
     /// composition order.
     ///
-    /// Report-only / display-only (ADR-0002): a raw report of allow-rule
-    /// names for the `PolicySnapshot` the Relay displays. `[[deny]]` rule
-    /// names are NOT included — this is not a re-evaluation of what is
-    /// actually permitted (that would reimplement `Policy::decide`,
-    /// forbidden by ADR-0011); it mirrors the proto field's own contract.
+    /// Report-only (ADR-0002). Denies are not folded in: that would reimplement
+    /// `Policy::decide` (invariant 12).
     pub fn allowed_operations(&self) -> Vec<String> {
         let mut names = Vec::new();
         for op in &self.operations {
@@ -1807,13 +1529,8 @@ impl Policy {
 
     /// Every `[[operation]]` allow block, in composition order.
     ///
-    /// Report-only / display-only (ADR-0002): a raw mirror of the Policy
-    /// for the `PolicySnapshot` the Relay displays. Unlike
-    /// [`Policy::allowed_operations`], this does NOT dedup by name — a name
-    /// may appear in multiple blocks with different `allowed_args`, and every
-    /// block is preserved. This is not a re-evaluation of what is actually
-    /// permitted (that would reimplement `Policy::decide`, forbidden by
-    /// ADR-0011); it is a verbatim copy of the loaded rules.
+    /// Report-only (ADR-0002): a verbatim copy of every block, not deduplicated by
+    /// name and never re-evaluated (invariant 12).
     pub fn operation_allow_rules(&self) -> Vec<OperationAllowRule> {
         self.operations
             .iter()
@@ -1826,10 +1543,8 @@ impl Policy {
 
     /// Every `[[deny]]` block, in composition order.
     ///
-    /// Report-only / display-only (ADR-0002): a raw mirror of the Policy's
-    /// deny rules for the `PolicySnapshot` the Relay displays. It
-    /// never folds allow and deny together into an effective verdict — that
-    /// would reimplement `Policy::decide`, forbidden by ADR-0011.
+    /// Report-only (ADR-0002): never folded with allows into a verdict
+    /// (invariant 12).
     pub fn deny_rules(&self) -> Vec<OperationDenyRule> {
         self.denies
             .iter()
@@ -1842,19 +1557,11 @@ impl Policy {
 
     /// The one Policy decision: may this [`Request`] run?
     ///
-    /// Every entry path — Task apply, `PolicyQuery`, `policy check
-    /// --would-allow`, `file.read`'s layer-2 recheck, the self-reference lint —
-    /// makes exactly one call here, so there is a single place where Policy is
-    /// evaluated (invariant 12).
-    ///
-    /// An Operation request runs: canonical-path precondition (ADR-0018), deny
-    /// pass, allow pass, deny-by-default. A Raw Exec request runs: empty-argv
-    /// precondition, deny pass, whitespace guard, allow pass, deny-by-default
-    /// (ADR-0019). Deny always runs before the guard and the guard before
-    /// allow; a deny written for N arguments also blocks a shorter invocation.
-    ///
-    /// The returned [`Explained`] carries the verdict, the pass and rule that
-    /// produced it and, for an allowed Raw Exec only, the [`RawExecPermit`].
+    /// Every entry path makes exactly one call here (invariant 12). An Operation
+    /// runs: canonical-path precondition (ADR-0018), deny, allow, deny-by-default.
+    /// Raw Exec runs: empty-argv precondition, deny, whitespace guard, allow,
+    /// deny-by-default (ADR-0019); a deny written for N arguments also blocks a
+    /// shorter invocation. An allowed Raw Exec alone carries a [`RawExecPermit`].
     pub fn decide(&self, request: &Request<'_>) -> Explained {
         match request {
             Request::Operation {
@@ -1922,13 +1629,9 @@ impl Policy {
 
     /// Path-argument canonical-form precondition (ADR-0018).
     ///
-    /// A path argument must be in strict canonical form, else Deny (fail
-    /// closed): this makes an exact-string path deny (e.g. `/etc/shadow`) hold
-    /// against lexical evasions like `/etc/../etc/shadow` or `//etc/shadow`.
-    /// Pure lexical test, no I/O — does NOT fold case/Unicode (ADR-0018 records
-    /// that as a narrow residual). The first non-canonical position wins. The
-    /// executor additionally re-checks the *resolved* target for `/proc`-magic
-    /// and symlink evasions that are canonical in form (ADR-0018 layer 2).
+    /// A non-canonical path argument is denied, so an exact-string deny such as
+    /// `/etc/shadow` holds against `/etc/../etc/shadow`. The first non-canonical
+    /// position wins; the executor re-checks the resolved target (layer 2).
     fn evaluate_path_precondition(
         &self,
         positional: &[String],
@@ -2020,24 +1723,11 @@ impl Policy {
 
     fn evaluate_operation_default(&self, operation_name: &str, args: &[String]) -> Explained {
         // --- Deny-by-default ------------------------------------------------
-        // Neither the deny pass nor the allow pass matched: this is still a
-        // plain deny-by-default (`rule: None` in both branches below). The
-        // reason text only distinguishes *why* no allow rule matched, for
-        // legibility: an allow rule may exist for this operation but not for
-        // these particular args (wrong arg count, or an arg value outside
-        // the allowed set), versus no allow rule existing for the operation
-        // at all. This must never enumerate the allowed values (the
-        // PolicySnapshot owns discovery) and must never change the outcome
-        // — only the string differs.
-        //
-        // The args are caller-controlled and not yet validated here (Template
-        // slot validators run after the Policy gate), so the rendering is
-        // bounded by `reason_fragment`. The whole Debug rendering is
-        // truncated, deliberately, rather than each element: that gives one
-        // total budget whatever the arity, whereas per-element bounding would
-        // grow with the Operation's slot count. The cost is that the cut may
-        // land mid-escape or drop the closing `"]`; the `…` marks it, and
-        // nothing parses this text (ADR-0019).
+        // Both branches deny with `rule: None`; the text only says whether an
+        // allow rule exists for other arguments, never enumerating allowed values.
+        // The args are unvalidated caller input, so the whole Debug rendering is
+        // bounded by `reason_fragment`: one budget whatever the arity. A cut may
+        // land mid-escape; nothing parses this text.
         let (reason, matched_on) = if self.operations.iter().any(|op| op.name == operation_name) {
             (
                 format!(
@@ -2062,55 +1752,13 @@ impl Policy {
         }
     }
 
-    /// The Raw Exec deny pass. Semantics of the whole Raw Exec chain, as
-    /// `decide` runs it (ADR-0001, ADR-0002, ADR-0019, amended 2026-09-16):
-    /// - No shell is invoked; `argv` is the exact argument vector the executor
-    ///   will pass to `execv`. The join here is only for regex matching.
-    /// - Allow patterns are tested against `argv.join(" ")`, and must match it
-    ///   **in FULL** — the daemon enforces this itself (`compile_allow_regex`
-    ///   compiles every allow pattern to `\A(?:pattern)\z`), so an author's
-    ///   unanchored pattern behaves exactly as an anchored one. This removed
-    ///   the substring-match footgun `mod raw_exec_redteam` used to document
-    ///   as intended.
-    /// - Every argv element must be free of whitespace (`char::is_whitespace`,
-    ///   the definition `split_whitespace` below already uses), and `argv[0]`
-    ///   must additionally be non-empty. An offending element is Deny **before
-    ///   the allow pass runs**, with a reason naming its index — see the
-    ///   "whitespace guard" below. Once the guard passes, `argv.join(" ")` is
-    ///   injective: with no element containing whitespace, the single space
-    ///   the join inserts between elements can never be confused with a
-    ///   space *inside* an element, so no two distinct argvs join to the same
-    ///   string (an empty non-`argv[0]` element is allowed and simply
-    ///   contributes an empty span between its neighbouring separators).
-    /// - Deny patterns are tested against three forms; **any** match denies:
-    ///   1. the joined command;
-    ///   2. each raw `argv[i]` — catches deny patterns that are substrings of
-    ///      elements (e.g. `--force`) regardless of position, and is the only
-    ///      form that can match a deny written against a *merged* element
-    ///      (`^--force x$`);
-    ///   3. each **canonical element** — `argv.join(" ")` re-split on
-    ///      whitespace (ADR-0019). This closes finding #227: an element-anchored
-    ///      deny (`^--force$`) was evaded by merging the denied token into a
-    ///      neighbouring element (`"--force x"`), which changes no raw element
-    ///      the deny matches and leaves the joined string untouched, so the
-    ///      allow still fired.
+    /// The Raw Exec deny pass (ADR-0019). Any match against the joined command, a
+    /// raw `argv[i]` (the only form matching a deny written for a merged element,
+    /// `^--force x$`) or a canonical element (which stops a denied token hiding
+    /// inside a merged element) denies; the union is monotonic toward deny.
     ///
-    ///   The union is **monotonic in the deny direction**: adding a disjunct to
-    ///   a deny pass can only turn Allows into Denies, never the reverse — no
-    ///   Policy that denies something today stops denying it. The Deny reason
-    ///   names **which** form matched and the text it matched, so an operator
-    ///   can reconcile the verdict against the argv they sent (a canonical
-    ///   element need not appear in argv at all).
-    /// - Order: **deny pass, then the whitespace guard, then the allow pass**.
-    ///   The guard runs **after** the deny pass on purpose: a command a deny
-    ///   pattern would have attributed keeps that attribution
-    ///   (`rule: Some(RawExecDeny)`), and the guard only catches what no deny
-    ///   pattern claimed. Both orders Deny, so this is an audit-legibility
-    ///   choice, not a semantic one. The guard runs before the allow pass so
-    ///   no allow pattern — however written — can approve a command whose
-    ///   element boundaries are ambiguous (invariant 1: an argument must
-    ///   never change *which* command runs).
-    /// - Deny-by-default: no allow match → deny with `rule: None`.
+    /// Order is deny, whitespace guard, allow: an attributable deny keeps its rule,
+    /// and no pattern can approve ambiguous element boundaries (invariant 1).
     fn evaluate_raw_exec_deny(
         &self,
         joined: &str,
@@ -2148,28 +1796,13 @@ impl Policy {
     }
 
     fn evaluate_raw_exec_guard(&self, argv: &[String]) -> Option<Explained> {
-        // --- Whitespace guard (ADR-0019, amended 2026-09-16) -----------------
-        // Fail closed: `argv[0]` must be exactly one non-empty program token,
-        // and every OTHER element must carry no whitespace at all — an allow
-        // pattern now matches the whole joined command, so an element boundary
-        // the gate cannot see would let an argument reshape what the pattern
-        // is really matching against. Whitespace is the Unicode definition,
-        // matching `split_whitespace` above so the guard and the canonical
-        // split agree on what a separator is. Runs after the deny pass so an
-        // attributable deny keeps its attribution, and before the allow pass
-        // so no allow pattern can approve an argv whose element boundaries are
-        // ambiguous. Returns the FIRST offending element, by index.
-        //
-        // `argv[0]` is quoted into its reason (pre-existing, out of scope for
-        // this issue) and so is bounded by `reason_fragment` like every other
-        // caller-controlled fragment on this path — it is the CHEAPEST reason
-        // to provoke, needing no allow and no deny pattern, so even an empty
-        // Policy emits it. A later element's reason names only its index and
-        // never its value: a Raw Exec argument can carry a secret (e.g. an
-        // `Authorization: Bearer <token>` header value), and this reason lands
-        // in `deciding_rule`, the Task result and the daemon log, none of
-        // which may hold one (ADR-0019; AGENTS.md security posture — never
-        // log secrets).
+        // --- Whitespace guard (ADR-0019) ------------------------------------
+        // `argv[0]` must be one non-empty token and no other element may hold
+        // Unicode whitespace (as `split_whitespace` defines it). The first
+        // offender is reported. `argv[0]` is quoted, bounded by `reason_fragment`;
+        // a later element is named by index only, never by value: an argument can
+        // carry a secret, and this reason reaches `deciding_rule`, the Task result
+        // and the daemon log.
         for (i, elem) in argv.iter().enumerate() {
             if i == 0 {
                 if elem.is_empty() || elem.chars().any(char::is_whitespace) {

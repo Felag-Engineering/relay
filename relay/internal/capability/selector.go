@@ -14,7 +14,7 @@ import (
 // deliberately invalid and never matches any Node — a Predicate must always
 // name its namespace explicitly rather than fall back to "either".
 //
-// Values are APPENDED, never renumbered: Namespace is compared in switches
+// Values are appended, never renumbered: Namespace is compared in switches
 // across capability, mcp, api and console, and a reordering would silently
 // re-point every existing switch arm.
 type Namespace int
@@ -31,11 +31,8 @@ const (
 // Node's own record: the instant this resolution is happening at, and the
 // certificate-expiry warning window (file-only configuration, invariant 11).
 //
-// A zero StateEval means `state:cert-expiring` can never fire (a zero
-// CertExpiringWithin — see nodestate.Input) — the composition root always
-// sets a real one, and every surface that resolves a Selector (MCP, the
-// Control API, the Console) is handed the SAME value, so a wiring test pins
-// that a zero StateEval never reaches production.
+// A zero StateEval means `state:cert-expiring` can never fire; every surface is handed the
+// same real value, and a wiring test pins that a zero one never reaches production.
 type StateEval struct {
 	Now                time.Time
 	CertExpiringWithin time.Duration
@@ -56,29 +53,12 @@ type Selector struct {
 }
 
 // ParseSelector parses a comma-separated Selector such as
-// "node:role=web,relay:quarantine=on,tag:team=payments,state:online" into its
-// Predicates. Every term MUST carry one of the four prefixes node:, relay:,
-// tag: or state: — an unprefixed term is a parse error. This is a fail-closed
-// design: the parser never guesses which namespace a bare key belongs to
-// (mirrors protoconv.ParseNodeLabel's prefix-stripping style, extended here to
-// every namespace). Every surface parses through this one function, so what a
-// term means and which terms are refused is decided here and nowhere else
-// (invariant 10).
-//
-// node:, relay: and tag: share one grammar: "key=value", the key non-empty,
-// the "=" required, the value possibly empty. state: is different because it is
-// closed-vocabulary and typed (ADR-0034): a boolean marker term carries no
-// value ("state:offline") and a fact term requires a non-empty one
-// ("state:daemon-version=1.4.2"). Both directions are parse errors rather than
-// a silently-empty match: a marker written with a value, a fact written
-// without one, an empty fact value, or any key outside the closed vocabulary
-// (nodestate.KeyKind).
-//
-// An empty (or all-whitespace) string parses to an empty Selector. Resolve
-// matches every Node with it, which is what a read such as list_nodes wants;
-// Execution refuses it for a dispatch or a Policy preflight (EmptySelectorError).
-// A malformed term and an unknown namespace prefix are errors rather than
-// silently dropped terms.
+// "node:role=web,tag:team=payments,state:online" into its Predicates, for every surface
+// (invariant 10). Every term carries a node:, relay:, tag: or state: prefix; the parser never
+// guesses a namespace. node:, relay: and tag: take "key=value" (key non-empty, value possibly
+// empty); state: is closed and typed (ADR-0034): a marker takes no value, a fact a non-empty
+// one, and anything else is an error, never a silently empty match. An empty string parses
+// to an empty Selector, which Resolve matches to every Node and Execution refuses.
 func ParseSelector(s string) (Selector, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -165,20 +145,10 @@ func parseStateTerm(term, rest string) (Predicate, error) {
 	}
 }
 
-// Matches reports whether n satisfies every Predicate in sel, evaluated at
-// ev. Each Predicate's lookup reads exactly one namespace's map — NamespaceNode
-// reads only NodeLabels, NamespaceRelay reads only RelayLabels, NamespaceTag
-// reads only TagLabels, NamespaceState reads a nodestate.LabelSet computed for
-// n — so a predicate in one namespace
-// can never be satisfied by another namespace's labels. This mirrors the
-// registry's structural disjoint-maps invariant (registry.go): a forged
-// NodeLabels["offline"]="true" can never satisfy state:offline, because
-// NamespaceState never looks at NodeLabels at all. A Predicate with the
-// zero-value Namespace never matches (fail closed).
-//
-// state's map is computed at most once per call, not once per Predicate:
-// Resolve runs Matches per Node over a registry that may hold 100k of them,
-// and nodestate.Labels is not free.
+// Matches reports whether n satisfies every Predicate in sel, evaluated at ev. Each Predicate
+// reads exactly one namespace's map, so a forged NodeLabels["offline"] can never satisfy
+// state:offline (invariant 7). A zero-value Namespace never matches. The state map is
+// computed at most once per call, since Resolve runs this over the whole registry.
 func (sel Selector) Matches(n registry.Node, ev StateEval) bool {
 	var states map[string]string
 	for _, p := range sel.Predicates {
@@ -241,15 +211,9 @@ func (sel Selector) String() string {
 	return strings.Join(terms, ", ")
 }
 
-// NamespaceNames returns the distinct label namespaces this Selector targets,
-// as the lower-case names the approval-gate config uses ("node", "relay",
-// "tag", "state"). It is how a gate rule expresses "anything targeting the
-// security lane needs two people" (ADR-0027) without package approval knowing
-// about Predicate.
-//
-// An empty Selector targets no namespace, so it returns nothing. Execution
-// refuses an empty Selector before the gate is consulted, so a gate rule never
-// sees one.
+// NamespaceNames returns the distinct label namespaces this Selector targets, as the names
+// the approval-gate config uses, so a gate rule can match on the security lane (ADR-0027).
+// An empty Selector returns nothing, and never reaches the gate.
 func (sel Selector) NamespaceNames() []string {
 	var out []string
 	seen := make(map[Namespace]struct{}, len(sel.Predicates))
@@ -268,7 +232,7 @@ func (sel Selector) NamespaceNames() []string {
 // Name is the lower-case token for n ("node", "relay", "tag", "state"), or ""
 // for NamespaceUnspecified.
 //
-// ONE mapping, used by NamespaceNames, so a drift that mapped relay: to "node"
+// One mapping, used by NamespaceNames, so a drift that mapped relay: to "node"
 // cannot make a security-lane Selector read as a routine one (invariant 7).
 func (n Namespace) Name() string {
 	switch n {
@@ -285,18 +249,9 @@ func (n Namespace) Name() string {
 	}
 }
 
-// Resolve returns every Node in reg that matches sel, evaluated at ev. A
-// Selector with no Predicates matches every Node (inventory semantics —
-// ADR-0003's list_nodes(selector?) is deliberately callable with no selector
-// at all); Execution refuses such a Selector before dispatching or
-// preflighting. Resolve itself never bounds the number of Nodes returned;
-// guarding fan-out size against the blast-radius cap is the pipeline's job
-// (Execution.Run), not the resolver's.
-//
-// Every Node in one Resolve call is evaluated against the SAME ev — one
-// instant, one cert-expiring window — so a single resolution is internally
-// consistent: a Node cannot be `state:offline` for one Predicate and judged
-// against a different clock reading for another.
+// Resolve returns every Node in reg that matches sel, all evaluated at the same ev. An empty
+// Selector matches every Node (ADR-0003's list_nodes); Execution refuses one before
+// dispatching. Resolve never bounds the count: the blast cap is the pipeline's job.
 func (sel Selector) Resolve(reg registry.Repository, ev StateEval) []registry.Node {
 	var matched []registry.Node
 	for _, n := range reg.List() {

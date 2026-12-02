@@ -8,17 +8,15 @@ import (
 
 // DefaultReadCap and DefaultMutateCap are the blast-radius caps used when the
 // Relay's settings supply a non-positive value (see NewBlastCap). The
-// read-cap is generous; the mutate-cap — which Raw Exec always takes
-// (ADR-0012) — is small, matching the v0.0.5 deliverable.
+// read-cap is generous; the mutate-cap, which Raw Exec always takes
+// (ADR-0012), is small.
 const (
 	DefaultReadCap   = 10000
 	DefaultMutateCap = 100
 )
 
 // CapExceededError is returned by BlastCap.Check when a Selector resolves to
-// more Nodes than the applicable cap. It is exported and typed so a later
-// audit layer can recognize a cap rejection via errors.As without
-// string-matching.
+// more Nodes than the applicable cap. A surface recognizes it via errors.As.
 type CapExceededError struct {
 	Class   jobs.RiskClass
 	Matched int

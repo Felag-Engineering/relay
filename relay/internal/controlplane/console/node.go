@@ -1,36 +1,12 @@
 package console
 
-// node.go is everything Relay knows about one machine (spec 02), and the one
-// page in the Console where Facts appear.
-//
-// # Why Facts are confined to this page
-//
-// OS, kernel, arch, hostname and IP are self-reported by the daemon, and a
-// compromised Node can report whatever it likes. That is tolerable on a detail
-// page a human is reading about one machine and intolerable as a targeting axis:
-// a fleet-wide `os=ubuntu` filter that a Node can opt itself into is a fleet-wide
-// filter an attacker can opt into. Targeting is on labels, whose namespaces have
-// enforced writers (invariant 7).
-//
-// The panel is labelled so an implementer does not later "helpfully" surface a
-// Fact on a fleet row. If you are reading this because you were about to: that
-// is the thing this file exists to prevent.
-//
-// # The effective-Policy panel
-//
-// It renders what the Node's own engine REPORTED (policyview, ADR-0011), stamped
-// with when. The Relay never evaluates Policy (invariant 12) and never writes it
-// (ADR-0002, invariant 2), and the panel says both out loud — not as a
-// disclaimer, but because "read-only" here is structural: there is no code path
-// from this screen to a Node's Policy file, and an operator who does not know
-// that will go looking for the edit button and conclude the product is broken
-// when they cannot find it.
-//
-// # The one write
-//
-// Policy and Facts stay read-only. The page's one write is a tag: label, added
-// or removed through the capability layer's TagWriter (tags.go) for an Account
-// offered it; every other namespace renders with no control (invariant 7).
+// node.go is everything Relay knows about one machine (spec 02), and the one page in the
+// Console where Facts appear. Facts are self-reported, and a compromised Node can report
+// whatever it likes, so they are never a targeting axis or a fleet row: targeting is on
+// labels, whose namespaces have enforced writers (invariant 7). The effective-Policy panel
+// renders what the Node's own engine reported (ADR-0011), stamped with when; the Relay never
+// evaluates or writes Policy (invariants 2 and 12), and the panel says so. The page's one
+// write is a tag: label through TagWriter (tags.go).
 
 import (
 	"context"
@@ -126,9 +102,8 @@ type nodeView struct {
 	EnrollingToken  string
 	DaemonVersion   string
 
-	// The certificate provenance the Relay issued. Rendered only when
-	// CertProvenanceKnown — a Node that enrolled before it was stored has a zero
-	// expiry, and printing that would report an identity overdue since 1970.
+	// The certificate provenance the Relay issued, rendered only when
+	// CertProvenanceKnown, since an unrecorded expiry is the zero time.
 	CertNotAfter  string
 	CertExpiresIn string
 	EnrolledAt    string
@@ -174,23 +149,18 @@ type nodeView struct {
 	Policy         *policyview.Snapshot
 	PolicyReported bool
 
-	// A Policy snapshot captured on the tunnel is rendered whatever the
-	// registry holds (QRY-7). These three say that the registry holds no
-	// Hello-recorded daemon version or Policy fingerprint for the Node, so the
-	// Console states that fact and does not count the Node as current or
-	// permitted. They make no claim about what the Node's effective Policy is.
-	//
-	// PolicyUncorroborated is set only when a snapshot is shown and the Node is
-	// unreported by the same predicate Fleet uses; the other two name which
-	// recorded field is missing.
+	// A Policy snapshot captured on the tunnel renders whatever the registry
+	// holds (QRY-7). These say the registry holds no Hello-recorded version
+	// or fingerprint, so the Node is not counted as current or permitted;
+	// they claim nothing about its effective Policy. PolicyUncorroborated
+	// uses the same unreported predicate Fleet does.
 	PolicyUncorroborated  bool
 	VersionUnrecorded     bool
 	FingerprintUnrecorded bool
 
-	// PolicyReportedAt and PolicyReportedAgo are when the RELAY received this
-	// report, from policyview's own clock. Both stay empty for a snapshot with
-	// no receipt time, which the panel says out loud — a zero time rendered
-	// absolutely is a Policy read in 1970.
+	// PolicyReportedAt and PolicyReportedAgo are when the Relay received this
+	// report, by policyview's clock; empty for a snapshot with no receipt
+	// time, which the panel says out loud.
 	PolicyReportedAt  string
 	PolicyReportedAgo string
 
@@ -198,26 +168,16 @@ type nodeView struct {
 	// offline, and the snapshot refreshes on (re)connect and at no other time.
 	PolicyStale bool
 
-	// The revocation record, read from the trail. RevokedBy is who did it;
-	// RevocationRecorded distinguishes "the trail has no record" from "the
-	// record says nothing", because the registry retains RevokedAt whether or
-	// not the trail was ever wired.
-	//
-	// RevocationReason is why, and is EMPTY FOR EVERY REVOCATION RECORDED
-	// while the endpoint accepted no reason to record. That is a third
-	// state, not a variant of the other two: the trail has a record, the
-	// record names an Account, and the reason field is blank because there was
-	// nowhere to put one. The template says so rather than rendering an empty
-	// space, because "no reason given" and "this Relay could not ask for one"
-	// are different facts about the operator who revoked.
+	// The revocation record, read from the trail. RevocationRecorded tells
+	// "the trail has no record" from "the record says nothing", since the
+	// registry keeps RevokedAt either way. An empty RevocationReason on a
+	// recorded revocation is a third state, which the template names.
 	RevokedBy          string
 	RevocationReason   string
 	RevocationRecorded bool
 
-	// Pin is the pinned set and the bar that draws it (the shared "pin-bar"
-	// component). PinHref pins THIS Node and is empty once it is pinned or the
-	// set is full — the bar itself says which. Once pinned, this Node's own
-	// chip in the bar reads "this Node" rather than linking back here.
+	// Pin is the pinned set and its bar. PinHref pins this Node and is empty
+	// once it is pinned or the set is full.
 	Pin     pinState
 	Pinned  bool
 	PinHref string
@@ -232,10 +192,7 @@ type nodeView struct {
 
 func handleNode(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// The read lane takes a capability.Principal, so this screen reads
-		// the one the Authenticator injected as well as the Page the shell
-		// needs. Both are context reads; page() resolves the same principal
-		// itself.
+		// The read lane takes a capability.Principal as well as the Page.
 		caller, ok := principal(w, r)
 		if !ok {
 			return
@@ -248,25 +205,15 @@ func handleNode(d Deps) http.HandlerFunc {
 		ctx := r.Context()
 		nodeID := r.PathValue("node_id")
 
-		// THIS READ IS AUDITED (ADR-0025). Node detail is the widest
-		// single-Node disclosure the Console makes — every Label namespace,
-		// every Fact, the certificate provenance and the Node's own reported
-		// Policy — and ADR-0025 names describe_node explicitly. The
-		// capability layer writes the access record BEFORE it consults the
-		// registry, so the record covers the ATTEMPT: a probe for an id that
-		// does not exist is on the trail exactly like a read of one that
-		// does, which is what makes enumeration-by-guessing visible.
-		//
-		// Fail closed, with no exception for this screen or any other: a
-		// Console page whose read cannot be audited refuses to render.
+		// This read is audited (ADR-0025): the capability layer writes the
+		// describe_node record before it consults the registry, so a probe for
+		// an id that does not exist is on the trail too. A page whose read
+		// cannot be audited refuses to render.
 		detail, err := d.Queries.DescribeNode(ctx, caller, nodeID)
 		switch {
 		case errors.Is(err, capability.ErrNodeNotFound), errors.Is(err, capability.ErrInvalidFilter):
-			// Both render the same page on purpose. An id the registry does
-			// not hold and an id too long to be one are the same answer to
-			// the operator — there is no such Node — and telling the two
-			// apart on screen would only tell a prober which of their guesses
-			// was well-formed.
+			// Both render the same page, so a prober learns nothing about
+			// which guesses were well-formed.
 			p, ok := page(d, w, r, "Node not found")
 			if !ok {
 				return
@@ -328,21 +275,12 @@ func handleNode(d Deps) http.HandlerFunc {
 	}
 }
 
-// pinsResolved resolves the pin bar's ids through the AUDITED lane, one
-// describe_node per id, and returns the resolver buildPinState draws with.
-//
-// One record per pinned Node, not per page view of the fleet: the set is
-// bounded at maxPins (3), the current Node is already resolved by the read
-// above and is never asked for twice, and every id in it is one an operator
-// deliberately pinned. That is the honest accounting — a pin bar telling you
-// whether `node-prod-7` exists IS a registry disclosure, and the alternative
-// designs were a second unaudited door (FleetReader.Get, which is what this
-// replaced) or enumerating the whole fleet to check three ids.
-//
-// An unknown or malformed id resolves to a dead chip rather than an error:
-// that is the answer, and the read that produced it is already recorded. Any
-// OTHER error — including an unauditable one — is returned, so the page fails
-// closed as a whole rather than silently drawing a bar it could not resolve.
+// pinsResolved resolves the pin bar's ids through the audited lane, one
+// describe_node per id, and returns the resolver buildPinState draws with. The
+// set is bounded at maxPins and the current Node is never asked twice; whether
+// a pinned id exists is a registry disclosure, so it is recorded. An unknown or
+// malformed id resolves to a dead chip; any other error, including an
+// unauditable one, fails the page closed.
 func pinsResolved(ctx context.Context, d Deps, caller capability.Principal, self registry.Node, ids []string) (pinResolver, error) {
 	type resolution struct {
 		host  string
@@ -401,12 +339,8 @@ func buildNodeView(d Deps, r *http.Request, detail capability.NodeDetail, pins [
 
 	v.applyPins(n.NodeID, pins, resolve)
 
-	// Fingerprint sharing counts. Computed by the read lane, behind the same
-	// describe_node record (capability.NodeDetail): this screen must not
-	// enumerate the whole registry to render two integers about one Node —
-	// that would be a far wider disclosure than the read it actually made,
-	// and one that would then have to be audited as an enumeration to stay
-	// honest.
+	// Fingerprint sharing counts come from the same describe_node record, so
+	// this screen never enumerates the registry to render two integers.
 	v.PolicyShared, v.TemplateShared = detail.PolicyPeers, detail.TemplatePeers
 
 	v.applyReportedPolicy(d, detail)
@@ -462,16 +396,11 @@ func clockSkewText(d time.Duration) string {
 	return s + " ms"
 }
 
-// applyFingerprintLinks sets the fingerprint Selector links, built from
-// nodestate's own derivation rather than by concatenating the raw fingerprint
-// into a term.
-//
-// The values are self-reported and reach the registry unvalidated, and this
-// link is advertised as directly targetable. nodestate.Facts runs
-// validFactValue, which drops a value carrying a comma, whitespace or a
-// namespace prefix — the injection that would otherwise let a Node add a
-// second Selector term to a link the Console offers. A rejected value
-// renders as text with no link; it is never sanitised into one.
+// applyFingerprintLinks sets the fingerprint Selector links from
+// nodestate.Facts, never by concatenating the raw value: validFactValue drops
+// a value carrying a comma, whitespace or a namespace prefix, which would let
+// a Node add a second term to a link the Console offers. A rejected value
+// renders as text, never sanitised into a link.
 func (v *nodeView) applyFingerprintLinks(in nodestate.Input) {
 	link := linkContext{}
 	for _, l := range nodestate.Facts(in) {
@@ -482,9 +411,8 @@ func (v *nodeView) applyFingerprintLinks(in nodestate.Input) {
 			v.TemplateFingerprintHref = link.href(l.String())
 		}
 	}
-	// The unloadable literal is a MARKER, not a fact: nodestate.Facts excludes
-	// it by name, because "templates broken" and "this template set" are
-	// different claims and only one of them is a fingerprint.
+	// The unloadable literal is a marker, not a fact: "templates broken" and
+	// "this template set" are different claims.
 	for _, l := range nodestate.Markers(in) {
 		if l.Key == string(nodestate.MarkerTemplateUnloadable) {
 			v.TemplateUnloadableHref = link.href(l.String())
@@ -514,11 +442,9 @@ func (v *nodeView) applyPins(nodeID string, pins []string, resolve pinResolver) 
 	}
 }
 
-// applyReportedPolicy fills the reported-Policy panel, which arrives with the
-// describe_node result itself (QRY-28): detail.Policy/detail.PolicyReported
-// are the same lane call already recorded against this Node id, not a second
-// door into the display-only policyview cache. ADR-0025 names a Node's Policy
-// as part of exactly what describe_node discloses.
+// applyReportedPolicy fills the reported-Policy panel from the describe_node
+// result itself (QRY-28), the same recorded read, never a second door into
+// the policyview cache.
 func (v *nodeView) applyReportedPolicy(d Deps, detail capability.NodeDetail) {
 	if !detail.PolicyReported {
 		return
@@ -536,34 +462,17 @@ func (v *nodeView) applyReportedPolicy(d Deps, detail capability.NodeDetail) {
 		v.PolicyReportedAt = utcStamp(snap.ReportedAt)
 		v.PolicyReportedAgo = nodestate.Since(snap.ReportedAt, d.now())
 	}
-	// A snapshot refreshes on (re)connect and at no other moment, so an
-	// offline Node's panel is the last thing its engine said and cannot
-	// be re-asked. Saying so is the difference between a stale answer
-	// and an answer known to be stale.
+	// A snapshot refreshes only on (re)connect, so an offline Node's panel is
+	// marked as known to be stale.
 	v.PolicyStale = !n.Connected
 }
 
 // applyAuditTrail fills the revocation summary, the Recent Tasks list and the
 // Protocol violations list from the Node's audit trail, oldest first.
 func (v *nodeView) applyAuditTrail(recs []audit.Record) {
-	// The revocation record is read from the WHOLE trail, not from the
-	// windowed rows below: a Node with forty later records would
-	// otherwise lose the one act that explains its state.
-	//
-	// The trail is oldest-first and this takes the FIRST match, which is
-	// the causative revocation. Taking the latest would let the reason
-	// be relabelled: revoke is idempotent-204, so an admin can re-POST
-	// an already-revoked Node with an innocuous reason, and this screen
-	// — now the place an operator reads "why" — would show that one
-	// instead of the act that actually revoked the Node. Both records
-	// survive in the Activity trail either way; what is protected here
-	// is which one this summary attributes.
-	//
-	// The Control API writes no second record for a Node whose cascade
-	// revocation this Relay process already recorded, but a repeat
-	// operator revoke, and any revoke that follows a Relay restart,
-	// still produce one — so first-match stays the defence this screen
-	// needs, not a formality.
+	// The revocation is read from the whole trail, not the windowed rows,
+	// and it is the first match: revoke is idempotent, so a later re-POST
+	// with an innocuous reason must not relabel why the Node was revoked.
 	for i := range recs {
 		if recs[i].Kind == audit.KindNodeRevoke {
 			v.RevokedBy = principalText(factsOfRecord(recs[i]))
@@ -573,13 +482,9 @@ func (v *nodeView) applyAuditTrail(recs []audit.Record) {
 		}
 	}
 
-	// Recent Tasks is Tasks dispatched to this Node, not reads ABOUT
-	// it: filter to KindDispatch BEFORE windowing, so forty page
-	// views of this very screen (each a describe_node read) cannot
-	// push every real Task out of the window. Denies stay —
-	// they are KindDispatch rows with outcome denied_by_policy — and
-	// refusals stay excluded, as they always were: a refusal is
-	// Relay-side and never reached the Node (nodeTaskFrom's doc).
+	// Recent Tasks is Tasks dispatched to this Node, not reads about it:
+	// filter to KindDispatch before windowing, so page views of this screen
+	// cannot push real Tasks out. Denies stay; refusals never reached the Node.
 	tasks := make([]audit.Record, 0, len(recs))
 	for _, rec := range recs {
 		if rec.Kind == audit.KindDispatch {
@@ -588,15 +493,9 @@ func (v *nodeView) applyAuditTrail(recs []audit.Record) {
 	}
 	rows, elided := windowed(tasks, nodeTaskRows)
 	v.TasksElided = elided
-	// The same rule denied over and over is ONE fact, not twenty. A
-	// Node that has refused the same read every hour for a day would
-	// otherwise bury its Policy panel under twenty identical
-	// explanations, and the operator would scroll past all of them.
-	//
-	// So the block renders on the first occurrence of each distinct
-	// rule and the repeats keep their outcome chip. The chip is what
-	// makes this safe: nothing is hidden, the row is still there, and
-	// only the redundant prose is dropped.
+	// The same rule denied repeatedly is one fact: its block renders on the
+	// first occurrence, and repeats keep their outcome chip, so nothing is
+	// hidden.
 	seenRule := map[string]bool{}
 	for _, rec := range rows {
 		t, ok := nodeTaskFrom(rec)
@@ -667,11 +566,8 @@ func violationPhrase(reason string) string {
 	return "sent a report the wire contract forbids"
 }
 
-// factRows renders the self-reported Facts.
-//
-// Empty values are omitted rather than rendered blank: a daemon that did not
-// report a kernel version has not reported one, and an empty row invites the
-// reader to wonder whether the machine has no kernel.
+// factRows renders the self-reported Facts, omitting empty values rather
+// than rendering them blank.
 func factRows(n registry.Node) []nodeFact {
 	var out []nodeFact
 	add := func(k, v string) {
@@ -690,18 +586,9 @@ func factRows(n registry.Node) []nodeFact {
 }
 
 // nodeTaskFrom projects one audit record into a recent-Task row, or reports
-// that it is not one.
-//
-// Only dispatch records describe something that happened ON this Node —
-// Recent Tasks is Tasks dispatched to this Node, denies included (spec 02).
-// Control-plane reads ABOUT the Node (describe_node, get_job) are still
-// written to the trail and still appear on Activity;
-// this panel just does not list them. A refusal is Relay-side —
-// nothing reached the machine — and belongs on Activity, where it is
-// attributed to the principal who was refused rather than to the Node that
-// never heard about it. buildNodeView's caller filters to KindDispatch before
-// this function ever sees a row; the switch below is a second, defensive
-// gate on the same rule.
+// that it is not one. Only dispatch records describe something that happened
+// on this Node (spec 02); reads about it and Relay-side refusals belong on
+// Activity. The caller already filters to KindDispatch; this is a second gate.
 func nodeTaskFrom(rec audit.Record) (nodeTask, bool) {
 	if rec.Kind != audit.KindDispatch {
 		return nodeTask{}, false

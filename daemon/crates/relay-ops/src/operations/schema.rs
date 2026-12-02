@@ -1,44 +1,28 @@
 //! Canonical, machine-readable Operation schema — the golden-artifact
 //! contract guard (ADR-0015).
 //!
-//! The Relay's `opvocab` package advertises per-argument constraint prose to
-//! the AI-agent (charset, "no leading '-'", "start and end alphanumeric").
-//! That prose MUST exactly match what the daemon's own `validate_*`
-//! functions actually enforce — a mismatch here is a *safety* defect: it
-//! misleads the AI-agent about what argument is safe. This module is the
-//! daemon-side half of three independent trip-wires that make such a lie
-//! unable to survive:
+//! The Relay's `opvocab` advertises per-argument constraint prose to the AI-agent;
+//! it must match what the daemon's `validate_*` functions enforce, or it misleads
+//! the AI-agent about what is safe. Three trip-wires hold it:
 //!
-//!   (a) [`charset_matches_real_validator_byte_space`] (binds `predicate` to
-//!       the real `validate_*` function) plus
-//!       [`display_matches_declared_predicate_byte_space`] (binds the
-//!       serialized `display` string to that same `predicate`) — together,
-//!       this file's exhaustive proof tests bind every [`ArgSpec`]'s
-//!       ADVERTISED charset to the real validator, byte by byte, not just
-//!       its test-only `predicate` twin.
-//!   (b) `opschema-drift` CI step — regenerates `operations.schema.json` via
-//!       the `dump-operation-schema` subcommand and fails on any diff.
-//!   (c) `relay/internal/opvocab/opvocab_test.go` — a hermetic Go test that
-//!       cross-checks `opvocab.Operations()` against the committed golden.
+//!   (a) [`charset_matches_real_validator_byte_space`] and
+//!       [`display_matches_declared_predicate_byte_space`] bind every
+//!       [`ArgSpec`]'s advertised charset to the real validator, byte by byte;
+//!   (b) the `opschema-drift` CI step regenerates `operations.schema.json` and
+//!       fails on any diff;
+//!   (c) `relay/internal/opvocab/opvocab_test.go` cross-checks the Go side
+//!       against the committed golden.
 //!
-//! **Deliberate trade-off:** the [`ArgSpec`] charset predicates below are a
-//! SECOND, independent expression of each validator's accept-set — not the
-//! validator itself, and not a shared const the validator consumes. Rewiring
-//! the validators to consume this table would touch the ADR-0001
-//! argv-injection gate; the proof test proves the two expressions equal
-//! instead, leaving the security-critical validation code untouched.
-//!
-//! `file.read`'s `path` argument is unconstrained DATA (`charset: None`) —
-//! see `file_read.rs`'s module doc: path restriction is a Policy
-//! arg-constraint concern, not an Operation-level charset.
+//! The charset predicates are a second, independent expression of each
+//! validator's accept-set, proven equal rather than shared, so the ADR-0001
+//! validators stay untouched. `file.read`'s `path` is unconstrained data
+//! (`charset: None`): Policy arg-constraints restrict it.
 
 use super::{pkg_install, service_restart, OperationError};
 
 // ---------------------------------------------------------------------------
-// OP_ARG_* key constants — relocated here from dispatch.rs (the single
-// definition site for every side of the arg-key contract: dispatch.rs reads
-// them out of `Operation.args`, this schema advertises them, and
-// `relay/internal/opvocab` documents them against the golden).
+// OP_ARG_* key constants: the single definition of the arg-key contract that
+// dispatch reads and this schema advertises.
 // ---------------------------------------------------------------------------
 
 /// v1 arg-key contract: `file.read` callers must supply the path under this key.
@@ -124,7 +108,7 @@ pub struct ArgSpec {
 
 impl ArgSpec {
     /// An unconstrained-data argument (`charset: None`, no validator; Policy
-    /// arg-constraints are the gate) — the ONLY `ArgSpec` form constructible
+    /// arg-constraints are the gate) — the only `ArgSpec` form constructible
     /// outside this module (the `validate` field is private). Deliberately
     /// restrictive: a charset-validated argument can only be declared here in
     /// `schema.rs`, next to the ADR-0015 proof tests that bind its charset to
@@ -149,7 +133,7 @@ pub struct OpSchema {
 }
 
 // ---------------------------------------------------------------------------
-// Charset predicates — independently written, NOT calls into the validators
+// Charset predicates — independently written, not calls into the validators
 // (see module doc: this duplication is deliberate; the proof test reconciles
 // it).
 // ---------------------------------------------------------------------------
@@ -248,8 +232,8 @@ pub fn schemas() -> Vec<OpSchema> {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical JSON emitter (hand-rolled: no serde_json dependency — matches
-// this crate's existing "no clap" small-musl-binary posture, policy_check.rs)
+// Canonical JSON emitter (hand-rolled: no serde_json dependency, keeping the
+// musl binary small)
 // ---------------------------------------------------------------------------
 
 fn risk_str(risk: crate::gen::RiskClass) -> &'static str {

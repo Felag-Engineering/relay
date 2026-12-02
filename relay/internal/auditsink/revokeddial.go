@@ -16,19 +16,13 @@ const revokedDialWindow = time.Hour
 const revokedDialAuditBudget = 5 * time.Second
 
 // RevokedDialRecorder records a revoked Node's refused dials as
-// audit.KindRevokedNodeDial, throttled per Node. It satisfies
-// transport.RevokedDialObserver structurally; this package does not import
-// transport.
-//
-// The first refused dial by a Node is recorded at once. Afterwards there is at
-// most one record per Node per window, written on the first dial at or after
-// one window from the previous attempt, and carrying the count of dials it
-// suppressed. A failed write is not retried within its window. There is no timer and no goroutine. State is in-process and
-// empty after a restart; it grows with the distinct revoked Node IDs that dial
-// (only denylisted CNs on a Relay-CA-verified chain reach it, the
-// Denylist's own order of growth). It never logs or records certificate
-// material, fingerprints or remote addresses, and it holds no handle on the
-// Node, so the Relay never reaches back to it.
+// audit.KindRevokedNodeDial, throttled per Node, and satisfies
+// transport.RevokedDialObserver structurally. The first dial is recorded at
+// once, then at most one per window carrying the suppressed count; a failed
+// write is not retried within its window. State is in-process and grows only
+// with denylisted, chain-verified CNs. It never records certificate material
+// or remote addresses, and holds no handle on the Node, so the Relay never
+// reaches back to it.
 type RevokedDialRecorder struct {
 	sink *Sink
 	now  func() time.Time

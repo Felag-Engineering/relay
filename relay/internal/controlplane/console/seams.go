@@ -1,63 +1,12 @@
 package console
 
-// seams.go declares everything the Console READS. Every interface here is
-// satisfied by an object the composition root already holds and already hands
-// to the Control API or the MCP surface — none is constructed here, and none of
-// them can write anything.
-//
-// # Why narrow interfaces rather than the real types
-//
-// Three reasons, in ascending order of how much they matter.
-//
-// The small one: a screen becomes testable with a struct literal instead of a
-// store, a CA and a listener.
-//
-// The structural one: `no_dispatch_test.go` fails any file in this package that
-// type-asserts a narrowed reader back to `registry.Repository`. That guard only
-// means something if the Console is HANDED something narrow in the first place —
-// an interface with `List` and `Get` on it cannot reach `SetRelayLabels`,
-// `SetRevoked`, or `Upsert`, so "the Console cannot change the fleet" is a fact
-// about the types rather than a promise about the handlers.
-//
-// The load-bearing one: reads and writes reach the Relay through different
-// doors, and the door is visible in the type. Every method below is a
-// projection. Nothing here dispatches, decides, or mutates — the capability
-// layer owns all three (invariant 10), and the Console's job is to render what
-// it is told and to ask through the same seam every other surface asks through.
-//
-// # What is deliberately missing
-//
-// There is no Relay configuration of any kind: no blast cap, no listener, no CA,
-// no session lifetime (invariant 11). The one field on Deps that looks like
-// configuration, OAuthConfigured, mirrors a startup value the composition root
-// sets. This package cannot read it from anywhere.
-//
-// There are SIX write seams on Deps — JobCanceller (cancel.go),
-// AccountAdministrator (accounts_write.go), TagWriter (tags.go),
-// PolicyAliasWriter (policyaliases.go), TemporaryPasswordIssuer
-// (temporarypassword.go) and EnrollmentTokenMinter (addnodes.go) — and none lives in this file, on
-// purpose: each gets its own file so this file's "every seam here is read-only"
-// claim stays true of seams.go without qualification.
-//
-// The filtered, paginated, per-principal audit/Job query lane is the
-// capability layer's — see QueryReader below. Job detail reads nothing else:
-// its counts are one aggregate row and its Task rows are small per-outcome
-// pages, so the screen is bounded by construction at 10,000 Nodes rather than
-// capped after the fact. Activity reads BOTH halves of the lane: its dispatch
-// rows come from QueryJobs one row per Job at any fan-out, and everything
-// else from QueryAudit. The fleet listing and node detail read the lane's
-// REGISTRY half, which is what makes those two screens audited (ADR-0025)
-// rather than merely bounded. Agent history reads QueryAudit as a 200-row
-// PAGE with an Older link. Every registry and Policy-view read is
-// Deps.Queries (QRY-28) — there is no second, unaudited door (see QueryReader
-// below, and compare.go).
-//
-// AuditReader serves exactly ONE thing: node detail's Recent Tasks panel
-// and its node_revoke lookup, both read BY NODE through ByNode. That panel is
-// covered by the describe_node record node detail already writes for the Node
-// it is about; migrating it onto the lane's paging is its own reshaping work,
-// and until it does AuditReader keeps capping what it renders
-// and SAYING it capped it — see nodeTaskRows (node.go).
+// This file declares every read seam the Console holds. Each is a narrow interface over an
+// object the composition root already hands to the Control API or MCP, and none can write:
+// a reader with List and Get cannot reach SetRelayLabels or Upsert, so "the Console cannot
+// change the fleet" is a fact about the types (invariant 10), and no_dispatch_test.go refuses
+// a type assertion back to the real type. The write seams each live in their own file. No
+// seam carries Relay configuration (invariant 11). Every registry and Policy-view read goes
+// through QueryReader, so there is no unaudited door (ADR-0025).
 
 import (
 	"context"
@@ -70,115 +19,52 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/events"
 )
 
-// AuditReader is the append-only trail, read-only. audit.Repository satisfies
-// it.
+// AuditReader is the append-only trail, read-only, by Node only: node detail's
+// Recent Tasks panel and its node_revoke lookup. audit.Repository satisfies it.
 //
-// Append is deliberately absent. The Console does cause audit records — a
-// sign-in writes one — but it causes them by calling consoleauth, which records
-// its own; a screen that could append directly could author history.
-// ByJob is deliberately absent: it loaded every record for a Job — including
-// every Node's captured output — to render one screen, and that screen (Job
-// detail) now reads one bounded page through QueryReader instead. Nothing
-// else asked for it, so the seam does not keep offering it.
-//
-// List is deliberately absent too: a whole-trail read lets a screen reason
-// about the trail as one unbounded slice. Having no such method is the cheap
-// half of a structural win — a future screen
-// physically cannot re-acquire the whole trail through Deps, because there is
-// no method here to call. ByNode is what remains, for node detail's Recent
-// Tasks panel and its node_revoke lookup.
+// Append is absent so a screen cannot author history; the Console causes records
+// only through consoleauth, which writes its own. List and ByJob are absent so no
+// screen can load the whole trail, or a Job's full captured output, through Deps.
 type AuditReader interface {
 	ByNode(ctx context.Context, nodeID string) ([]audit.Record, error)
 }
 
 // ApprovalReader is Job detail's read of the one approval record a dispatch
-// names (ADR-0027), so the Job header can show its approvers, rule and
-// plan hash. It declares no PendingApprovals, so no Console screen lists pending
-// requests (AP-80). *capability.Approvals satisfies it and still carries
-// PendingApprovals. The no_dispatch guard refuses a
-// type assertion or type-switch case that recovers them through an anonymous
-// interface or a named local interface declaring one of them; it does not
-// catch a type declared in another package.
-//
-// DecideApproval is absent from every seam this package holds: it is a write on
-// the approval mechanism.
+// names (ADR-0027), so the Job header can show its approvers, rule and plan
+// hash. It declares no PendingApprovals, so no Console screen lists pending
+// requests (AP-80), and DecideApproval is absent from every seam this package
+// holds (ADR-0044). The no_dispatch guard refuses a type assertion that recovers
+// either through a local or anonymous interface; it does not catch a type
+// declared in another package.
 type ApprovalReader interface {
 	Approval(ctx context.Context, id string) (approval.Request, error)
 }
 
 // AccountReader is the Account registry and its API Tokens, read-only (spec
-// 15). *capability.AccountAdmin satisfies all three methods, so no adapter is
-// built for this seam.
+// 15). *capability.AccountAdmin satisfies it. Every write verb, MintAPIToken
+// included, is on AccountAdministrator: minting is a reveal-once credential issue
+// with its own step-up, not a rendering problem.
 //
-// EVERY WRITE VERB ON THE ACCOUNT LANE IS STILL ABSENT FROM THIS INTERFACE:
-// CreateAccount, SetAccountRole, SetAccountEnabled, MintAPIToken and
-// RevokeAPIToken. All five live on AccountAdministrator in
-// accounts_write.go — the same split JobCanceller already takes,
-// which is what keeps this file's "every seam here is read-only" claim
-// true unqualified. MintAPIToken is the one worth naming on its own, because
-// "the Accounts screen needs a mint button" sounds like a rendering problem
-// and is not: minting is a reveal-once credential issue, it belongs to the
-// write half with its own seam and its own step-up, and it stays off this
-// interface however convenient it looks.
-//
-// Both reads authorize in the capability layer — ControlAccountRead and
-// ControlAPITokenRead, both floored at admin (authz.go) — so this Console
-// narrows to exactly what that layer permits and widens nothing
-// (invariant 10). The Console's own MinRole on the route is the SAME admin
-// floor, which makes it mount-time absence rather than a second opinion.
-//
-// WHAT THESE TWO READS DO NOT DO IS LEAVE A RECORD. Both are authorized and
-// answered and write no audit row on success (capability/accountadmin.go's
-// header); only a REFUSED read is recorded, through refuseControl. So "who
-// holds an identity on this control plane" can be read off this Relay without
-// the trail knowing — a known gap in the capability layer, where the fix
-// belongs. It is not an ADR-0025 defect (decision 1 scopes to
-// non-dispatching read TOOLS, and these are ControlActions), and it is not
-// fixable here: a RecordRead call inside this package is exactly what
-// read_audit_test.go refuses. console.go's Deps.Accounts paragraph and the
-// consoleReadAudit entry for GET /console/accounts say the same thing, so
-// whichever of the three a reader lands on tells the whole story.
-//
-// Account(ctx, p, id) — the single-Account read — has exactly ONE caller,
-// because the read half selects an Account out of the list it already holds
-// and this file's culture is to delete an unused method rather than offer it
-// (see AuditReader's List and ByJob): handleSetAccountRole (accounts_write.go) reads the
-// target's CURRENT role so it can tell a raise from a lower, because a raise
-// costs a password and a lower does not (owner decision, 2026-09-19).
-//
-// The read feeds the step-up classification, and the write that follows is a
-// compare-and-set against the role it read (capability.SetAccountRoleFrom),
-// so a concurrent change between the two is refused rather than
-// letting a raise through without step-up. See accounts_write.go's header.
+// Both list reads authorize in the capability layer at admin and write no audit
+// row on success; only a refused read is recorded. Account is the single-Account
+// read handleSetAccountRole uses to tell a raise, which needs step-up, from a lower.
 type AccountReader interface {
 	Accounts(ctx context.Context, p capability.Principal) ([]accounts.Account, error)
 	Account(ctx context.Context, p capability.Principal, id string) (accounts.Account, error)
 	APITokens(ctx context.Context, p capability.Principal, accountID string) ([]accounts.APIToken, error)
 }
 
-// QueryReader is the capability layer's read lane: filtered,
-// paginated, aggregating queries over the audit trail and over Jobs/Tasks.
-// *capability.ReadLane satisfies it, as *capability.Approvals satisfies
-// ApprovalReader above — nothing here dispatches or decides, and the narrowed
-// method set is what keeps this package's grip on the capability layer to
-// reads only.
-//
-// Job detail, Activity and agent history read through it, against one
-// settled contract.
-//
-// The REGISTRY half — ListNodes and DescribeNode — is on this seam because a
-// read that goes through the capability layer is audited by construction
-// (ADR-0025). The fleet listing, node detail, the Compare screen and the
-// Node-detail Policy panel all ask here, so there is no unaudited registry
-// door (QRY-28).
+// QueryReader is the capability layer's read lane: filtered, paginated,
+// aggregating queries over the audit trail, Jobs and Tasks, plus the registry
+// reads. *capability.ReadLane satisfies it. A read through it is audited by
+// construction (ADR-0025), which is why the fleet listing, node detail, Compare
+// and the Policy panel all ask here (QRY-28).
 type QueryReader interface {
-	// The registry half. ListNodes resolves and
-	// records selector (the empty string means the whole fleet — the
-	// Console's fleet filter is a facet over the page it already read, not a
-	// Selector; Selector-scoped enumeration is MCP's, QRY-41). DescribeNode is
-	// one Node plus its fingerprint peer counts and its DISPLAY-ONLY Policy
-	// view, which the lane computes so a single-Node screen never has to
-	// enumerate the fleet or hold a second cache to render it.
+	// ListNodes resolves and records selector; the empty string means the
+	// whole fleet, and the Console's fleet filter is a facet over that page,
+	// not a Selector (QRY-41). DescribeNode is one Node plus its fingerprint
+	// peer counts and its display-only Policy view, so a single-Node screen
+	// never enumerates the fleet.
 	ListNodes(ctx context.Context, p capability.Principal, selector string) (capability.NodeListing, error)
 	DescribeNode(ctx context.Context, p capability.Principal, nodeID string) (capability.NodeDetail, error)
 
@@ -192,82 +78,35 @@ type QueryReader interface {
 	// well-formed fingerprint (policyaliases.go).
 	PolicyAliases(ctx context.Context, p capability.Principal) (map[string]string, error)
 
-	// RecordEventSubscription is the odd one out: the only method here
-	// that records a read and returns the canonical form of what it recorded
-	// rather than a page of rows. What it covers is read through EventReader
-	// below, not through this interface — a subscription to the live event
-	// stream is a read of the fleet's activity exactly as QueryJobs is, and
-	// ADR-0025 audits it the same way, but the ROWS cross a different seam
-	// (Subscribe), never this one. handleEvents calls this BEFORE
-	// d.Events.Subscribe; the two must stay adjacent, because a record
-	// written after Subscribe could not honestly claim nothing was disclosed.
-	//
-	// The returned []string is load-bearing, not a convenience: handleEvents MUST build d.Events.Subscribe's kind
-	// list from this return value, never from a kind list it computed
-	// earlier or re-derived from the request — that is what makes it
-	// structurally impossible for the stream to carry a kind set the record
-	// does not name. See capability.ReadLane.RecordEventSubscription's doc
-	// comment for the mutation this closes.
+	// RecordEventSubscription records a subscription to the live event stream
+	// as a read (ADR-0025) and returns the kinds it recorded. handleEvents calls
+	// it immediately before d.Events.Subscribe and must build Subscribe's kind
+	// list from the returned value, never from its own: that is what keeps the
+	// stream from carrying a kind the record does not name.
 	RecordEventSubscription(ctx context.Context, p capability.Principal, kinds []string, resumed bool) ([]string, error)
 }
 
-// TrustReader is the two numbers a machine needs in order to decide whether
-// this Relay is the one it was told to join (spec 10, ADR-0031). The
-// composition root's consoleTrustReader satisfies it.
+// TrustReader is the two numbers a machine needs to decide whether this Relay
+// is the one it was told to join (spec 10, ADR-0031). The composition root's
+// consoleTrustReader satisfies it.
 //
-// Two plain strings, deliberately: this package never imports internal/ca, so
-// no screen can reach a CA object, a private key, or the certificate issuance
-// path from a rendered page.
-//
-// These are SHA-256 digests over PUBLIC certificate DER. They identify a
-// certificate and authenticate nothing on their own, they are derived at
-// runtime from certificates this Relay's own CA minted, and they are therefore
-// not the "Relay configuration value" spec 10's fifth acceptance criterion
-// forbids — nothing here was set by an operator and nothing here is settable
-// from any surface.
-//
-// Note what is still absent, because this is the seam most likely to grow into
-// the settings page invariant 11 and foundations rule 7 both forbid: no
-// address, no listener, no port, no certificate validity, no CA object. This
-// seam carries none of them. The address a Node dials reaches a screen only
-// inside the opaque join string the Add Nodes reveal shows once (ADR-0048),
-// never decoded and never shown on its own.
+// Two plain strings, so this package never imports internal/ca: SHA-256 digests
+// of public certificate DER, derived from this Relay's own CA and settable from
+// nowhere. No address, listener, port or validity crosses this seam (invariant
+// 11); the dial address reaches a screen only inside the opaque join string.
 type TrustReader interface {
 	CAFingerprint() string
 	ServerFingerprint() string
 }
 
 // EventReader is the in-process event seam, read-only. *events.Bus
-// satisfies it.
+// satisfies it. No Publish crosses it, so the Console cannot author a
+// transition; TestConsole_EventSeamCannotPublish pins the method set and
+// no_dispatch_test.go refuses a type assertion back to events.Bus.
 //
-// The absence is the load-bearing part, exactly as with AuditReader above: no
-// Publish method crosses this seam, so a Console file holding an EventReader
-// cannot author a registry transition, a Job transition, a tool call or an
-// enrollment attempt. The Console watches history; it never writes it.
-//
-// TWO guards, because the interface alone is not enough. This package now
-// imports internal/events, so a handler could type-assert an EventReader back
-// to *events.Bus and recover all four publishers — the same recovery
-// no_dispatch_test.go already forbids for registry.Repository. So:
-// TestConsole_EventSeamCannotPublish pins the method set here, and
-// no_dispatch_test.go fails any non-test file in this package that NAMES
-// events.Bus in a type assertion — directly, through a local alias, or through
-// an anonymous interface declaring a Publish method — and refuses a dot-import
-// of the package, which would erase the qualifier the guard matches on.
-//
-// Subscribe and Recent both take a kind set, and both accept ANY Kind: the
-// narrowing to what a given screen may see is done by the HANDLER's closed
-// allowlist (events.go), not by this type. That distinction matters, because
-// KindToolCall carries raw_exec's full argv.
-//
-// RetentionWindow is here so a screen can state the window it can actually
-// see, read off the bus it is actually reading (events.Bus.RetentionWindow).
-//
-// A Subscription through here is a read the trail must know about (ADR-0025): handleEvents calls QueryReader.RecordEventSubscription
-// immediately before Subscribe, naming the same kinds this call is about to
-// carry. The two calls must stay adjacent in handleEvents — this interface
-// has no way to enforce that itself, since Subscribe and the record it
-// requires live on two different seams.
+// Subscribe and Recent accept any Kind: the handler's closed allowlist
+// (events.go) narrows what a screen sees, which matters because KindToolCall
+// carries raw_exec's full argv. Each Subscribe needs a RecordEventSubscription.
 type EventReader interface {
 	Subscribe(kinds []events.Kind, lastEventID string) *events.Subscription
 	Recent(kinds []events.Kind, n int) []events.Event
@@ -275,23 +114,15 @@ type EventReader interface {
 }
 
 // FreezeReader reports whether the Relay-wide Freeze is engaged (ADR-0013), for
-// the control-plane banner. capability.FreezeStore's read half; the store's
-// freeze repository satisfies it.
-//
-// Engage and Release are absent. Freeze is the top rung of the incident ladder
-// and reaches the fleet; it arrives in v0.7.0 through the capability layer,
-// which is where its human-principal-only rule already lives.
+// the control-plane banner. Engage and Release are absent: Freeze reaches the
+// fleet, and its human-principal-only rule lives in the capability layer.
 type FreezeReader interface {
 	Frozen(ctx context.Context) (bool, error)
 }
 
 // windowed returns the last n records of rs, newest first, and whether the
-// window elided anything.
-//
-// Newest first is a reversal: the repository orders by ascending timestamp
-// because that is the order things happened, and a trail is read in the order
-// things happened. A SCREEN is read in the order of what matters now, and what
-// matters now is the most recent thing.
+// window elided anything. The repository orders oldest first; a screen shows
+// the most recent thing first.
 func windowed(rs []audit.Record, n int) (out []audit.Record, truncated bool) {
 	if n <= 0 || len(rs) == 0 {
 		return nil, len(rs) > 0

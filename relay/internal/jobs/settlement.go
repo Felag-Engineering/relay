@@ -5,16 +5,11 @@ import (
 	"sync"
 )
 
-// A Settlement is one Dispatch caller's claim on the result a Conduit
-// delivers to it. A Conduit returns a Task's Result before the caller has
-// persisted it, and in that window the Relay may resolve the Task as
-// node-offline. A Conduit that delivers a result to a caller carrying a
-// Settlement holds that result protected from the offline resolution until the
-// caller settles: only the caller the result was delivered to can end the
-// protection, and a caller that received nothing ends none.
-//
-// It travels as a context value, like the send guard, so the domain-typed
-// Conduit port and every Conduit that ignores it stay unchanged.
+// A Settlement is one Dispatch caller's claim on the result a Conduit delivers to it. A Conduit
+// returns a Result before the caller has persisted it, and in that window the Relay may resolve
+// the Task as node-offline; a Settlement holds the result protected from that until the caller
+// settles. Only the caller the result was delivered to can end the protection. It travels as a
+// context value, like the send guard, so the Conduit port stays unchanged.
 type Settlement struct {
 	mu       sync.Mutex
 	settled  bool

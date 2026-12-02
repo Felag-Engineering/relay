@@ -38,7 +38,7 @@ pub fn unique_temp_path(label: &str) -> PathBuf {
     ))
 }
 
-/// Creates or truncates `path` holding `content` at EXACTLY `mode`.
+/// Creates or truncates `path` holding `content` at exactly `mode`.
 ///
 /// `OpenOptions::mode` is masked by the process umask, so on a runner with
 /// umask 022 a requested 0o664 lands as 0o644 and a group/world-writable
@@ -65,7 +65,7 @@ pub fn args(v: &[&str]) -> Vec<String> {
 pub struct TempDir(PathBuf);
 
 impl TempDir {
-    /// Names a fresh directory WITHOUT creating it — for code under test
+    /// Names a fresh directory without creating it — for code under test
     /// that creates its own state dir (identity, enrollment, dedup).
     pub fn new(label: &str) -> Self {
         TempDir(unique_temp_path(label))
@@ -89,7 +89,7 @@ impl TempDir {
     /// Writes a file into this directory at a FORCED 0o600, for use as a
     /// Template root. `std::fs::write` is umask-masked, the hardened read
     /// refuses any file with `mode & 0o022 != 0` (`hardened_open`), and
-    /// chmod is NOT umask-masked, so the mode is set explicitly.
+    /// chmod is not umask-masked, so the mode is set explicitly.
     pub fn write(&self, name: &str, content: &str) -> PathBuf {
         let path = self.0.join(name);
         std::fs::write(&path, content).expect("write template file");
@@ -137,7 +137,7 @@ impl TempFile {
         TempFile(path)
     }
 
-    /// Create-or-truncate at EXACTLY `mode` (see [`write_forced_mode`]) —
+    /// Create-or-truncate at exactly `mode` (see [`write_forced_mode`]) —
     /// for tests whose verdict depends on the mode bits.
     pub fn with_forced_mode(label: &str, content: &[u8], mode: u32) -> Self {
         let path = unique_temp_path(label);
@@ -285,15 +285,10 @@ pub mod trace_capture {
     }
 
     /// Installs, once per process, a global subscriber that enables every
-    /// callsite and discards the events. tracing caches each callsite's
-    /// interest; a test thread with no subscriber can register a callsite as
-    /// "never" while another thread's scoped capture is installed, and that
-    /// cached "never" would then drop the event the capture is waiting for.
-    /// Once the global subscriber is installed the interest can never be
-    /// "never", so each event is decided by the thread's own scoped
-    /// subscriber. The first install leaves a window of microseconds, once
-    /// per process, in which a callsite registering on another thread can
-    /// still cache "never"; repeated full parallel runs have not hit it.
+    /// callsite and discards the events, so no thread can cache a callsite's
+    /// interest as "never" and drop an event another thread's scoped capture is
+    /// waiting for. A microsecond window remains at the first install, once per
+    /// process.
     fn ensure_callsites_enabled() {
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {

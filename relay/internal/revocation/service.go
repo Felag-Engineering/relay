@@ -9,12 +9,8 @@ import (
 
 	"github.com/Felag-Engineering/relay/relay/internal/logctx"
 
-	// registry is imported for the Registry return type (registry.Node) and its
-	// ErrNotFound sentinel.
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 
-	// enroll is imported for the ErrNotFound sentinel only. No import cycle:
-	// revocation → enroll → registry; revocation → registry.
 	"github.com/Felag-Engineering/relay/relay/internal/enroll"
 )
 
@@ -42,47 +38,13 @@ type TokenRevoker interface {
 	Revoke(ctx context.Context, id string) error
 }
 
-// RevocationRecorder records the trail's entries for a chunk of Nodes the
-// cascade is about to revoke, and reports whether that chunk was written.
-//
-// The contract is ALL-OR-NOTHING per call: a nil error means every ID in
-// nodeIDs was recorded, a non-nil error means none of them were. The cascade
-// below counts len(nodeIDs) as unrecorded on error, and that count is the
-// number threat-model R12 rests on being honest — a recorder that recorded
-// some of a chunk and still returned an error, or vice versa, would corrupt
-// it. nodeIDs is a READ-ONLY BORROW: the recorder must not modify it — in
-// place, by index, or by appending within its spare capacity — and must not
-// retain it, or any alias of its backing array, after the call returns. The
-// cascade still needs every one of those IDs to revoke the chunk once record
-// returns, so it hands the recorder a defensive copy rather than trusting
-// this contract alone: a recorder that mutated the slice it was given could
-// otherwise make the cascade revoke the wrong set of Nodes, which is exactly
-// the authentication hole R12 exists to prevent.
-//
-// WHY A CALLBACK AND NOT A SINK FIELD: package revocation imports neither
-// internal/audit nor internal/capability (.golangci.yml's revocation-imports rule), so
-// the record's CONTENT — the acting Principal, its asserted lane, and the
-// derived reason naming the token — must be authored by the capability
-// layer's Revocations, from the Principal the surface authenticated, while the
-// SET of Nodes to record is decided HERE, inside RevokeToken's re-scan, which is the only place that set is
-// first knowable (a Node can appear on a later pass than the caller's own
-// snapshot). A callback is what lets those two facts stay split along the
-// line that already exists between this package and its caller.
-//
-// WHY IT TAKES NO context.Context: the caller already chose the context its
-// audit write runs under before constructing this closure — that is what lets
-// Revocations detach the write from the client connection (see
-// context.WithoutCancel in capability.Revocations) so an irreversible cascade is not
-// aborted by a client that hangs up mid-revoke.
-//
-// The recorder MUST NEVER CALL BACK INTO Service: it runs while Service is
-// holding the node locks for the chunk it covers, so any re-entrant call —
-// directly or through something the recorder itself calls — self-deadlocks.
-// It MUST ALSO RETURN IN BOUNDED TIME: it is invoked while holding up to
-// cascadeRecordChunk node locks and the token lock, so a recorder that stalls
-// blocks every single-Node revoke of those Nodes as well as the cascade's own
-// forward progress. The capability layer's cascade recorder satisfies the
-// bounded-time half via cascadeAuditBudget (capability.Revocations).
+// RevocationRecorder records the trail's entries for a chunk of Nodes the cascade is about to
+// revoke. It is all-or-nothing per call: nil means every ID was recorded, an error means none
+// was, and the cascade's unrecorded count (threat-model R12) depends on that. nodeIDs is a
+// read-only borrow: never modify or retain it. It takes no context because the capability layer
+// binds its own detached one, and it is a callback because the Node set is first knowable only
+// inside RevokeToken's re-scan. It runs while Service holds the chunk's node locks and the token
+// lock, so it must never call back into Service (self-deadlock) and must return in bounded time.
 type RevocationRecorder func(nodeIDs []string) error
 
 // cascadeRecordChunk bounds how many Nodes one RevocationRecorder call covers.
@@ -91,31 +53,20 @@ type RevocationRecorder func(nodeIDs []string) error
 // (SetMaxOpenConns(1)), so other requests can run between chunks. It bounds
 // how long a Node waits between being found and being revoked. And a chunk
 // that commits before the cascade's audit budget runs out stays
-// committed. It does NOT bound N: the pass loop below still walks every
+// committed. It does not bound N: the pass loop below still walks every
 // matching Node in the registry, in chunks, however many there are.
 const cascadeRecordChunk = 500
 
-// ErrRecorderRequired is returned by RevokeToken and RevokeNodeRecorded when
-// called with a nil recorder, before the token store, the registry, or the
-// Node's lock is touched.
-//
-// A nil recorder must not be read as "skip recording": a cascade or a
-// single-Node revoke that CAN run unattributed is the bug, so making that state unreachable IS the fix. This mirrors
-// NewRevocations' refusal to assemble an unrecorded revoke: loud and closed,
-// never quiet and open.
+// ErrRecorderRequired is returned by RevokeToken and RevokeNodeRecorded when called with a nil
+// recorder, before the token store, the registry, or the Node's lock is touched: a revoke that
+// can run unattributed is the bug, so a nil recorder is refused rather than read as "skip
+// recording".
 var ErrRecorderRequired = errors.New("revocation: a Node revocation requires a recorder; refusing to run an unattributed revoke")
 
 // CascadeShortfall reports how much of a cascade went unrecorded. It wraps
-// ErrCascadeNotRecorded, so errors.Is keeps working for callers that only need
-// to know THAT the trail is incomplete.
-//
-// The counts are a typed field rather than text inside an error string because
-// they are the number an on-call operator reads to size the audit gap -- the
-// threat model's R12 entry rests on "notes any failure" being an honest count.
-// Baked into a format string, that number is unassertable without parsing prose,
-// and a corruption of it (double-counting, or setting it to the cascade length
-// on the first failure) reddens nothing. A code review found exactly that: the
-// entire suite stayed green with unrecorded incremented by two.
+// ErrCascadeNotRecorded, so errors.Is keeps working for callers that only need to know that the
+// trail is incomplete. The counts are typed fields so the audit gap an operator sizes
+// (threat-model R12) stays assertable in tests.
 type CascadeShortfall struct {
 	Unrecorded int
 	Total      int
@@ -136,17 +87,11 @@ func (e *CascadeShortfall) Unwrap() error { return ErrCascadeNotRecorded }
 // written. See RevokeToken's cascade loop for why the revoke proceeds anyway.
 var ErrCascadeNotRecorded = errors.New("revocation: one or more cascaded Node revocations were not recorded")
 
-// ErrCascadeIncomplete is wrapped by the *IncompleteCascade RevokeToken
-// returns when the token was revoked but the registry could not be read
-// completely, so Nodes enrolled under it may still be trusted. It
-// deliberately does NOT wrap ErrCascadeNotRecorded: that error means "every
-// Node was revoked", which is exactly what cannot be claimed here.
-//
-// A retry is safe — token revocation is idempotent and the cascade skips
-// Nodes already revoked — and fixes a TRANSIENT store fault. It does not fix
-// a Node whose row stays unreadable: every retry fails the same way, and that
-// Node must be revoked individually by the ID IncompleteCascade names (the
-// single-Node revoke never reads the row).
+// ErrCascadeIncomplete is wrapped by the *IncompleteCascade RevokeToken returns when the token
+// was revoked but the registry could not be read completely, so Nodes enrolled under it may still
+// be trusted. It does not wrap ErrCascadeNotRecorded, which means "every Node was revoked".
+// A retry is safe and fixes a transient store fault; a Node whose row stays unreadable must be
+// revoked individually by the ID IncompleteCascade names (the single-Node revoke never reads it).
 var ErrCascadeIncomplete = errors.New("revocation: the registry could not be read completely; Nodes enrolled under the token may not all be revoked")
 
 // maxNamedUnreadable bounds how many unreadable Node IDs an IncompleteCascade
@@ -264,30 +209,15 @@ func WithLogger(l *slog.Logger) Option {
 
 func (s *Service) logger() *slog.Logger { return logctx.Or(s.log) }
 
-// RevokeNode adds nodeID to the denylist, persists the revocation to the
-// registry (the authority), and tears down any live Tunnel stream. The registry
-// is now the source of truth: at startup the denylist is rehydrated from
-// registry.RevokedNodeIDs(), so a revoked Node stays revoked across a Relay
-// restart (ADR-0006). The denylist is a derived in-memory cache.
-//
-// node_id is the verified client-cert CN (ADR-0006) and is not a secret; it is
-// safe to log.
-//
-// MUST STAY LOCK-FREE: revokeChunk and RevokeNodeRecorded both call
-// this while already holding the Node's nodeLocks entry, and
-// enroll.Service's post-enrollment cleanup (handler.go:540, through
-// NodeDenylister) calls it with no lock held at all — it has no Principal and
-// nothing to serialise against. Adding a nodeLocks acquisition here would
-// self-deadlock the first two callers and is the one change to this method a
-// future author is most likely to reach for; don't.
-//
-// revokeAll is this method's chunked twin, used only by revokeChunk for the
-// token cascade: it keeps this method's three-phase order (denylist,
-// persist, teardown) but persists a whole chunk in one registry call instead
-// of one per Node. A future change to the order in one of these two methods
-// should check the other.
+// RevokeNode adds nodeID to the denylist, persists the revocation to the registry, and tears
+// down any live Tunnel stream. The registry is the authority and the denylist a derived cache,
+// rehydrated at startup, so a revoked Node stays revoked across a restart (ADR-0006). node_id is
+// the verified client-cert CN and safe to log.
+// It must stay lock-free: revokeChunk and RevokeNodeRecorded call it holding the Node's nodeLocks
+// entry, so taking that lock here would self-deadlock. revokeAll is its chunked twin; a change to
+// the denylist, persist, teardown order in one should be checked in the other.
 func (s *Service) RevokeNode(nodeID string) {
-	// Add to the denylist FIRST so the in-process barrier is instant even if the
+	// Add to the denylist first so the in-process barrier is instant even if the
 	// persist below fails — over-denying beats under-denying on this surface.
 	s.denylist.Add(nodeID)
 
@@ -308,67 +238,14 @@ func (s *Service) RevokeNode(nodeID string) {
 	s.logger().Info("node revoked", "node_id", nodeID)
 }
 
-// revokeAll is RevokeNode's chunked twin, called only by revokeChunk for the
-// token cascade. It keeps RevokeNode's per-Node relative order — denylist,
-// then persist, then teardown — for every id in the chunk, but persists the
-// whole chunk in ONE registry call instead of one per Node.
-//
-// THE PERSISTENCE TRADE, stated both ways: one transaction per chunk
-// instead of one autocommit UPDATE per Node. SetMaxOpenConns(1) serialises
-// statements, not transactions, so the autocommits this replaces already let
-// other store callers interleave between every pair of them; what they cost
-// was one commit per Node, and that total is what a large cascade made
-// everyone else queue behind. The chunk cuts that by the chunk factor and,
-// in exchange, holds the single connection for one chunk's transaction
-// rather than releasing it between every Node. Same trade as this cascade's
-// audit records.
-//
-// Phase (1) — denylist.Add for every id — runs regardless of what phase (2)
-// returns, and phase (2)'s error is logged and never returned: over-denying
-// beats under-denying, the same posture RevokeNode and revokeChunk state. A
-// caller that could refuse to revoke on a store failure would leave a Node
-// whose enrolling token is already dead holding a live Tunnel. Phase (3) —
-// the live-Tunnel teardown — runs for every id regardless of (2) too; it is
-// not conditional on persistence.
-//
-// WHY THE WHOLE CHUNK IS DENYLISTED BEFORE ANY STORE I/O rather than
-// interleaved per Node: it makes every Node's in-memory barrier land EARLIER
-// than it does today (today the 500th Node in a chunk waits behind 499
-// autocommits), and it is what lets phase (2) be one call.
-//
-// THE ONE DIRECTIONAL COST: the chunk's FIRST Node keeps an
-// already-authenticated, live Tunnel for up to one chunk transaction LONGER
-// than it does today — phase (3) does not run for it until the chunk's
-// store write returns, and neither dispatch nor Selector resolution filters
-// on the denylist or on RevokedAt, so during that window the Node can still
-// send and receive on that stream AND receive and execute a newly
-// dispatched Task. Bounded by one chunk's transaction; its denylist barrier
-// lands no later than today (phase (1) is first), so it cannot reconnect.
-// Net across a chunk this is still an improvement: Nodes 2..N disconnect
-// far earlier than they did under the per-Node loop, so only the chunk's
-// first Node is marginally worse off. Accepted.
-//
-// THE FALLBACK ON A BATCH FAILURE. SetRevokedAll is all-or-nothing
-// (registry.Repository.SetRevokedAll): one store fault partway through the
-// chunk — SQLITE_FULL, an IOERR, a BUSY or failed COMMIT — rolls back every
-// row in the chunk, not only the one that faulted. Because the in-memory
-// denylist is rehydrated from RevokedNodeIDs() at every start (ADR-0006), an unrecovered batch failure would leave up to
-// cascadeRecordChunk Nodes denylisted in memory only, and a restart would
-// let every one of them back in. Falling back to a per-Node
-// SetRevoked loop on error degrades exactly to that loop's behaviour instead
-// of losing the chunk: whichever ids the fallback still manages to persist
-// survive a restart, and the per-id log lines below (the same message and
-// key RevokeNode uses) make every id in the chunk recoverable by an operator
-// even where the fallback itself fails. One batch attempt only, no retry,
-// then the fallback loop, then stop.
-//
-// ids is handed to SetRevokedAll WITHOUT a defensive copy, unlike the record
-// call above it in revokeChunk: RevocationRecorder is a caller-supplied
-// closure from outside this package, whereas every Registry implementation
-// is in-repo and bound by the read-only-borrow contract documented on
-// registry.Repository.SetRevokedAll — a review contract, not one the
-// compiler can check, which is why the doubles in this package's tests copy
-// what they retain.
+// revokeAll is RevokeNode's chunked twin for the token cascade: it denylists every id, persists
+// the chunk in one registry transaction, then tears down every live Tunnel. A persist failure is
+// logged and never returned, and teardown runs regardless: over-denying beats under-denying.
+// SetRevokedAll is all-or-nothing, so on error it falls back to per-Node SetRevoked; otherwise a
+// restart, which rehydrates the denylist from the registry, would let the whole chunk back in.
+// Hazard: neither dispatch nor Selector resolution filters on the denylist, so until the chunk's
+// transaction returns, its live Tunnels can still receive and run a newly dispatched Task.
+// ids is not copied: Registry implementations are bound by SetRevokedAll's read-only borrow.
 func (s *Service) revokeAll(ids []string) {
 	for _, id := range ids {
 		s.denylist.Add(id)
@@ -404,40 +281,13 @@ func (s *Service) revokeAll(ids []string) {
 	}
 }
 
-// RevokeNodeRecorded is the operator-ordered single-Node revoke: it records
-// nodeID's revocation through record and then revokes it, holding the Node's
-// lock across both so a token cascade cannot write a second node_revoke
-// record for the same Node.
-//
-// record is REQUIRED, refused with ErrRecorderRequired before the Node's
-// lock is even acquired — the same posture RevokeToken takes, for the same
-// reason: a revoke that CAN run unattributed is the bug to close.
-//
-// WHY THIS MAY INVERT THE ORDINARY BEST-EFFORT AUDIT POSTURE: nothing has
-// happened yet at the moment record is called, and RevokeNode has no error
-// return to strand — so record is called BEFORE RevokeNode, and a record
-// failure returns the error and revokes nothing (FAIL CLOSED). This is
-// record-before-act ordering, held inside the Node's lock — the only place it
-// can be atomic against a concurrent cascade for the same Node.
-//
-// THE HONEST LIMIT: RevokeNode's DURABLE half can
-// still fail quietly. It adds to the in-process denylist first and
-// disconnects reliably, but reg.SetRevoked is best-effort and only logged
-// (see RevokeNode), so a persist failure leaves a permanent, attributed
-// node_revoke record beside a registry that did not record the revocation,
-// and a later restart — which rehydrates the denylist from the registry
-// — could let the Node reconnect. What this ordering guarantees is
-// narrower and still worth having: no revocation is ATTEMPTED without a
-// durable record of who ordered it and why.
-//
-// THE ONE SUPPRESSION AND ITS EXACT SCOPE: a second record is withheld only
-// when THIS PROCESS already recorded a cascade revocation for nodeID
-// (recordedSet, set by revokeChunk). A Node that is merely denylisted — by
-// enroll.Service's self-denylist, by a cascade chunk whose record failed, or
-// by denylist rehydration at startup — still gets a record here, because
-// this route is the backstop that supplies attribution none of those paths
-// can. See recordedSet's doc for why this is keyed on a written record and
-// never on denylist membership.
+// RevokeNodeRecorded is the operator-ordered single-Node revoke: it records nodeID's revocation
+// through record and then revokes it, holding the Node's lock across both so a token cascade
+// cannot write a second node_revoke record for the same Node. A nil record is refused with
+// ErrRecorderRequired, and a record failure revokes nothing (record before act, fail closed).
+// RevokeNode's persist is best-effort, so a record can exist beside an unpersisted revocation.
+// A second record is withheld only when this process already recorded a cascade revocation for
+// nodeID (recordedSet); a Node that is merely denylisted still gets one here.
 func (s *Service) RevokeNodeRecorded(ctx context.Context, nodeID string, record RevocationRecorder) error {
 	if record == nil {
 		return ErrRecorderRequired
@@ -454,10 +304,7 @@ func (s *Service) RevokeNodeRecorded(ctx context.Context, nodeID string, record 
 	if s.recorded.has(nodeID) {
 		s.logger().InfoContext(ctx, "node revocation already recorded by this relay; no second record written",
 			"node_id", nodeID)
-		// RevokeNode is idempotent and is called anyway: over-denying beats
-		// under-denying is this surface's own stated posture, and a repeat
-		// call here is exactly that — re-applying the denylist add and the
-		// live-Tunnel teardown, never re-attributing them.
+		// RevokeNode is idempotent and re-applied anyway: over-denying beats under-denying.
 		s.RevokeNode(nodeID)
 		return nil
 	}
@@ -469,44 +316,17 @@ func (s *Service) RevokeNodeRecorded(ctx context.Context, nodeID string, record 
 	return nil
 }
 
-// RevokeToken revokes the Enrollment Token (so it can no longer enroll new
-// Nodes) and cascade-revokes every Node whose provenance matches tokenID.
-//
-// Security rationale: re-enrollment assigns a NEW random node_id
-// (enroll.randomNodeID), so denylisting existing node_ids alone would not stop
-// a leaked token from minting a fresh, un-denylisted identity. Revoking the
-// token in the store closes that hole; both steps are required for a coherent
-// cascade.
-//
-// token_id is the public, non-secret half of the Enrollment Token credential —
-// safe to log (see enroll/token.go).
-//
-// record is REQUIRED: every cascaded Node's revocation must be
-// recorded through it, one call per chunk of at most cascadeRecordChunk
-// Nodes, from inside the pass loop below — see RevocationRecorder's doc for
-// why a callback rather than a sink field, and why it takes no context.
-//
-// SERIALISED PER TOKEN ID: RevokeToken takes tokenID's lock before
-// Step 1 and holds it for the whole cascade, every pass included. Three
-// consequences worth knowing: (a) the lock is taken BEFORE s.tokens.Revoke,
-// so a caller whose wait is cancelled has caused nothing at all — the token
-// and every Node it enrolled are untouched; (b) a second concurrent
-// RevokeToken call for the same tokenID waits for the first to finish and
-// then re-runs its own cascade, which is a no-op: enroll.Service.Revoke is
-// idempotent (token.go:326) and every Node is already denylisted, so the
-// pass loop's IsRevoked skip drops all of them and nothing is recorded
-// twice; (c) the lock is keyed on tokenID, so a cascade for a different
-// token is never delayed by this one.
-//
-// FAILS LOUDLY ON AN UNREADABLE REGISTRY: if any pass cannot read the whole
-// registry, the Nodes it did read are still revoked, and RevokeToken then
-// returns an *IncompleteCascade (wrapping ErrCascadeIncomplete) naming what
-// it could not see, instead of reporting success. The token itself stays
-// revoked (Step 1 already ran). See ErrCascadeIncomplete for what a retry
-// does and does not fix.
+// RevokeToken revokes the Enrollment Token and cascade-revokes every Node whose provenance names
+// tokenID (EN-19, EN-20). Both steps are needed: re-enrollment mints a fresh random node_id, so
+// denylisting existing Nodes alone would not stop a leaked token. token_id is not secret.
+// record is required and is called once per chunk of at most cascadeRecordChunk Nodes. The token
+// lock is held for the whole cascade and taken before anything is touched, so a cancelled wait
+// changes nothing; a concurrent call for the same token then re-runs as a no-op. If any pass
+// cannot read the whole registry, the Nodes it read are still revoked and RevokeToken returns
+// an *IncompleteCascade instead of success.
 func (s *Service) RevokeToken(ctx context.Context, tokenID string, record RevocationRecorder) error {
 	// A nil recorder is refused before the token store or the token lock is
-	// touched, so a nil recorder revokes NOTHING — see ErrRecorderRequired.
+	// touched, so a nil recorder revokes nothing — see ErrRecorderRequired.
 	if record == nil {
 		return ErrRecorderRequired
 	}
@@ -519,7 +339,7 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 	}
 	defer unlockToken()
 
-	// Step 1: Revoke the token FIRST — this is the barrier. After this returns,
+	// Step 1: Revoke the token first — this is the barrier. After this returns,
 	// any subsequent Enroll Validate call for tokenID returns ErrRevoked, so no
 	// new node_id can be minted under this token.
 	if err := s.tokens.Revoke(ctx, tokenID); err != nil {
@@ -533,17 +353,9 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 		}
 	}
 
-	// Step 2 + 3: Scan the registry, denylist + Disconnect every matching Node,
-	// then re-scan to catch Nodes whose Upsert landed AFTER the first snapshot.
-	//
-	// WHY re-scan: the enroll handler's Validate→Upsert sequence is not atomic.
-	// A daemon can pass Validate just before the token-revoke barrier above and
-	// then write its registry entry after our first List() snapshot. The re-scan
-	// catches those late arrivals. We always do the initial scan plus at least
-	// one re-scan; we break early once a pass adds no new nodes (the registry
-	// has settled), or stop at the cap. RevokeNode/denylist.Add is idempotent,
-	// so re-visiting an already-revoked Node (detected via IsRevoked) is a
-	// harmless no-op and avoids redundant Disconnect churn.
+	// Step 2 + 3: scan the registry, revoke every matching Node, then re-scan: Validate→Upsert in the
+	// enroll handler is not atomic, so a Node can register after the first snapshot. Passes stop
+	// once one adds no new Node, or at the cap.
 	const maxRescanPasses = 2 // initial scan + up to 2 re-scans = 3 passes total
 	var total, unrecorded int
 	for pass := 0; pass <= maxRescanPasses; pass++ {
@@ -552,7 +364,7 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 		pending := make(map[string]struct{}, cascadeRecordChunk)
 
 		// flush records and revokes the accumulated chunk, then resets both
-		// chunk and pending to FRESH values (never re-sliced to zero length),
+		// chunk and pending to fresh values (never re-sliced to zero length),
 		// so that this pass's next chunk gets its own backing array rather
 		// than one that might still be aliased by an earlier flush's local
 		// variables.
@@ -571,7 +383,7 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 		// A failed or partial read must never pass for a settled registry:
 		// otherwise a store error would revoke zero Nodes and report
 		// success, leaving every Node a leaked token enrolled still trusted.
-		// The Nodes that WERE read are still revoked below — over-denying
+		// The Nodes that were read are still revoked below — over-denying
 		// beats under-denying — and the cascade then stops and fails loudly
 		// after this pass rather than claiming completion.
 		nodes, listErr := s.reg.ListChecked()
@@ -581,18 +393,12 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 			}
 			if s.denylist.IsRevoked(n.NodeID) {
 				// Already handled in a prior pass; skip to avoid redundant Disconnect.
-				// This also means an already-revoked Node gets no second record,
-				// preserving the Console's causative-record rule (console/node.go):
-				// the record that already exists for it stays the one
-				// that answers "who did it".
+				// Already revoked in a prior pass; it gets no second record, so the existing record stays the
+				// causative one.
 				continue
 			}
 			if _, ok := pending[n.NodeID]; ok {
-				// Already queued in THIS pass's unflushed chunk. The old per-Node
-				// revoke relied on a duplicate List() entry hitting the IsRevoked
-				// skip above; inside an unflushed chunk it would not yet, and
-				// would get a second record against the causative-record rule.
-				// This guard restores that dedup explicitly.
+				// Already queued in this pass's unflushed chunk; skipping it keeps it to one record.
 				continue
 			}
 			chunk = append(chunk, n.NodeID)
@@ -625,35 +431,17 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 	return nil
 }
 
-// revokeChunk locks every id in ids, drops the ids something else already
-// revoked, records the survivors through record, marks them recorded, and
-// revokes them regardless of a record failure; it returns how many were
-// revoked and how many of those went unrecorded.
-//
-// LOCKING EVERY id IN THE CHUNK FIRST is what prevents a duplicate record: no
-// other revoke path — a concurrent RevokeNodeRecorded, or another cascade
-// pass, though a Node belongs to exactly one enrolling token so that second
-// case cannot actually contend — can observe one of these Nodes in the
-// window between this chunk's record committing and its revokeAll call
-// below, because reaching that Node at all requires this same lock.
+// revokeChunk locks every id in ids, drops the ids something else already revoked, records the
+// survivors through record, marks them recorded, and revokes them regardless of a record failure;
+// it returns how many were revoked and how many of those went unrecorded. Holding every id's lock
+// is what keeps a concurrent RevokeNodeRecorded from writing a duplicate record.
 func (s *Service) revokeChunk(ids []string, record RevocationRecorder, tokenID string) (revoked, unrecorded int) {
 	unlockNodes := s.nodeLocks.lockAll(ids)
 	defer unlockNodes()
 
-	// Re-check IsRevoked now that every id in ids is locked, dropping any id
-	// that was revoked by something else (e.g. a concurrent single-Node
-	// revoke) while it sat in this unflushed chunk. Without this, that Node
-	// would get a second node_revoke record here, against the
-	// causative-record rule the IsRevoked skip in RevokeToken's pass loop
-	// already enforces across passes. Evaluated under the locks acquired
-	// above, this is not a best-effort narrowing: it is the actual
-	// dedup for a single-Node revoke that reached and revoked this Node
-	// first, while it sat unflushed in this chunk. The predicate stays
-	// IsRevoked, deliberately not the recorded set below: the cascade's
-	// "skip what is already revoked" rule is deliberately not widened —
-	// keying it on the recorded set instead would make the cascade record
-	// Nodes it skips (a Node self-denylisted by enroll.Service with no
-	// record).
+	// Re-check under the locks: a concurrent single-Node revoke may have revoked an id while it sat
+	// unflushed, and it must not get a second record. The predicate is IsRevoked, not the recorded
+	// set, so a Node self-denylisted by enroll.Service with no record is still skipped.
 	live := ids[:0]
 	for _, id := range ids {
 		if !s.denylist.IsRevoked(id) {
@@ -665,48 +453,13 @@ func (s *Service) revokeChunk(ids []string, record RevocationRecorder, tokenID s
 		return 0, 0
 	}
 
-	// Record the chunk BEFORE revoking any Node in it, but — unlike
-	// RevokeNodeRecorded's record-before-act ordering — revoke EVERY Node in
-	// the chunk EITHER WAY, deliberately inverting that posture. That
-	// fail-closed order is licensed by two facts that do not hold here:
-	// nothing has happened yet, and RevokeNode has no error return to strand. Here the
-	// token is already revoked (RevokeToken's Step 1) and any earlier Node in
-	// this same cascade already is too; refusing to revoke a Node because its
-	// chunk's record failed would leave a Node whose enrolling token is
-	// already dead still holding a live Tunnel and a cert-authenticated
-	// Renew path — a permanent security hole traded for an audit gap,
-	// against this file's own stated direction (see the over-denying
-	// comment in RevokeNode). Aborting the loop entirely would be worse
-	// still: it would un-revoke nothing already done and under-revoke
-	// everything still to come. So: record the chunk, note the failure,
-	// revoke every Node in the chunk anyway, and report the shortfall to
-	// the caller afterward via ErrCascadeNotRecorded rather than papering
-	// over it.
-	//
-	// This leaves a crash window: a process crash between this chunk's
-	// commit and the end of the revokeAll call below can leave up to
-	// cascadeRecordChunk records for Nodes not yet revoked. That is the
-	// chosen failure direction — a record with no matching revoke is an
-	// audit-trail overstatement, never an unattributed revoke — widened by
-	// recording and revoking per chunk instead of per Node. Accepted; do not
-	// reorder.
-	//
-	// The revoke half below is one store transaction per chunk rather than
-	// len(ids) autocommits — see revokeAll's doc for that trade. So the
-	// window does not decay across the chunk as Nodes are revoked; it is a
-	// step function — the full chunk is exposed for the entire
-	// transaction, then zero the instant it commits; on a batch failure the
-	// fallback below closes the window per Node as each autocommit lands,
-	// not in one step.
-	//
-	// record is handed a defensive copy, never ids itself: ids is what the
-	// revoke loop below (and the error log above it) reads once record
-	// returns, and RevocationRecorder's contract only asks the recorder not
-	// to mutate or retain what it was given — it does not enforce that. A
-	// recorder that broke the contract and mutated or reordered ids in
-	// place could otherwise make the cascade revoke the wrong Nodes;
-	// copying first means a misbehaving recorder can corrupt only its own
-	// copy, and every Node in this chunk still gets revoked.
+	// Record the chunk before revoking it, but revoke every Node either way, unlike
+	// RevokeNodeRecorded: the token is already revoked, and refusing would leave Nodes holding a live
+	// Tunnel and a working renewal to save an audit record (threat-model R12). The shortfall is
+	// reported through ErrCascadeNotRecorded. A crash after the record commits can leave up to a
+	// chunk of records for unrevoked Nodes: an audit overstatement, never an unattributed revoke.
+	// record gets a copy of ids, so a recorder that breaks its borrow contract cannot change which
+	// Nodes are revoked.
 	recordIDs := append([]string(nil), ids...)
 	if err := record(recordIDs); err != nil {
 		for _, id := range ids {
@@ -715,13 +468,9 @@ func (s *Service) revokeChunk(ids []string, record RevocationRecorder, tokenID s
 		}
 		unrecorded = len(ids)
 	} else {
-		// Marked BEFORE the revoke loop, and only on a nil error: "recorded"
-		// must imply "about to be revoked under this same lock" so that a
-		// RevokeNodeRecorded call for one of these Nodes, blocked on its
-		// lock right now, sees the mark the instant it acquires it. On a
-		// non-nil error, do NOT mark: this chunk is then one of the
-		// record-free denylist paths recordedSet's doc names, and the
-		// operator route must still be able to supply its attribution.
+		// Marked before revoking, and only on success, so a RevokeNodeRecorded blocked on one of these
+		// locks sees the mark when it acquires it. An unrecorded chunk stays unmarked so the operator
+		// route can still supply attribution.
 		s.recorded.markAll(ids)
 	}
 	s.revokeAll(ids)

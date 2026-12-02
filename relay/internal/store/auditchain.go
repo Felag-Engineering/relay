@@ -146,14 +146,9 @@ type preparedAudit struct {
 }
 
 // prepareAudit encodes r for insertion and computes the Record the reader
-// will decode back from what is stored.
-//
-// The hash is over that read-back view, not over r, because the two differ:
-// JSON encoding replaces invalid UTF-8 in args and argv with U+FFFD (two keys
-// differing only in invalid bytes collapse into one), and an empty string is
-// stored as NULL and read back as "". Running the real encode and decode here,
-// not simulating them, is what keeps the writer's hash and the verifier's
-// equal.
+// will decode back. The hash is over that read-back view, not r: JSON encoding
+// replaces invalid UTF-8 with U+FFFD and "" is stored as NULL, so running the
+// real encode and decode keeps the writer's and verifier's hashes equal.
 func prepareAudit(r audit.Record) (preparedAudit, error) {
 	args, err := auditInsertArgs(r)
 	if err != nil {
@@ -211,14 +206,11 @@ func readChainHead(ctx context.Context, q interface {
 }
 
 // insertChained appends ps to the audit chain, each row at the next seq with
-// the hash of the one before. It is the ONLY function that may reference
-// insertAuditSQL; TestInsertAuditSQL_OnlyReferencedByInsertChained enforces it.
-//
-// q must be a write transaction (the store's DSN makes every transaction
-// BEGIN IMMEDIATE), so the head is read under the cross-process write lock and
-// two appenders cannot chain onto the same head. idx_audit_seq is the backstop.
-// It is the seam for a caller that needs the audit row committed in its own
-// transaction: pass that transaction.
+// the hash of the one before; it alone may reference insertAuditSQL
+// (TestInsertAuditSQL_OnlyReferencedByInsertChained). q must be a write
+// transaction (BEGIN IMMEDIATE), so the head is read under the write lock;
+// idx_audit_seq is the backstop. A caller passes its own transaction to commit
+// the audit row with its own write.
 func insertChained(ctx context.Context, q auditChainExecer, ps []preparedAudit) error {
 	head, err := readChainHead(ctx, q)
 	if err != nil {

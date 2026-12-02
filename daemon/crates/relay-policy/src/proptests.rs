@@ -178,7 +178,7 @@ proptest! {
     }
 
     // ---------------------------------------------------------------
-    // PB2 `op_deny_beats_allow` — mirrors policy.rs:705-790 exactly.
+    // PB2 `op_deny_beats_allow` — mirrors the engine's operation deny/allow passes exactly.
     // ---------------------------------------------------------------
     #[test]
     fn op_deny_beats_allow((denied, arg) in denied_and_arg()) {

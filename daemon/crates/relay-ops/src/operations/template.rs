@@ -1,79 +1,23 @@
-//! Template Operation engine — the tier-2 execution path (ADR-0001 tier 2,
-//! realized by ADR-0021).
+//! Template Operation engine — the Template tier of execution (ADR-0021,
+//! invariant 1; mechanism in `docs/specs/operations-and-templates.md`).
 //!
-//! A **Template Operation** is an operator-authored shell template with named,
-//! typed-validated **parameter slots**. The trusted author fixes the command
-//! structure; the caller supplies only parameter *values*. ADR-0021's central
-//! guarantee is that **substitution can never alter command structure**: a slot
-//! value can never add words, operators, redirections, or expansions — it fills
-//! exactly the lexical position the author wrote and nothing more.
+//! A Template Operation is an operator-authored shell template, fixed in a
+//! root-owned local file loaded by [`crate::templates`], with typed parameter
+//! slots. This is the one place the daemon builds a `/bin/sh -c` command; the
+//! shell is treated as hostile. Two layers keep a slot value from altering
+//! command structure:
 //!
-//! # Why this is a shell path (and not argv-only)
+//! 1. Typed validation ([`SlotType::validate`]) rejects shell metacharacters,
+//!    whitespace (ASCII and non-ASCII) and control bytes per slot type.
+//! 2. Positional parameters: each placeholder compiles to a quoted `"$N"` and the
+//!    values travel as arguments of the fixed script (`["/bin/sh", "-c", <script>,
+//!    "relay-template", v1, …]`), never part of the text the shell parses.
+//!    [`compile`] refuses a placeholder that is not a standalone word in an
+//!    unquoted, expanding context.
 //!
-//! ADR-0021 explicitly rejected an argv-only template tier: the vocabulary gap
-//! templates exist to close *is* shell composition (pipes, filters,
-//! redirection), and an argv-only template is just a Native Operation authored
-//! in TOML. The chosen posture is **hostile-shell**: the shell boundary is
-//! treated as adversarial, and the mitigation for the tier's residual risk
-//! (parameter injection, per ADR-0001) is **per-parameter typed validation +
-//! passing the values as data**, gated by a **red-team suite** (an acceptance
-//! criterion of the milestone, not a follow-up).
-//!
-//! This is the ONE place in the daemon that constructs a `/bin/sh -c` command
-//! from a template. Invariant 1 ("argv, never `/bin/sh`") governs *Native
-//! Operations* (tier 1); the template tier is tier 2, whose whole reason to
-//! exist is shell composition. The command *structure* is author-fixed (from a
-//! root-owned local file, ADR-0002 trust root — loaded by [`crate::templates`]);
-//! only the positional parameter values vary.
-//!
-//! # Two layers of defense
-//!
-//! 1. **Typed validation** ([`SlotType::validate`]): each value is checked
-//!    against its slot's declared type. `Identifier`, `Integer`, and `Enum`
-//!    reject every shell metacharacter, whitespace (ASCII and non-ASCII such as
-//!    NBSP), and control character outright. `Path` admits plain filenames only:
-//!    no whitespace and none of ``$ ` \ " ' ; | & < > ( ) { } [ ] * ? ! # ~ =``.
-//! 2. **Positional parameters** (ADR-0021, amended 2026-10-14; invariant 1): no
-//!    value is ever part of the text the shell parses. Each placeholder compiles
-//!    to a quoted reference (`"$1"`, `"$2"`, …) and the values travel as the
-//!    arguments of the fixed script: `["/bin/sh", "-c", <script>,
-//!    "relay-template", v1, …, vN]`. The script is the same for every call.
-//!
-//! # Command-structure integrity is proven at *compile* time
-//!
-//! [`compile`] lexes the template body once (`template_body`) and
-//! refuses any template where a placeholder is not a **standalone word in an
-//! unquoted, expanding context**. A standalone word replaced by one quoted
-//! parameter reference stays one word, so no value can change the token count
-//! or the operators around it.
-//!
-//! # Policy parity
-//!
-//! A compiled [`TemplateOp`] implements [`super::registry::ResolvedOp`], the
-//! same `name → (handler, arg-shape, risk class)` contract Native Operations
-//! resolve through. Its [`ResolvedOp::positional_args`] uses the
-//! identical named-args → positional mapping, so `policy.evaluate(name,
-//! positional)` governs a template **byte-for-byte** like a Native Operation:
-//! deny-by-default, deny-beats-allow, argument-level constraints. The Policy
-//! engine is name-agnostic; the template's name simply enters the same
-//! vocabulary. There is no second evaluator (ADR-0011).
-//!
-//! # Path slots
-//!
-//! Policy evaluates the requested vector. Before the command runs, each `path`
-//! slot's value is opened without blocking, refused unless it is a regular
-//! file, and replaced by the target its descriptor actually names, which Policy
-//! evaluates again at that slot's position (ADR-0018 layer 2). The command
-//! receives the resolved path and reopens it by name, so a directory on that
-//! path that someone can rewrite can still race a symlink in between: the
-//! spec's accepted residual, since a Template has no descriptor to read from.
-//!
-//! # Scope
-//!
-//! This module is the engine: definitions, compilation, typed
-//! validation, and rendering. Loading those definitions from
-//! root-owned local files, the template-set fingerprint, the `unsupported`
-//! per-Node outcome, and live discovery are [`crate::templates`].
+//! A [`TemplateOp`] passes the same Policy gate as a Native Operation (ADR-0011).
+//! Each `path` slot is re-checked as in ADR-0018 layer 2; the command reopens it
+//! by name, the spec's accepted symlink-race residual.
 
 use std::collections::HashSet;
 
@@ -142,16 +86,11 @@ impl From<RiskClassDef> for RiskClass {
 
 /// The declared type of a parameter slot — the typed-validation contract.
 ///
-/// `Identifier`, `Integer`, and `Enum` are *closed* accept-sets that exclude
-/// every shell metacharacter by construction. `Path` is the widest type
-/// (canonical absolute paths of plain filenames: letters of any script, digits
-/// and a few punctuation marks, no whitespace and no shell-significant
-/// character); it is the primary red-team target. Values are passed as
-/// positional parameters whatever the type.
+/// `Identifier`, `Integer` and `Enum` are closed accept-sets with no shell
+/// metacharacter; `Path` is the widest and the primary red-team target.
 ///
-/// No daemon-owned type admits a value that begins with `-` (ADR-0021 decision
-/// 8), so a slot value can never be read as an option. A new variant must keep
-/// that property or say why not.
+/// No type admits a value that begins with `-` (ADR-0021 decision 8), so a slot
+/// value is never read as an option. A new variant must keep that property.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type", content = "values")]
 pub enum SlotType {
@@ -360,7 +299,7 @@ impl TemplateOp {
     /// The positions of `path`-typed slots, in positional (Policy) order.
     ///
     /// Consumed by the dispatch gate to apply ADR-0018's
-    /// canonical-form precondition to a template's path arguments BEFORE Policy
+    /// canonical-form precondition to a template's path arguments before Policy
     /// evaluates them — so an exact-path `[[deny]]` on a template cannot be
     /// evaded by a non-canonical spelling like `/etc/../etc/shadow`, exactly as
     /// it cannot be for `file.read`. The layer-2 re-check of each slot's
@@ -401,15 +340,10 @@ impl TemplateOp {
 
     /// Validate the values and produce the argv to execute.
     ///
-    /// `positional[i]` is the value for `slots[i]`: the vector Policy evaluated
-    /// (see [`positional_args`]), with each `path` slot replaced by its
-    /// resolved, re-checked target. Each value is validated against its slot
-    /// type (fail closed on the first violation — no spawn) and then passed
-    /// untouched as a positional parameter. The result is
-    /// `["/bin/sh", "-c", <script>, "relay-template", v1, …, vN]`: the script is
-    /// fixed at compile time and `v1…vN` are byte-identical to `positional`.
-    ///
-    /// [`positional_args`]: TemplateOp::positional_args
+    /// `positional` is the vector Policy evaluated, with each `path` slot replaced
+    /// by its re-checked target. Each value is validated (fail closed, no spawn)
+    /// and passed byte-identical after the compile-time script:
+    /// `["/bin/sh", "-c", <script>, "relay-template", v1, …, vN]`.
     fn render(&self, positional: &[String]) -> Result<Vec<String>, TemplateError> {
         self.validate_values(positional)?;
 
@@ -448,12 +382,9 @@ impl TemplateOp {
     /// ADR-0018 layer 2 for `path` slots: opens each slot's value, refuses
     /// anything but a regular file, substitutes the target the descriptor
     /// names, and asks Policy again. Blocking work runs behind `gate`. `Err` is
-    /// the Task's final result, and nothing has been spawned.
-    ///
-    /// Substitution accumulates in slot order, so each re-check sees the slots
-    /// before it resolved and the ones after it as requested. The last one
-    /// evaluates exactly the vector the command receives; an earlier one can
-    /// only add a deny.
+    /// the Task's final result, and nothing has been spawned. Substitution
+    /// accumulates in slot order, so the last re-check evaluates exactly the
+    /// vector the command receives; an earlier one can only add a deny.
     async fn resolve_path_slots(
         &self,
         gate: BlockingGate,
@@ -650,7 +581,7 @@ async fn cancel_requested(cancel: &mut Option<oneshot::Receiver<()>>) {
 }
 
 // ---------------------------------------------------------------------------
-// Registry integration — a compiled template resolves through the SAME
+// Registry integration — a compiled template resolves through the same
 // name → (handler, arg-shape, risk class) contract as a Native Operation,
 // so Policy governs it identically and dispatch needs no
 // per-name arm (the structural test in dispatch.rs proves zero dispatch edits).
@@ -683,22 +614,16 @@ impl ResolvedOp for TemplateOp {
 }
 
 // ---------------------------------------------------------------------------
-// Compilation — parse + validate the body ONCE (structure integrity proven here)
+// Compilation — parse + validate the body once (structure integrity proven here)
 // ---------------------------------------------------------------------------
 
 /// Compile a [`TemplateDef`] into a runnable [`TemplateOp`], or fail closed.
 ///
-/// Every check that could let a value alter command structure is enforced
-/// here, at load time, so rendering is a pure validate-and-pass step:
-/// - the name and every slot name are well-formed and unique;
-/// - the body is non-empty and bounded;
-/// - the body's quoting is balanced;
-/// - every `{{slot}}` is a **standalone, whitespace-delimited word in an
-///   unquoted context** and resolves to a declared slot;
-/// - no placeholder stands where its value would be executed (`template_code`);
-/// - once placeholders are replaced, no `{{` remains in the script: a body
-///   holds `{{` only as a placeholder (EX-19);
-/// - every declared slot is referenced.
+/// Every check that could let a value alter command structure runs here, at load
+/// time: well-formed unique names, a bounded body with balanced quoting, every
+/// `{{slot}}` a declared standalone word in an unquoted context and never where its
+/// value would be executed (`template_code`), no `{{` left after replacement
+/// (EX-19), and every slot referenced.
 pub fn compile(def: &TemplateDef) -> Result<TemplateOp, TemplateError> {
     // --- name ---
     if !is_valid_template_name(&def.name) {
@@ -2209,7 +2134,7 @@ values = ["ActiveState", "LoadState"]
 //
 // Regression seeds are tracked, not ignored: commit
 // `daemon/proptest-regressions/` files with the fix; the full rule is in
-// `policy.rs`'s `mod proptests` header.
+// the header of `daemon/crates/relay-policy/src/proptests.rs`.
 
 #[cfg(test)]
 mod proptests {

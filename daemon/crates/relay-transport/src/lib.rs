@@ -7,8 +7,7 @@
 //! this crate inherits the workspace's exec ban but not the filesystem-write ban
 //! (`tests/policy_never_opened_for_write.rs` allowlists that one file).
 
-// Crate-private aliases so the `crate::x::...` paths in the moved files resolve
-// unchanged.
+// Crate-private aliases for the sibling crates this one uses.
 pub(crate) use relay_log as log_field;
 pub(crate) use relay_proto as gen;
 #[cfg(test)]

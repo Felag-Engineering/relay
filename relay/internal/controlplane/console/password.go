@@ -1,21 +1,11 @@
 package console
 
-// password.go is the "your account" surface: a signed-in human changes only
-// their own password (ADR-0045 decisions 5 to 9). The same form is the forced
-// change of a session opened with a temporary password.
-//
-// # What this file decides: nothing
-//
-// The proof of the current password, its throttle, its audit rows, the length
-// bounds, the confirmation and "must differ" rules and the ending of the
-// Account's other sessions are consoleauth's (Authenticator.ChangePassword),
-// which takes the session's own identifier and no target Account. This file
-// renders its answers (invariant 10). Which paths a restricted session reaches
-// is declared here by PasswordChangeOnly and enforced once, at the
-// authentication boundary.
-//
-// No response here echoes a password: every refusal re-renders the form with
-// the three password fields empty.
+// password.go is the "your account" surface: a signed-in human changes only their own
+// password (ADR-0045 decisions 5 to 9), and the same form is the forced change of a
+// session opened with a temporary password. It decides nothing: the proof, throttle,
+// audit rows, length and confirmation rules, and ending other sessions are consoleauth's
+// (Authenticator.ChangePassword), which takes no target Account (invariant 10). No
+// response here echoes a password.
 
 import (
 	"errors"
@@ -40,16 +30,10 @@ const (
 // PasswordChangeOnly reports whether r targets what a session opened with a
 // temporary password may reach: the change-password form and sign-out, and
 // nothing else (ADR-0045 decision 5). Its extent is asserted exactly in a test.
-//
-// It fails closed and decides on exactly what the router dispatches. The
-// router matches the escaped path and unescapes each segment after splitting
-// it, so a decoded or cleaned path can name an allowed route while the router
-// runs another (an encoded slash plus dot-segments). A request is therefore
-// allowed only when its path carries no percent-encoding the standard library
-// would not itself emit (RawPath empty) and is, byte for byte, one of the
-// three paths or a cleaned path under the static assets the change page loads.
-// Anything else, including an uncleaned path the router would
-// only redirect, is answered by the required-change handler.
+// It fails closed on exactly what the router dispatches: no non-canonical
+// percent-encoding (RawPath empty), and byte for byte one of the three paths or
+// a cleaned path under the static assets. Anything else, an uncleaned path the
+// router would only redirect included, goes to the required-change handler.
 func PasswordChangeOnly(r *http.Request) bool {
 	if r.URL.RawPath != "" {
 		return false

@@ -27,11 +27,8 @@ type Execution struct {
 	cap  CapChecker
 	disp dispatcher
 
-	// jobEvents is the event seam's Job-grained publisher
-	// (JobEventSink, seams.go) — the same "purely observational" contract as
-	// metrics. propagated onto the real Job engine (jobEngine.events) by
-	// newExecution, because both Execution.CancelJob and jobEngine.run need
-	// the same sink.
+	// jobEvents is the Job-grained event publisher (JobEventSink), purely
+	// observational, and shared with the real Job engine.
 	jobEvents JobEventSink
 
 	// idem persists dispatch idempotency keys (start.go). Nil means a call
@@ -55,44 +52,14 @@ type Execution struct {
 	reattachPersistWait time.Duration
 }
 
-// NewExecution returns the dispatch pipeline over control, read and approvals,
-// with the real Job engine built here from jr, tr, conduit and settings
-// (fans a resolved Selector to one persisted Task per matched Node, fails
-// offline Nodes fast, ADR-0004, and dispatches the rest through conduit
-// concurrently, at most DispatchConcurrency at a time, read per Job). The
-// Freeze, the role floor and the audit trail come from control; Selector resolution and the read
-// lane come from read; the approval callout comes from approvals. All three
-// must share one Recorder so the layer has a single audit trail.
-//
-// Required: control, read, approvals, capc (the blast-radius cap, ADR-0004),
-// jr, tr, conduit, and settings (the OperatorSettingsSource, whose dispatch
-// concurrency must be at least 1 at construction; it bounds reach and no
-// request reaches it, invariant 11). A nil one is a composition-root wiring
-// bug, not a recoverable runtime condition, so NewExecution panics. The read
-// lane and capc, when it is a BlastCap, must hold this same source, so a
-// reload cannot split the layer.
-//
-// Safe absences: a nil idem means a call carrying an idempotency key is
-// refused (ErrIdempotencyUnavailable), never run unkeyed; a nil newID means
-// the production Job-ID generator; a nil jobEvents means the no-op sink,
-// which is purely observational and never security-relevant.
-//
-// There is deliberately no exported dispatcher seam: dispatcher is unexported
-// (see dispatch.go), so only files inside this package can supply one.
-//
-// Contract enforced here: a real dispatcher is always wired here, so
-// NewExecution always requires a real Authorizer, CapChecker, AuditSink and
-// FreezeStore — the first, third and fourth through NewControl and
-// NewRecorder, and the second through NewBlastCap — rather than silently
-// letting the engine ride an allow-all/no-op seam, and panics otherwise. A
-// real dispatcher paired with an allow-all Authorizer, a no-op CapChecker, or
-// a no-op AuditSink is a fail-open: every Node would match, every Action
-// would be permitted, and nothing would be recorded. A real dispatcher paired
-// with a noopFreezeStore is the same class of bug: an un-stoppable executor,
-// since "never frozen" means the emergency stop (ADR-0013) can never actually
-// halt it. The AuditSink must also implement IntentRecorder: the Job's
-// Tasks are persisted through it, in one transaction with its
-// dispatch-intent record. See dispatcher's doc comment in dispatch.go.
+// NewExecution returns the dispatch pipeline over control, read and approvals, with the real
+// Job engine built from jr, tr, conduit and settings. All three services share one Recorder,
+// and the read lane and a BlastCap share settings, so the layer has one audit trail and a
+// reload cannot split it. control, read, approvals, capc, jr, tr, conduit and settings
+// (dispatch concurrency at least 1) are required, and a real Authorizer, CapChecker,
+// AuditSink (an IntentRecorder) and FreezeStore with them: a real dispatcher on an allow-all
+// or no-op seam fails open or cannot be frozen, so it panics (checkRealDispatch). A nil idem
+// refuses keyed calls, never runs them unkeyed; nil newID and jobEvents take the defaults.
 func NewExecution(control *Control, read *ReadLane, approvals *Approvals, capc CapChecker, idem jobs.IdempotencyRepository, jr jobs.JobRepository, tr jobs.TaskRepository, conduit Conduit, settings OperatorSettingsSource, newID func() (string, error), jobEvents JobEventSink) *Execution {
 	if control == nil {
 		panic("capability: NewExecution: control must not be nil")
@@ -151,15 +118,11 @@ func newExecution(control *Control, read *ReadLane, approvals *Approvals, capc C
 		claims:              make(map[string]*keyClaim),
 		reattachPersistWait: defaultReattachPersistWait,
 	}
-	// Propagate the Job-event sink onto the real Job engine, if one is
-	// wired, because both Execution.CancelJob (below) and jobEngine.run
-	// (execution.go) need the same sink.
+	// The real Job engine shares the Execution's event sink and logger, and records dispatch
+	// intent through the same AuditSink that records the Job's outcome.
 	if e, ok := x.disp.(*jobEngine); ok {
 		e.events = x.jobEvents
 		e.log = control.rec.log
-		// Likewise the dispatch-intent recorder: the AuditSink that
-		// records the Job's outcome is the one that can record its intent in
-		// the Tasks' transaction.
 		if e.intents == nil {
 			if r, ok := control.rec.audit.(IntentRecorder); ok {
 				e.intents = r
@@ -205,43 +168,16 @@ func (s *Execution) refuseControl(ctx context.Context, p Principal, refusalErr e
 
 func (s *Execution) logger() *slog.Logger { return s.recorder().logger() }
 
-// clock is the approval clock, which also stamps idempotency claims (start.go,
-// prepareDispatch) — one clock, as before.
+// clock is the approval clock, which also stamps idempotency claims: one clock.
 func (s *Execution) clock() time.Time { return s.approvals.clock() }
 
-// Run is the pipeline every surface must call to act on Nodes: check the
-// Freeze, refuse an empty Selector, resolve the Selector, resolve a Template
-// Operation's class and fan-out (ADR-0042, computing only), authorize the
-// Principal, refuse a Selector that matched no Nodes, refuse a malformed call
-// (callshape.go) or an unknown or malformed Template call, check the
-// blast-radius cap, consult the approval gate, dispatch, then audit — in that
-// order. The Freeze gate, the empty-Selector refusal, authorize, the
-// no-Nodes-matched check, the malformed-call and Template refusals and the cap
-// check each short-circuit the remaining stages on error
-// (no dispatch — nothing was executed), but each refusal is itself audited
-// (recordRefusal) — refusals are the most interesting audit events. Once
-// dispatch is attempted, the audit record is always written, even if the
-// dispatcher itself returns an error: a dispatcher may execute some Nodes
-// before failing on others, and a partially-executed dispatch must never go
-// unaudited. In that case Run returns the dispatch error (joined with any
-// audit-write error via errors.Join) alongside the partial results. Principal
-// is threaded through to the AuditSink so every recorded entry attributes who
-// asked.
-//
-// The Freeze check (ADR-0013) is the OUTERMOST gate, run before Selector
-// resolution and before authz: a frozen Relay refuses all new dispatch,
-// every risk class, regardless of who asks or how many Nodes would have
-// matched — there is no reason to spend registry-resolution work whose
-// result the refusal path would only discard. A Frozen read error fails
-// closed (refuses dispatch); a guardrail must never fail open, even at the
-// cost of availability during a store blip.
-//
-// Deliberate info-disclosure trade-off: because the Freeze gate runs before
-// authz, a caller who is not authorized for act/sel still learns "the Relay
-// is frozen" before being told "denied". This is acceptable because every
-// caller reaching Run is already mTLS-authenticated (ADR-0005/0006) — there
-// is no anonymous caller to leak the Freeze state to — and no real
-// per-Principal Authorizer exists this milestone anyway.
+// Run is the pipeline every surface must call to act on Nodes, in the order EX-3 fixes:
+// Freeze, empty Selector, resolution, authorization, no Nodes matched, call shape and
+// Template refusals, blast cap, approval gate, dispatch, audit. Each refusal short-circuits
+// and is itself audited. Once dispatch is attempted the audit record is always written, so a
+// partly executed dispatch is never unaudited; Run then returns the partial results with the
+// joined errors. The Freeze is the outermost gate and a read error fails closed; what that
+// order discloses is accepted in docs/specs/freeze.md.
 func (s *Execution) Run(ctx context.Context, p Principal, sel Selector, act jobs.Action) ([]NodeResult, error) {
 	pr, err := s.prepareDispatch(ctx, p, sel, act, "")
 	if err != nil {
@@ -297,38 +233,29 @@ func (s *Execution) prepareDispatch(ctx context.Context, p Principal, sel Select
 		return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalFrozen, &FrozenError{})
 	}
 
-	// After the Freeze, which is the outermost gate (ADR-0013), and before
-	// anything resolves, authorizes, claims an idempotency key, counts the cap
-	// or parks, so a refusal here leaves nothing behind and reveals nothing
-	// about the fleet.
+	// Before anything resolves, authorizes, claims a key, counts the cap or parks, so this
+	// refusal leaves nothing behind and reveals nothing about the fleet.
 	if sel.Empty() {
 		return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalMalformed, &EmptySelectorError{})
 	}
 
 	matched := sel.Resolve(s.read.reg, s.read.stateEval())
 
-	// Every Action's class is fixed here (invariant 13): a Native Operation's
-	// from opvocab, Raw Exec's as mutate, and a Template Operation's — with its
-	// fan-out — over the matched Nodes' own reports (ADR-0042, template.go).
-	// resolveAction only COMPUTES: its refusals, the call-shape one included
-	// and an Action that arrived with a class preset, are acted on below, after
-	// authorization, so a
-	// caller who may not ask learns nothing about which Nodes carry which
-	// Templates.
+	// Every Action's class is fixed here (invariant 13; ADR-0042 for a Template's class and
+	// fan-out). resolveAction only computes: its refusals are acted on after authorization,
+	// so a caller who may not ask learns nothing about which Nodes carry which Templates.
 	ra := s.resolveAction(act, matched)
 	act = ra.act
 	nodes := ra.nodes
 
-	// withoutAssertions: an authorization decision must not be able to read
-	// anything the caller asserted (see assertions.go).
+	// An authorization decision never reads what the caller asserted.
 	if err := s.control.authz.Authorize(withoutAssertions(ctx), p, act, sel); err != nil {
 		return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalUnauthorized, err)
 	}
 
-	// An idempotency key is handled after Freeze and authorization, so a
-	// caller who may not dispatch learns nothing about keys, and before the
-	// zero-match, cap and approval stages, so a re-issue is neither refused
-	// because the fleet changed since the original call.
+	// An idempotency key is handled after authorization, so a caller who may not dispatch
+	// learns nothing about keys, and before the zero-match, cap and approval stages, so a
+	// re-issue is not refused because the fleet changed since the original call.
 	digest := ""
 	if key != "" {
 		if err := validateIdempotencyKey(key); err != nil {
@@ -347,28 +274,15 @@ func (s *Execution) prepareDispatch(ctx context.Context, p Principal, sel Select
 		}
 	}
 
-	// A Selector that resolved to zero Nodes is refused HERE — after
-	// authorization, before the blast cap, the approval gate and the
-	// dispatcher — so:
-	//   (a) no Job ID is minted, CreateJob is never called, and no zero-Node
-	//       request is parked: there is no Node to show an approver and
-	//       nothing for a dispatcher to run.
-	//   (b) it deliberately comes AFTER authorization: a caller who may not
-	//       ask gets the same "unauthorized" refusal whatever the fleet
-	//       holds, and learns nothing about whether any Selector matches
-	//       (AGENTS.md section 9: prefer the more restrictive option).
-	//   (c) it is audited as a refusal (recordRefusal), not as a job-level
-	//       dispatch row.
-	//   (d) Execution.Plan reports the same condition as NoNodesMatched rather
-	//       than refusing it — ADR-0011: "A Plan never hard-fails on
-	//       guardrails — it reports."
+	// Zero matched Nodes is refused after authorization, so an unauthorized caller learns
+	// nothing about whether any Selector matches, and before the cap and approval gate, so no
+	// Job is minted and no zero-Node request is parked. Plan reports it instead (ADR-0011).
 	if len(matched) == 0 {
 		return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalNoNodesMatched, &NoNodesMatchedError{Selector: sel.String()})
 	}
 
-	// The EX-61 stage. A call-shape refusal needs no Node, but on a real
-	// dispatch it is acted on here, after no_nodes_matched (EX-3) and before the
-	// Node-dependent Template refusals.
+	// A call-shape refusal needs no Node, but is acted on here, after no_nodes_matched and
+	// before the Node-dependent Template refusals (EX-3, EX-61).
 	if ra.callRefusal != nil {
 		return prep{}, s.recordRefusal(ctx, p, sel, act, ra.callRefusalKind, ra.callRefusal)
 	}
@@ -386,33 +300,21 @@ func (s *Execution) prepareDispatch(ctx context.Context, p Principal, sel Select
 		return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalBlastCap, err)
 	}
 
-	// The approval gate (ADR-0027) sits HERE — after Selector resolution,
-	// authz, and the blast cap, and before any Task exists.
-	//
-	// After, because the approver must be shown the resolved fan-out: an
-	// approval that did not know how many Nodes it covered would be the
-	// approval-view fidelity gap by construction. Before the dispatcher,
-	// because parking must leave no Job and no Pending Tasks behind — rows a
-	// restart reconciler could mistake for interrupted work.
-	//
-	// A park is not a refusal, so it does not go through recordRefusal: nothing
-	// was denied and nothing ran. It is audited as its own kind.
+	// The approval gate (ADR-0027) runs after the cap, so the approver sees the resolved
+	// fan-out, and before any Task exists, so a park leaves nothing a restart could mistake
+	// for interrupted work. A park is not a refusal; it is audited as its own kind.
 	ap, err := s.approvals.checkApproval(ctx, p, sel, act, nodeIDs(nodes))
 	if err != nil {
 		return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalInternal, err)
 	}
-	// The Request checkApproval found had ALREADY released a Job (AP-77): a
-	// sequential re-drive of an already-answered approval. Re-attach and
-	// dispatch nothing — see Execution.reattach.
+	// The Request already released a Job (AP-77): re-attach and dispatch nothing.
 	if ap.reattachJobID != "" {
 		return s.approvalReattach(ctx, p, sel, nodes, ap.requestID, ap.reattachJobID)
 	}
 	if ap.parked != nil {
 		s.recorder().metrics.IncRefusal(RefusalPendingApproval)
-		// approval_requested means A REQUEST WAS CREATED. A re-drive
-		// that bounced off an already-pending Request — which is how a caller
-		// polls while waiting — is recorded under its own kind, so the trail's
-		// count of asks stays truthful while the polling stays visible.
+		// approval_requested means a Request was created; a re-drive that observed a pending
+		// one is its own kind, so the count of asks stays truthful and polling stays visible.
 		kind := AuditKindApprovalRequested
 		if ap.created == nil {
 			kind = AuditKindApprovalPendingObserved
@@ -423,21 +325,12 @@ func (s *Execution) prepareDispatch(ctx context.Context, p Principal, sel Select
 			Asserted: AssertionsFromContext(ctx),
 		}
 		if auditErr := s.recorder().audit.Record(ctx, entry); auditErr != nil {
-			// An unaudited park is a dispatch nobody can account for. Surface
-			// the write failure alongside the park rather than swallowing it.
-			//
-			// Askable is cleared here too: a surface must never render a
-			// question about a park that was never durably audited — and,
-			// below, never notified either, since NotifyParked is skipped on
-			// this same error path.
+			// An unaudited park is surfaced with the write failure, never swallowed, and is
+			// neither askable nor notified.
 			ap.parked.Askable = false
 			return prep{}, errors.Join(ap.parked, fmt.Errorf("capability: record audit entry: %w", auditErr))
 		}
-		// Notify only on a park this call CREATED, and only after it is durably
-		// recorded and audited: a notification about a request that failed to
-		// persist would page a human towards nothing. Re-driving a dispatch that
-		// is already waiting deliberately does not re-notify — see
-		// approvalDecision.created.
+		// Notify only on a park this call created, and only once durably recorded and audited.
 		if ap.created != nil {
 			s.approvals.notifyParked(ctx, *ap.created)
 		}
@@ -449,20 +342,10 @@ func (s *Execution) prepareDispatch(ctx context.Context, p Principal, sel Select
 	d.nodeClass = ra.nodeClass
 	d.approvalID = ap.requestID
 
-	// An approval's release is CLAIMED before dispatch, not bound after it
-	// (AP-77). The join between the approval and the Job it
-	// releases is made by this claim, before any Job or Task exists — so a
-	// client timeout, a dropped connection, or a cancelled request after
-	// dispatch starts can never leave the Job unbound: there is nothing
-	// left to lose, because the bind already committed.
-	//
-	// A keyed dispatch reserves its Job ID the same way and claims the
-	// key against it BEFORE the approval's BindJob, so neither join can be lost
-	// to a dropped stream.
-	//
-	// The compensating writes below (Release, Rebind) run on a detached,
-	// bounded context: a dropped stream cancels ctx, and a key left bound for
-	// 24h to a Job that never existed is avoidable.
+	// An approval's release is claimed before dispatch, not bound after it (AP-77), so a
+	// dropped caller can never leave the Job unbound. A keyed dispatch claims its key against
+	// the same reserved Job ID before BindJob. The compensating writes (Release, Rebind) run
+	// on a detached, bounded context so a dropped stream cannot leave a key bound to nothing.
 	reserved := false
 	var claim *keyClaim
 	bindApproval := ap.requestID != ""
@@ -504,11 +387,8 @@ func (s *Execution) prepareDispatch(ctx context.Context, p Principal, sel Select
 				}
 				return s.approvalReattach(ctx, p, sel, nodes, ap.requestID, claimed.JobID)
 			default:
-				// ErrNotReleasable (the deadline passed between read and claim),
-				// ErrNotFound, a store failure, or — defensively — ErrAlreadyReleased
-				// with no JobID to re-attach to (the store's belt-and-braces
-				// backstop should never produce this, but a re-attach to nothing
-				// must never be attempted). Fail closed: nothing is dispatched, and
+				// ErrNotReleasable, ErrNotFound, a store failure, or ErrAlreadyReleased with no
+				// JobID (never re-attach to nothing). Fail closed: nothing is dispatched, and
 				// the next re-drive re-evaluates from scratch.
 				s.releaseClaim(ctx, claim)
 				return prep{}, s.recordRefusal(ctx, p, sel, act, RefusalInternal, fmt.Errorf("capability: claim approval release: %w", err))
@@ -530,30 +410,16 @@ func (s *Execution) approvalReattach(ctx context.Context, p Principal, sel Selec
 	return prep{reattach: &reattachment{jobID: jobID, results: results}}, nil
 }
 
-// reattach re-attaches a dispatch to a Job an approval already released
-// (AP-77), recording an audited read instead of dispatching anything.
-//
-// It is reached two ways: checkApproval found a Satisfied, Released Request
-// (a sequential re-drive), or Execution.Run lost the release claim to a
-// concurrent winner (BindJob's ErrAlreadyReleased). Either way nothing may be
-// dispatched — the plan hash matched, so nodes are exactly the approved
-// Nodes, and their outcomes live on the Job identified by jobID, which every
-// adapter already re-reads (renderJob).
-//
-// The read is recorded BEFORE anything is returned, and fails closed
-// (ErrReadUnaudited): an unaudited re-attach must not hand out a Job
-// (ADR-0025), the same precedent AP-67's adapter-level re-attach set. The
-// join from this read to the approval is approval_requests.job_id = jobID.
+// reattach re-attaches a dispatch to a Job an approval already released (AP-77), from a
+// sequential re-drive or a lost release claim, and dispatches nothing. The read is recorded
+// before anything is returned and fails closed (ErrReadUnaudited): an unaudited re-attach
+// never hands out a Job (ADR-0025, AP-67).
 func (s *Execution) reattach(ctx context.Context, p Principal, sel Selector, nodes []registry.Node, requestID, jobID string) ([]NodeResult, error) {
 	if err := s.read.recordQueryRead(ctx, p, toolApprovalReattach, sel.String(), "", jobID); err != nil {
 		return nil, fmt.Errorf("capability: re-attach to approval %s's released job: %w", requestID, err)
 	}
-	// One NodeResult per resolved Node, carrying the bound JobID: these are
-	// exactly the approved Nodes, and outcomes/output are read from the Job
-	// by the caller, as every surface already does via renderJob. This call
-	// ran nothing, so it reports no outcome of its own — Outcome stays
-	// OutcomeUnspecified rather than fabricating a result this call never
-	// produced.
+	// One NodeResult per approved Node, carrying the bound JobID; outcomes are read from the
+	// Job. This call ran nothing, so Outcome stays OutcomeUnspecified.
 	out := make([]NodeResult, 0, len(nodes))
 	for _, n := range nodes {
 		out = append(out, NodeResult{NodeID: n.NodeID, JobID: jobID, Outcome: jobs.OutcomeUnspecified})
@@ -569,30 +435,9 @@ func (s *Execution) reattach(ctx context.Context, p Principal, sel Selector, nod
 func (s *Execution) account(ctx context.Context, p Principal, sel Selector, pr prep, res dispatchResult, dispatchErr error, alwaysLog bool) ([]NodeResult, error) {
 	act, ap, reserved := pr.act, pr.ap, pr.reserved
 
-	// acctCtx is the context every post-dispatch accounting write below uses.
-	// On the RESERVED path (reserved == true), the release claim above already
-	// committed before s.disp.run was ever called (AP-77) — exactly the
-	// condition jobEngine.run itself now detaches its own persist-then-dispatch
-	// pipeline for (execution.go's runCtx) — so a client timeout/drop/cancel
-	// landing during or right after dispatch must not be allowed to strand the
-	// accounting for a Job that has already run: the KindDispatch
-	// audit record below is the last write this call still owes an approval
-	// that already released real work, and dropping it would leave that Job
-	// with no durable trail. Detached
-	// (context.WithoutCancel) for the same reason as runCtx, and additionally
-	// BOUNDED (context.WithTimeout) because, unlike runCtx, this ctx is never
-	// implicitly bounded by anything downstream — no daemon-side wall clock
-	// backs a local store write — so an unbounded detach here would trade "can
-	// be abandoned by the caller" for "can hang the calling goroutine forever
-	// on a wedged store". AssertionsFromContext reads through acctCtx rather
-	// than ctx directly below: context.WithoutCancel/WithTimeout both preserve
-	// Value() lookups, so the caller's asserted attribution (Assertions,
-	// assertions.go) is unaffected either way.
-	//
-	// Non-reserved dispatches (no approval involved at all) keep using ctx
-	// unchanged: no Job was claimed ahead of them, so a cancel here can only
-	// ever abandon work that either never started or belongs to no prior
-	// commitment.
+	// On the reserved path the Job may already have run, so a dropped caller must not strand
+	// its audit record: accounting runs detached, and bounded so a wedged store cannot hang
+	// the goroutine. A non-reserved dispatch keeps ctx; nothing was claimed ahead of it.
 	acctCtx := ctx
 	if reserved {
 		var cancelAcct context.CancelFunc
@@ -604,40 +449,17 @@ func (s *Execution) account(ctx context.Context, p Principal, sel Selector, pr p
 		s.recorder().metrics.IncDispatch(r.Outcome)
 	}
 
-	// The AuditSink is recorded unconditionally, even when the dispatcher
-	// errors: dispatch.run may execute some Nodes before failing on others,
-	// and a partially-executed dispatch must never be
-	// unaudited. results-so-far are recorded whether or not dispatchErr is
-	// nil.
-	//
-	// Residual risk (execution.md, Accepted residual risk): Args/
-	// RawExecArgv below are copied verbatim from act, so a secret passed in
-	// an Operation's arguments lands in the audit trail as-is.
+	// Recorded even when the dispatcher errors, so a partly executed dispatch is never
+	// unaudited. Arguments and argv are copied verbatim, so a secret passed in them lands in
+	// the trail (execution.md, Accepted residual risk).
 	entry := AuditEntry{Kind: AuditKindDispatch, Principal: p, Selector: sel, Action: act, JobID: res.jobID, Results: res.results, ApprovalID: ap.requestID, Asserted: AssertionsFromContext(acctCtx)}
 	auditErr := s.recorder().audit.Record(acctCtx, entry)
 	if auditErr != nil {
-		// The dispatch itself already happened; a failed audit write must
-		// not silently vanish, so it is surfaced as an error alongside the
-		// (still valid) results rather than swallowed.
+		// The dispatch already happened, so the failure is returned with the valid results.
 		auditErr = fmt.Errorf("capability: record audit entry: %w", auditErr)
 		if reserved || alwaysLog {
-			// On the reserved path specifically, the caller this error is
-			// about to be returned to may already be gone (the same client
-			// drop acctCtx above was detached to survive) — an approved
-			// dispatch would then have run with an incomplete or missing
-			// dispatch audit record and nobody watching the return value to
-			// notice. "Incomplete", not just "missing": a timeout partway
-			// through a per-Node audit append (a dispatch may partially
-			// execute and still be audited) can leave a
-			// partial record rather than none at all. Put it somewhere an
-			// operator IS watching: the structured log, exactly like
-			// authorizeMachineCancel's job-requester-lookup failure above.
-			// Logged on acctCtx, not ctx: acctCtx is what is live at this
-			// point, and log/slog reads it only for its attached values
-			// (unaffected by WithoutCancel/WithTimeout), never for its own
-			// cancellation. result_count, not the results themselves: the
-			// results carry argv (the residual risk above), which never
-			// belongs in a log line.
+			// The caller may be gone, so an incomplete or missing record also goes to the
+			// log. result_count only: results carry argv, which never belongs in a log line.
 			s.logger().ErrorContext(acctCtx, "capability: reserved-path dispatch audit write failed; an approved dispatch has an incomplete or missing audit record",
 				"job_id", res.jobID, "approval_id", ap.requestID, "result_count", len(res.results), "error", auditErr)
 		}
@@ -669,80 +491,25 @@ func (s *Execution) account(ctx context.Context, p Principal, sel Selector, pr p
 	return res.results, nil
 }
 
-// reservedPostDispatchAccountingTimeout bounds the detached context Run uses
-// for post-dispatch accounting (the KindDispatch audit record) on the
-// reserved-Job-ID path (AP-77 continuation): long enough that a healthy local
-// SQLite write never trips it — the same store calls jobEngine.run's own
-// runCtx already makes on this path, unbounded, backed only by the driver's
-// busy_timeout (store.go's busyTimeoutMillis) — and short enough that a wedged
-// store cannot hang the calling goroutine forever once the client that started
-// the call is long gone.
+// reservedPostDispatchAccountingTimeout bounds the detached accounting context on the
+// reserved path: long enough for a healthy local store write, short enough that a wedged
+// store cannot hang the goroutine once the caller is gone.
 const reservedPostDispatchAccountingTimeout = 30 * time.Second
 
-// ErrJobNotRequestedByCaller is CancelJob's refusal for a machine Account
-// asking to cancel a Job that is not its own (owner decision 2026-09-17,
-// execution.md §Cancellation). Exported and typed so a surface can
-// recognize the refusal via errors.Is without string-matching (mirrors
-// FrozenError/CapExceededError).
-//
-// One message covers two different facts on purpose — "this Job was
-// requested by a different Account" and "this Job's requester is not
-// recorded at all" — and the caller must not be able to tell which. The
-// requester is recorded on the Job at creation, and a Job with no
-// recorded requester is refused exactly like
-// another Account's Job: distinguishing "not recorded" from "somebody
-// else's" would let a machine Account learn that a Job it cannot cancel
-// exists and is still in flight, one bit at a time. Never inferred: an
-// unresolvable requester is refused exactly like a resolved one that does
-// not match.
+// ErrJobNotRequestedByCaller is CancelJob's refusal for a machine Account asking to cancel a
+// Job that is not its own (EX-39). One message covers "another Account's Job", "no requester
+// recorded" and "no such Job" on purpose, so a machine Account cannot learn, one bit at a
+// time, that a Job it may not cancel exists. Ownership is never inferred.
 var ErrJobNotRequestedByCaller = errors.New(
 	"capability: cancel refused: this Job was not requested by the caller, or its requester is not recorded")
 
-// CancelJob stops jobID's Tasks (ADR-0013): undispatched Tasks are
-// marked cancelled without ever being sent, in-flight Tasks are asked to
-// cancel over their Tunnels, and already-resolved Tasks keep their truthful
-// outcome. It delegates to the sealed dispatcher (see dispatch.go) so
-// tasksRepo/Conduit stay inside the engine, mirroring how Run delegates to
-// s.disp.run.
-//
-// The floor is `operator` for every Account, human or machine. What differs
-// by Kind is the SCOPE (owner decision 2026-09-17, execution.md
-// §Cancellation): a human Account may cancel any Job, but a machine Account
-// may cancel only a Job whose recorded requester is that same Account — see
-// authorizeMachineCancel. AuthorizeControl runs FIRST, before disp.cancel, so
-// a refused caller neither touches a Task nor learns whether the Job exists
-// (see TestCancelJobRefusalDoesNotRevealWhetherTheJobExists).
-// It reads the context with withoutAssertions, for the same reason Run and
-// Plan do: an authorization decision must never be swayed by caller-asserted
-// attribution (assertions.go).
-//
-// A deliberate asymmetry falls out of the SCOPE difference above: a human
-// Account cancelling an unknown Job ID reaches disp.cancel directly and gets
-// jobs.ErrJobNotFound, while a machine Account asking about that same id
-// gets the uniform ErrJobNotRequestedByCaller instead — because only a
-// machine Account's cancel is scoped at all, and GET /api/v1/jobs/{id}
-// already answers "does this Job exist" for any authenticated caller, so
-// neither answer discloses anything new.
-//
-// A refusal from the role floor is recorded through refuseControl with the
-// Principal and the reason, and deliberately without the Job ID: the
-// refusal precedes any existence check, so the id is caller-authored text,
-// and the trail's job_id column is otherwise always a Relay-minted id that
-// surfaces build links from. A refusal from the machine-scoping check is
-// recorded through refuseCancel instead, and carries the Job ID ONLY when
-// authorizeMachineCancel's lookup actually found jobID — an unknown id, a
-// query error, or no job query wired all leave it empty, exactly like the
-// role-floor case, because none of those confirm the id names a real Job
-// (see authorizeMachineCancel).
-//
-// p is recorded via AuditSink.RecordCancel (v0.0.6 [5/8], owner DECISION 2):
-// cancellation is durably recorded on each affected Task via
-// OutcomeCancelled regardless of who asked (ADR-0013), but the audit trail
-// must still answer "who asked for the stop", so this call ADDS a
-// principal-attributed audit row on top of that per-Task record. Mirroring
-// EngageFreeze/ReleaseFreeze: the cancel itself is attempted first, and the
-// audit write is skipped if it errors — there is nothing true to record
-// (e.g. jobs.ErrJobNotFound: no Task was ever touched).
+// CancelJob stops jobID's Tasks (ADR-0013) through the sealed dispatcher. The floor is
+// `operator`; a machine Account may cancel only a Job it requested (EX-39,
+// authorizeMachineCancel). Authorization runs first, so a refused caller neither touches a
+// Task nor learns whether the Job exists (TestCancelJobRefusalDoesNotRevealWhetherTheJobExists).
+// A refusal's audit row carries a Job ID only when the lookup confirmed that Job: the trail's
+// job_id is never caller-authored text. A successful cancel adds a row naming who asked
+// (EX-40); one that errors records nothing.
 func (s *Execution) CancelJob(ctx context.Context, p Principal, jobID string) error {
 	if err := s.control.authz.AuthorizeControl(withoutAssertions(ctx), p, ControlCancelJob); err != nil {
 		return s.refuseControl(ctx, p, err)
@@ -756,55 +523,20 @@ func (s *Execution) CancelJob(ctx context.Context, p Principal, jobID string) er
 	if err := s.disp.cancel(ctx, jobID); err != nil {
 		return err
 	}
-	// Published after the cancel succeeded, and never in a way that changes
-	// the returned error (JobEventSink) — observational only, exactly
-	// like the MetricsSink calls elsewhere in this file. Nil-checked because
-	// this package's own white-box tests construct &Execution{} literals
-	// (buildRaw), bypassing newExecution's noopJobEventSink default.
+	// Observational only, never changing the returned error; nil-checked for &Execution{}
+	// literals in white-box tests.
 	if s.jobEvents != nil {
 		s.jobEvents.RecordJob(JobEvent{Transition: JobCancelled, JobID: jobID, Principal: p})
 	}
 	return s.recorder().audit.RecordCancel(ctx, p, jobID)
 }
 
-// authorizeMachineCancel decides CancelJob's machine-Account scope (owner
-// decision 2026-09-17, execution.md §Cancellation): may accountID
-// cancel jobID? It queries s.jobQ directly rather than through
-// ReadLane.QueryJobs — this is an authorization decision, not a
-// caller-invoked read, so it must not append its own entry to the read-lane
-// trail (recordQueryRead); CancelJob's own refuseCancel/RecordCancel is what
-// gets recorded for it.
-//
-// It returns (auditJobID, err): err is nil on success, and on refusal is
-// always ErrJobNotRequestedByCaller — the caller-visible answer must not
-// distinguish "no requester recorded" from "requested by somebody else" (see
-// ErrJobNotRequestedByCaller's doc comment). auditJobID is the STORE's own
-// echo of the Job it resolved (page.Jobs[0].JobID, never the caller-supplied
-// jobID argument) when the lookup actually found that exact Job — whether or
-// not its requester matched — and empty otherwise: jobID empty or failing
-// validateJobID (refused before any query, see below), s.jobQ unwired, the
-// query itself failing, no row returned, or a returned row whose OWN JobID
-// does not echo what was asked for. Only CancelJob's refuseCancel reads
-// auditJobID, and only to decide what — if anything — lands in the trail's
-// job_id column: never caller-supplied text the Relay never validated, and
-// never a different Job's id the store happened to return.
-//
-// jobID is rejected BEFORE it ever reaches s.jobQ if it is empty or fails
-// validateJobID. Both matter for different reasons: JobFilter's zero value
-// (empty JobID) matches EVERY Job, not none (JobQuery's own contract) — so
-// an empty jobID would query "the newest Job" rather than "no Job", and
-// authorize a cancel of some job the caller never named, as long as ITS
-// requester happened to be the caller. validateJobID's length bound exists
-// independently so the slog line below can never be handed an unbounded
-// caller string.
-//
-// Fail CLOSED, and identically from the CALLER's perspective, in every case
-// above: only auditJobID (an internal, unexported detail) tells them apart.
-// Never infer ownership from anything short of an exact match, and never
-// trust a query result for a Job other than the one that was asked about —
-// requiring page.Jobs[0].JobID == jobID before any ownership comparison is
-// what closes that off even if a JobQuery implementation (or a test spy)
-// ever returned the wrong row for an exact-JobID filter.
+// authorizeMachineCancel decides whether machine Account accountID may cancel jobID. It
+// queries s.jobQ directly, not through the read lane: an authorization decision appends no
+// read entry. Every refusal is ErrJobNotRequestedByCaller, failing closed; auditJobID is the
+// store's own echo of jobID when the lookup found exactly that Job, else empty. An empty or
+// invalid jobID is refused before the query: an empty JobFilter matches every Job, and the
+// length bound keeps the log line bounded. Ownership needs an exact match on the echoed row.
 func (s *Execution) authorizeMachineCancel(ctx context.Context, jobID, accountID string) (auditJobID string, err error) {
 	if jobID == "" || validateJobID(jobID) != nil {
 		return "", ErrJobNotRequestedByCaller
@@ -814,10 +546,7 @@ func (s *Execution) authorizeMachineCancel(ctx context.Context, jobID, accountID
 	}
 	page, queryErr := s.read.jobQ.QueryJobs(ctx, JobFilter{JobID: jobID}, PageRequest{Limit: 1})
 	if queryErr != nil {
-		// Logged here, not folded into the caller-facing reason: the query
-		// failure is operational detail (a store blip, a malformed filter)
-		// that must not change what a refused caller is told, and must not
-		// require a caller to be trusted with it to diagnose the Relay.
+		// Logged, never told to the refused caller.
 		s.logger().ErrorContext(ctx, "capability: cancel: job-requester lookup failed",
 			"job_id", jobID, "account_id", accountID, "error", queryErr)
 		return "", ErrJobNotRequestedByCaller
@@ -825,9 +554,7 @@ func (s *Execution) authorizeMachineCancel(ctx context.Context, jobID, accountID
 	if len(page.Jobs) != 1 || page.Jobs[0].JobID != jobID {
 		return "", ErrJobNotRequestedByCaller
 	}
-	// The lookup resolved jobID to that exact Job — record ITS id (the
-	// store's own echo, not the caller's argument) on a refusal from here on,
-	// regardless of whether the requester below turns out to match.
+	// From here on a refusal records the store's echo, not the caller's argument.
 	auditJobID = page.Jobs[0].JobID
 	requester := page.Jobs[0].RequesterAccountID
 	if requester == "" || requester != accountID {
@@ -836,12 +563,8 @@ func (s *Execution) authorizeMachineCancel(ctx context.Context, jobID, accountID
 	return auditJobID, nil
 }
 
-// refuseCancel audits a CancelJob refusal from authorizeMachineCancel. It is
-// refuseControl's sibling for the one refusal CancelJob can attribute to a
-// real Job: jobID is authorizeMachineCancel's auditJobID, empty unless its
-// lookup actually resolved the caller-supplied id to a Job that exists — see
-// authorizeMachineCancel's doc comment for why an unresolved id is never
-// recorded here either, exactly like refuseControl's role-floor refusal.
+// refuseCancel audits a CancelJob refusal from authorizeMachineCancel. jobID is its
+// auditJobID: empty unless the lookup confirmed that Job exists.
 func (s *Execution) refuseCancel(ctx context.Context, p Principal, jobID string, refusalErr error) error {
 	s.recorder().metrics.IncRefusal(RefusalUnauthorized)
 	entry := AuditEntry{Kind: AuditKindRefusal, Principal: p, JobID: jobID, Reason: refusalErr.Error(), Asserted: AssertionsFromContext(ctx)}

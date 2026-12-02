@@ -133,14 +133,10 @@ var tagBadRequests = []error{
 }
 
 // writeTagError maps an error from the capability layer's tag write onto an
-// HTTP problem response.
-//
-// A refusal reaches here joined with the error from recording the refusal, so
-// every body is built from the matched sentinel's own text and never from the
-// joined error: a failed refusal-audit must not put store detail on the wire.
-// A role or human-kind refusal unwraps to authz.ErrUnauthorized and renders 403
-// with the gate's reason, which states only the public rule. Anything else is a
-// bare 500 with no detail.
+// HTTP problem response. A refusal arrives joined with the error from recording
+// it, so every body is built from the matched sentinel's text, never the joined
+// error: a failed refusal-audit must not put store detail on the wire. A role
+// refusal renders 403 with the gate's public reason; anything else is a bare 500.
 func writeTagError(w http.ResponseWriter, err error) {
 	var missing *capability.TagNodesNotFoundError
 	switch {

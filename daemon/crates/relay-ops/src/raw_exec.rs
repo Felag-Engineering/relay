@@ -192,7 +192,7 @@ allow = ["^/bin/echo .+$"]
     // -----------------------------------------------------------------------
     // 4. A NUL anywhere in argv fails closed at the executor (execv), not
     // just at the Policy gate — the "real argv that reaches Command::new"
-    // pin for control bytes referenced by policy.rs red-team rows
+    // pin for control bytes referenced by relay-policy's red-team rows
     // ctl_nul_in_arg_breaks_anchored_class_allow / ctl_slash_s_does_not_match_nul.
     // -----------------------------------------------------------------------
 

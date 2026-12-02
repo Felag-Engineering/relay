@@ -171,14 +171,11 @@ func newLogHandler(w io.Writer, l relayconfig.Log) slog.Handler {
 }
 
 // visibleLogAttr writes control, invisible and bidirectional characters in a
-// log value as visible escapes (the rule in observability.md), so a Node-derived
-// string cannot rewrite what an operator reads in a terminal or log viewer.
-// It sits on the one handler constructor, so it covers every call site and
-// survives a reload.
-//
-// HANDLER INVARIANT: only strings and errors are escaped. Any other KindAny
-// value is written by encoding/json unescaped, so an untrusted string must
-// never be logged inside slog.Any.
+// log value as visible escapes (observability.md), so a Node-derived string
+// cannot rewrite what an operator reads. It sits on the one handler
+// constructor, so it covers every call site and survives a reload. Only
+// strings and errors are escaped: any other KindAny value is written by
+// encoding/json unescaped, so never log an untrusted string inside slog.Any.
 func visibleLogAttr(_ []string, a slog.Attr) slog.Attr {
 	switch a.Value.Kind() {
 	case slog.KindString:

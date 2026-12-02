@@ -10,31 +10,16 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/approval"
 )
 
-// approval_decide.go is the answering half of the approval callout
-// (ADR-0027): reading the queue of parked dispatches, and recording a human's
-// decision against one.
+// The answering half of the approval callout (ADR-0027): reading the queue of parked
+// dispatches and recording a decision, one act however it arrives (invariant 10).
 //
-// It lives in the capability layer, not in a surface, because the decision is
-// the same act however it arrives — the Control API's out-of-band endpoint,
-// or the MCP elicitation answer (AnswerElicited). Invariant 10 is not just
-// about dispatch: a surface that recorded its own decisions would be a second control path, and the role
-// floor, the machine-self-decision rule, and the audit record would each have to
-// be remembered again in every door.
-//
-// What this file deliberately does NOT do is dispatch. Satisfying a Requirement
-// does not run anything; it makes the same Plan proceed the next time it is
-// driven, matched by plan hash (see checkApproval). Keeping release out of the
-// decision path is what makes registry drift re-park automatically instead of
-// needing a drift detector, and it means an approval can never execute
-// something the requester never re-asked for.
+// Nothing here dispatches. A satisfied Requirement makes the same Plan proceed the next time
+// it is driven, matched by plan hash (checkApproval), so drift re-parks and an approval never
+// runs something the requester did not re-ask for.
 
-// ApprovalDecision is one answer to a parked dispatch, as a surface presents it
-// to the capability layer.
-//
-// Channel is set by the SURFACE, never taken from a request body: the Control
-// API's decision endpoint is out-of-band because of what it is. A channel the
-// caller could name is a channel the caller could upgrade, which would make
-// ADR-0027's whole in-band/out-of-band distinction decoration.
+// ApprovalDecision is one answer to a parked dispatch, as a surface presents it to the
+// capability layer. Channel is set by the surface, never taken from a request body: a channel
+// the caller could name is one it could upgrade (ADR-0027).
 type ApprovalDecision struct {
 	// RequestID names the parked Request being answered.
 	RequestID string
@@ -55,24 +40,14 @@ type ApprovalDecision struct {
 	Channel approval.Channel
 }
 
-// ErrApprovalUnavailable is returned by the approval read/decide methods on
-// an Approvals assembled without a store (in-package tests only — NewApprovals
-// requires one). It is a wiring fault, surfaced as a
-// legible error rather than a nil-map panic reaching the caller as a reset
-// connection.
+// ErrApprovalUnavailable is returned by the approval read/decide methods on an Approvals
+// assembled without a store (in-package tests only): a legible wiring fault, not a panic.
 var ErrApprovalUnavailable = errors.New("capability: approvals are not configured on this Relay")
 
-// PendingApprovals returns every Request still awaiting a decision, oldest
-// deadline first.
-//
-// Every authenticated caller may read the queue; the role floor restricts who
-// may DECIDE, not who may see that a decision is owed. Narrowing visibility
-// would hide the fleet's pending state from the operators watching it, and the
-// queue's contents are Relay-authored summaries of actions those operators can
-// already read in the audit trail.
-//
-// Requests whose deadline has passed are filtered out even if the sweeper has
-// not retired them yet, so the queue never advertises something undecidable.
+// PendingApprovals returns every Request still awaiting a decision, oldest deadline first.
+// Every authenticated caller may read the queue; the role floor restricts who may decide, not
+// who may see that a decision is owed. Lapsed Requests are filtered out even before the
+// sweeper retires them, so the queue never advertises something undecidable.
 func (a *Approvals) PendingApprovals(ctx context.Context) ([]approval.Request, error) {
 	if a.store == nil {
 		return nil, ErrApprovalUnavailable
@@ -111,36 +86,13 @@ func (a *Approvals) Approval(ctx context.Context, id string) (approval.Request, 
 	return r, nil
 }
 
-// DecideApproval records p's answer to a parked Request and returns the
-// Request's resulting state.
-//
-// The order of checks matters and is deliberate:
-//
-//  1. Read the Request, so the role floor can be computed from what is actually
-//     being released rather than from anything the caller claimed.
-//  2. Authorize p for that Action kind — an operator may not release a Raw Exec
-//     they could not have requested (ApprovalAuthorizer).
-//  3. Hand the whole eligibility question to the domain, inside the store's
-//     transaction (pending, machine self-decision, plan hash). The first
-//     Decision no refusal stops ends the request (AP-82).
-//
-// Nothing dispatches here. A satisfied Requirement means the next drive of the
-// same Plan proceeds; see this file's header.
-//
-// On ErrNotPending, the returned Request is the one as
-// it now stands, read atomically with the refusal (state, decisions, bound
-// JobID) — see requestOnRefusal and the rationale on Approvals.Approval. A
-// lapsed Request the sweeper has not retired yet comes back as StatePending
-// with ExpiresAt in the past; a caller asks Expired(now) or PastDeadline(now)
-// to tell it apart from one still genuinely open. Every other refusal returns
-// the zero value.
-//
-// On ErrNotPending specifically, this Request comes back whether or not p
-// would have been eligible to decide it: eligibility (machine self-decision)
-// is checked after Terminal/Expired inside the domain, so a caller who fails
-// every eligibility check still gets the terminal or lapsed Request here. It is
-// a read of what the Request now is, not proof p could have decided it. A surface that
-// exposes this value must narrow it to what that surface may already read.
+// DecideApproval records p's answer to a parked Request and returns its resulting state. It
+// reads the Request first so the role floor comes from what is released, not from anything
+// the caller claimed; authorizes p for that Action kind; then hands eligibility to the domain
+// inside the store's transaction (AP-82). On ErrNotPending the Request as it now stands comes
+// back (a lapsed one is still StatePending with a past ExpiresAt), whether or not p was
+// eligible: a surface that exposes it must narrow it to what it may already read. Every other
+// refusal returns the zero value.
 func (a *Approvals) DecideApproval(ctx context.Context, p Principal, in ApprovalDecision) (approval.Request, error) {
 	return a.decide(ctx, p, in, approval.IdentifiedByUnrecorded)
 }
@@ -162,9 +114,7 @@ func (a *Approvals) decide(ctx context.Context, p Principal, in ApprovalDecision
 	}
 
 	if a.authz != nil {
-		// withoutAssertions for the same reason Run uses it: an authorization
-		// decision must never be able to read anything the caller asserted
-		// about itself (assertions.go).
+		// An authorization decision never reads what the caller asserted about itself.
 		if err := a.authz.AuthorizeApprovalDecision(withoutAssertions(ctx), p, current.ActionKind); err != nil {
 			return approval.Request{}, err
 		}
@@ -177,21 +127,11 @@ func (a *Approvals) decide(ctx context.Context, p Principal, in ApprovalDecision
 		Reason:    in.Reason,
 		Channel:   in.Channel,
 		PlanHash:  in.PlanHash,
-		// The verified Account kind, not a surface-supplied flag: ADR-0027's
-		// rung 2 is human-only, and the fact that makes it so is established at
-		// the authentication boundary.
+		// The verified Account kind, never a surface-supplied flag: ADR-0027's rung 2 is
+		// human-only.
 		DeciderHuman: p.Human(),
-		// The ASSERTED approver, read from the caller's attribution lane
-		// rather than from the decision body. Doing it this way means one
-		// mechanism carries "who is this really for" across every surface —
-		// the API's X-Relay-On-Behalf-Of header and an elicited answer's
-		// responder assertion land in the same field and audit identically
-		// (ADR-0029 decision 2).
-		//
-		// Read from the UNMASKED ctx on purpose: withoutAssertions above hides
-		// this from the Authorizer, because an assertion must never be an
-		// authorization input. It is attribution, and attribution is exactly
-		// what it is used for here.
+		// The asserted approver, from the attribution lane on the unmasked ctx (ADR-0029
+		// decision 2). It is attribution only; the Authorizer above never saw it.
 		OnBehalfOf:   AssertionsFromContext(ctx).OnBehalfOf,
 		IdentifiedBy: identifiedBy,
 		At:           a.clock(),
@@ -199,22 +139,15 @@ func (a *Approvals) decide(ctx context.Context, p Principal, in ApprovalDecision
 
 	updated, err := a.store.RecordDecision(ctx, in.RequestID, d, d.At)
 	if err != nil {
-		// Every eligibility error from the domain is returned unwrapped so a
-		// surface maps it with errors.Is; only genuine store failures are
-		// wrapped as internal.
+		// Domain eligibility errors stay unwrapped for errors.Is; store failures are wrapped.
 		if isApprovalDomainError(err) {
 			return requestOnRefusal(updated, err), err
 		}
 		return approval.Request{}, fmt.Errorf("capability: record approval decision: %w", err)
 	}
 
-	// The decision is audited whether it approved or denied, and whether or not
-	// it ended the request: ADR-0027 makes each decision its own first-class
-	// record.
-	//
-	// The audit write is attempted after the decision is durably recorded, and
-	// its failure is joined to the (real, already-persisted) result rather than
-	// pretending the decision did not happen — the same posture Run takes.
+	// Every decision is its own audit record (ADR-0027). The write follows the durable
+	// decision, and its failure is returned with the real result, never instead of it.
 	entry := AuditEntry{
 		Kind:            AuditKindApprovalDecided,
 		Principal:       p,
@@ -278,25 +211,13 @@ func elicitedIdentification(p Principal) approval.IdentifiedBy {
 	}
 }
 
-// AnswerElicited records an answer to a parked dispatch that arrived in-band,
-// as an MRTR elicitation answer on the requesting session's retried call.
-//
-// It is the single in-band entry point: the channel is fixed here, so the
-// surface that calls it names neither a decision input nor a channel
-// (ADR-0047 decision 4; approval.md AP-12, AP-63). Everything else, the role
-// floor, eligibility, audit and the refusal set, is DecideApproval's.
-//
-// It also decides how the decider was identified (AP-88) and what a responder
-// assertion means on the session (ElicitedResponderRule): on a human's OAuth
-// session any assertion is cleared (AP-79); on a session that is neither that
-// nor an API-token session, an answer without one is a machine
-// self-decision (AP-87).
-//
-// The capability layer sees only whether ctx carries an asserted OnBehalfOf,
-// never the wire shape it came from. A caller sets OnBehalfOf only from a
-// responder assertion it has validated as a permission-gate answer (AP-87,
-// AP-10), and clears it otherwise, so a header or a responder of another gate
-// never reaches the asserted lane. The MCP answered retry is the one caller.
+// AnswerElicited records an in-band answer to a parked dispatch (an MRTR elicitation answer
+// on the requesting session's retried call). The channel is fixed here, so the caller names
+// neither it nor a decision input (ADR-0047 decision 4; AP-12, AP-63); the rest is
+// DecideApproval's. It decides how the decider was identified (AP-88) and what a responder
+// assertion means (ElicitedResponderRule, AP-79, AP-87). A caller sets OnBehalfOf only from a
+// responder assertion it validated as a permission-gate answer (AP-10), and clears it
+// otherwise.
 func (a *Approvals) AnswerElicited(ctx context.Context, p Principal, requestID, planHash string, approve bool) (approval.Request, error) {
 	id := elicitedIdentification(p)
 	switch ruleFor(id) {
@@ -336,22 +257,10 @@ func isApprovalDomainError(err error) bool {
 	return false
 }
 
-// requestOnRefusal decides which refusals carry the Request back to the
-// caller. It is an explicit allow-list, like isApprovalDomainError, so a new
-// sentinel has to be classified deliberately rather than inheriting a value by
-// accident.
-//
-// Only ErrNotPending gets r: it is exactly the refusal where "what became of
-// it" is the caller's next question — S4a's answered retry branches on the
-// bound Job, the resolved state, or the still-open deadline. Every other
-// refusal keeps the zero value it always returned.
-//
-// r on ErrNotPending is not proof that the caller was eligible to decide it:
-// the domain checks Terminal/Expired before machine self-decision, so an
-// ineligible caller hitting an already-terminal or lapsed Request gets the same
-// r an eligible one would. An adapter that exposes r must narrow it to what that surface
-// may already read (state, JobID, deadline — never raw Decisions to a caller
-// who could not otherwise see them).
+// requestOnRefusal decides which refusals carry the Request back: an explicit allow-list, so
+// a new sentinel is classified deliberately. Only ErrNotPending gets r, where "what became of
+// it" is the caller's next question. r is not proof the caller was eligible; an adapter that
+// exposes it narrows it to what that surface may already read (never raw Decisions).
 func requestOnRefusal(r approval.Request, err error) approval.Request {
 	if errors.Is(err, approval.ErrNotPending) {
 		return r
@@ -359,11 +268,8 @@ func requestOnRefusal(r approval.Request, err error) approval.Request {
 	return approval.Request{}
 }
 
-// approvalAnswerOf maps a Decision's boolean Approve onto the structured
-// ApprovalAnswer vocabulary. There is no third case: DecideApproval
-// only ever calls this with a real decider's answer, so
-// ApprovalAnswerUnrecorded is reserved for entries that never went through
-// here at all.
+// approvalAnswerOf maps a Decision's Approve onto ApprovalAnswer. ApprovalAnswerUnrecorded is
+// reserved for entries that never came through here.
 func approvalAnswerOf(approve bool) ApprovalAnswer {
 	if approve {
 		return ApprovalAnswerApproved
@@ -371,15 +277,9 @@ func approvalAnswerOf(approve bool) ApprovalAnswer {
 	return ApprovalAnswerDenied
 }
 
-// approvalDecisionReason renders the audit Reason for one decision: the answer,
-// the resulting state, and the decider's own note.
-//
-// The decider's note is included because it is the only part of the record that
-// says WHY; it is caller-supplied text, bounded by the surface, and it goes into
-// the same Reason column every other refusal's text does.
-//
-// Reason is not the only copy of the answer (see AuditEntry.ApprovalAnswer)
-// — it is the human sentence a reader wants.
+// approvalDecisionReason renders the audit Reason for one decision: the answer, the resulting
+// state, and the decider's note (caller-supplied, bounded by the surface). The structured
+// answer is AuditEntry.ApprovalAnswer; this is the human sentence.
 func approvalDecisionReason(r approval.Request, d approval.Decision) string {
 	answer := "denied"
 	if d.Approve {

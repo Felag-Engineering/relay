@@ -11,9 +11,9 @@ import (
 )
 
 // jobquery.go implements jobs.QueryRepository: the Job/Task read lane.
-// It reads the SAME jobs/stages/tasks tables sqliteJobs/sqliteTasks write.
-// The requester now comes from the jobs row itself; the audit trail
-// still supplies the selector, on-behalf-of, approval, grant and args a Job
+// It reads the same jobs/stages/tasks tables sqliteJobs/sqliteTasks write.
+// The requester comes from the jobs row itself; the audit trail
+// supplies the selector, on-behalf-of, approval, grant and args a Job
 // carries nowhere of its own.
 
 // sqliteJobQueries implements jobs.QueryRepository.
@@ -24,31 +24,18 @@ type sqliteJobQueries struct {
 var _ jobs.QueryRepository = (*sqliteJobQueries)(nil)
 
 // jobOutcomeOrder fixes the per-outcome SUM(CASE...) order, mirroring
-// auditsink's outcomeOrder. jobs.OutcomeUnspecified is excluded: a RESOLVED
-// Task's Outcome is never Unspecified in practice (jobs.Outcome's doc
-// comment: Unspecified means "not yet resolved"), so summing it would only
-// ever contribute zero.
+// auditsink's outcomeOrder. A resolved Task is never OutcomeUnspecified.
 var jobOutcomeOrder = jobs.ResolvedOutcomes()
 
-// runningJobIDs selects the job_id of every unresolved Task. Given tasks.state
-// is NOT NULL with CHECK (state IN ('pending','dispatched','resolved')) in
-// 0001_init, this is exactly the set where the Task aggregate's
-// `state != 'resolved'` holds, so it must change together with that
-// expression (and jobHasNoUnresolvedTask) if a Task state is ever added. It is
-// spelled as IN rather than != so SQLite plans a covering SEARCH on
-// idx_tasks_state_job (migration 0027) instead of an index scan. It binds no
-// arguments, so embedding it changes no argument order. The literals are
-// internal constants, never caller input, the same reasoning as
-// jobOutcomeSumColumns.
+// runningJobIDs selects the job_id of every unresolved Task. It is exact
+// because tasks.state is NOT NULL with a CHECK (0001_init), so it changes with
+// jobHasNoUnresolvedTask and scanJobSummary if a Task state is added. IN
+// rather than != plans a covering SEARCH on idx_tasks_state_job.
 const runningJobIDs = `SELECT job_id FROM tasks WHERE state IN ('pending', 'dispatched')`
 
-// jobHasNoUnresolvedTask holds for a Job with no Task, or with every Task
-// resolved: the complete state. It is runningJobIDs' complement as a
-// per-Job predicate, and exact for the same reason (tasks.state is NOT NULL
-// with a CHECK in 0001_init), so the two change together with
-// scanJobSummary's derivation if a Task state is ever added. NOT EXISTS
-// rather than NOT IN so a NULL can never make it unknown; it plans a covering
-// SEARCH on idx_tasks_state_job. The literals are internal constants.
+// jobHasNoUnresolvedTask holds for a Job with no Task or every Task resolved,
+// runningJobIDs' complement as a per-Job predicate, and changes with it.
+// NOT EXISTS so a NULL can never make it unknown.
 const jobHasNoUnresolvedTask = `NOT EXISTS (SELECT 1 FROM tasks WHERE job_id = j.job_id AND state IN ('pending', 'dispatched'))`
 
 // jobOutcomeSumColumns renders one "SUM(CASE WHEN outcome = n THEN 1 ELSE 0
@@ -77,66 +64,14 @@ func jobOrderBy(order jobs.JobOrder) (string, error) {
 	}
 }
 
-// jobPageQuery renders the QueryJobs page statement for filter: one row per
-// Job, LEFT JOINed to a per-Job Task aggregate and two per-Job audit
-// aggregates, all computed only for the page's Jobs. limit is the already-clamped page
-// size; the statement fetches limit+1 rows so the caller can tell whether
-// another page exists. It returns the arguments in text order, all bound
-// inside the page. A bad order or cursor is refused here, the order first.
-//
-// All three joins are LEFT, deliberately: a zero-Task Job (a historical row, from
-// when a zero-match dispatch still created one) has no row in
-// the tasks aggregate, and an IN-FLIGHT Job has only its dispatch_intent row,
-// which the dispatch-only aggregate `a` deliberately ignores; its
-// outcome rows are written after disp.run returns. An INNER JOIN would make either kind of Job disappear
-// from a query the instant it was created, which is exactly the race a Job
-// list must not have: Job state and risk class come from the tasks table,
-// never from the trail, so they are correct from the moment CreateTask
-// commits.
-//
-// # Page first
-//
-// SQLite cannot flatten an aggregate subquery, and it does not push an outer
-// WHERE into the right operand of a LEFT JOIN, so an aggregate joined to jobs
-// is a GROUP BY over every row of tasks and every dispatch row of audit no
-// matter how few Jobs the page keeps. So the page's job_ids are
-// chosen first, from jobs alone (filters, cursor, ORDER BY, LIMIT; see
-// buildJobWhere for how each filter reads only j or a correlated lookup), and
-// both aggregates are restricted to them with `job_id IN (SELECT job_id FROM
-// page)`, which plans as an index SEARCH per Job. MATERIALIZED makes the page
-// computed once for its four readers. The outer ORDER BY is required: a join
-// does not preserve the page's order. `+kind` is not a typo: it disqualifies
-// idx_audit_kind_ts, which SQLite would otherwise pick for `kind = 'dispatch'`
-// and so read every dispatch row, instead of idx_audit_job_ts.
-// TestJobQuery_PageFirstReadsOnlyThePage pins the plan and
-// TestJobQuery_PageFirstMatchesTheAggregateFirstShape pins the results.
-//
-// kind = 'dispatch' is load-bearing: capability's CancelJob writes
-// job_id-carrying KindRefusal and KindJobCancel audit rows too, and the
-// Selector, on-behalf-of and approval columns must come from the dispatch
-// record, not from a refusal or cancel row. See
-// TestJobQuery_RequesterIsNeverTakenFromTheAuditTrail.
-//
-// # Recording
-//
-// The third join counts the Job's dispatch_intent and dispatch rows, which
-// scanJobSummary compares with the Task total to say how much of the Job's
-// dispatch record exists (jobs.JobRecording). The count is exact because run
-// returns one result per persisted Task and Execution.Run appends one dispatch
-// row per result. `+kind IN (...)` keeps the planner off idx_audit_kind_ts in
-// the same way `a` does.
-//
-// # What the audit aggregate projects, and why MIN is exact
-//
-// Every dispatch record within one Job is written from one base record
-// (internal/auditsink's fan-out loop mutates only the Node, the outcome and
-// the captured output), so MIN over a Job's dispatch rows returns the single
-// value they all carry rather than an arbitrary sample. See jobs.JobSummary's
-// doc comment for the caller invariant that rests on.
-//
-// It does NOT project stdout, stderr or truncated, ever (ADR-0025): no BLOB
-// column is named here, so paginating a Job list can never become a path to
-// captured output.
+// jobPageQuery renders the QueryJobs page statement: limit+1 Jobs, LEFT JOINed
+// so a zero-Task or in-flight Job lists at once, with arguments in text order;
+// a bad order or cursor is refused. The page's job_ids are chosen first and
+// the aggregates restricted to them; `+kind` keeps the planner on
+// idx_audit_job_ts (TestJobQuery_PageFirstReadsOnlyThePage). Only dispatch
+// rows count (TestJobQuery_RequesterIsNeverTakenFromTheAuditTrail), and MIN
+// over them is exact because one Job's are written from one base record
+// (jobs.JobSummary). No output column is ever projected (ADR-0025).
 func jobPageQuery(filter jobs.JobQuery, limit int, cursor string) (stmt string, args []any, err error) {
 	orderBy, err := jobOrderBy(filter.Order)
 	if err != nil {
@@ -229,11 +164,8 @@ func jobQueryCount(filter jobs.JobQuery) (stmt string, args []any) {
 	return stmt, args
 }
 
-// jobOutcomeColumnRefs renders "COALESCE(t.o0, 0), COALESCE(t.o1, 0), ..."
-// for the outer SELECT — the inner aggregate's SUM is NULL only when a Job
-// has no matching tasks row at all (the zero-Task case, a historical row),
-// which COALESCE turns into a truthful zero rather than a
-// NULL Outcome count.
+// jobOutcomeColumnRefs renders "COALESCE(t.o0, 0), ..." for the outer SELECT,
+// so a zero-Task Job reports zero counts rather than NULL.
 func jobOutcomeColumnRefs() []string {
 	refs := make([]string, len(jobOutcomeOrder))
 	for i := range jobOutcomeOrder {
@@ -248,34 +180,19 @@ func jobOutcomeColumnRefs() []string {
 // silently walking the wrong way.
 const jobCursorOldestTag = "asc"
 
-// jobCreatedAtFixedWidth is a SQL expression rendering j.created_at as
-// auditTimeLayout text: nine fractional digits, always 30 bytes, so a byte
-// comparison of it is a chronological one.
-//
-// It exists because jobs.created_at is stored as time.RFC3339Nano, which
-// trims trailing zeros ("...:01Z" sorts after "...:01.5Z"). Only formatTime
-// writes the column, always in UTC with a "Z" suffix, so the stored spellings
-// are exactly: seconds only, or seconds plus 1-9 fractional digits. Characters
-// 1-19 are the seconds; the rest is "Z" or ".digitsZ", stripped to its digits
-// and right-padded with zeros. Oldest-first only: newest-first keeps ordering
-// by the raw column (the same latent defect, tracked separately).
+// jobCreatedAtFixedWidth renders j.created_at as auditTimeLayout text so a
+// byte comparison is chronological. The column is formatTime's UTC
+// RFC3339Nano, so characters 1-19 are the seconds and the rest is "Z" or
+// ".digitsZ", padded here to nine digits. Used for oldest-first only.
 const jobCreatedAtFixedWidth = `(substr(j.created_at, 1, 19) || '.' || ` +
 	`substr(replace(replace(substr(j.created_at, 20), 'Z', ''), '.', '') || '000000000', 1, 9) || 'Z')`
 
 // QueryJobs implements jobs.QueryRepository: one page of JobSummary rows
-// matching filter, in filter.Order's direction (newest (CreatedAt) first by
-// default), keyset-paginated on (created_at, job_id) exactly as
-// auditquery.go's Query is on (ts, audit_id).
-//
-// Oldest-first is chronological even though created_at is trimmed
-// RFC3339Nano text: it orders and pages on jobCreatedAtFixedWidth, and its
-// cursor carries that fixed-width key. Newest-first still orders the raw text
-// and so still inverts within a second (the defect audittime.go names,
-// tracked separately); its SQL and cursor are unchanged.
-//
-// With filter.CountMatching the page and the count of matching Jobs are read
-// in one transaction, so they describe one snapshot; otherwise no
-// transaction is opened.
+// matching filter in filter.Order's direction (newest first by default),
+// keyset-paginated on (created_at, job_id). Oldest-first orders and pages on
+// jobCreatedAtFixedWidth; newest-first orders the raw text and still inverts
+// within a second. With filter.CountMatching the page and count are read in
+// one transaction, one snapshot.
 func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, limit int, cursor string) (jobs.JobPage, error) {
 	limit = clampPageSize(limit)
 
@@ -293,7 +210,7 @@ func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, 
 		matching int
 	)
 	if filter.CountMatching {
-		// A snapshot read: it must not take the write lock now that write
+		// A snapshot read: it must not take the write lock, since write
 		// transactions begin IMMEDIATE (sqliteDSN).
 		tx, err := q.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
@@ -353,13 +270,10 @@ func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, 
 }
 
 // buildJobWhere translates a jobs.JobQuery into parameterised SQL conditions
-// (ANDed by the caller) and their bound arguments. Every condition names only
-// columns of `j` (a jobs row, or the page's projection of one) or a
-// correlated lookup keyed on j.job_id, because it runs where no aggregate
-// exists: inside the page and in the count. Each lookup is the SAME
-// MIN, over the same rows, that the page's aggregate projects, so a filter
-// selects exactly the Jobs whose summary shows the value; a Job with no such
-// rows yields NULL, which fails `= ?` as the old LEFT JOIN's NULL did.
+// (ANDed by the caller) and their arguments. Each names only columns of `j` or
+// a lookup correlated on j.job_id, because it runs in the page and the count
+// where no aggregate exists. Each lookup is the same MIN the page projects, so
+// a filter selects exactly the Jobs whose summary shows the value.
 func buildJobWhere(filter jobs.JobQuery) (conds []string, args []any) {
 	if filter.JobID != "" {
 		conds = append(conds, `j.job_id = ?`)
@@ -377,9 +291,7 @@ func buildJobWhere(filter jobs.JobQuery) (conds []string, args []any) {
 		}
 	}
 	if filter.RequesterAccountID != "" {
-		// A plain column predicate on the jobs row itself — no join,
-		// no aggregate, and idx_jobs_requester_created_at (migration 0026)
-		// serves it directly.
+		// A plain column predicate, served by idx_jobs_requester_created_at.
 		conds = append(conds, `j.requester_account_id = ?`)
 		args = append(args, filter.RequesterAccountID)
 	}
@@ -469,9 +381,8 @@ func scanJobSummary(row rowScanner) (jobs.JobSummary, string, error) {
 		}
 	}
 
-	// A decode failure FAILS THE SCAN rather than yielding nil. A Job row that
-	// silently drops the argv it was dispatched with is worse than an error:
-	// the row still renders, and it renders as a Raw Exec with no command.
+	// A decode failure fails the scan: a row that dropped its argv would render
+	// as a Raw Exec with no command.
 	dispatchArgs, err := decodeStringMap(argsJSON)
 	if err != nil {
 		return jobs.JobSummary{}, "", fmt.Errorf("job %q: %w", jobID, err)
@@ -514,7 +425,7 @@ func scanJobSummary(row rowScanner) (jobs.JobSummary, string, error) {
 // QueryTasks implements jobs.QueryRepository: one page of TaskSummary rows
 // for filter.JobID, optionally restricted to filter.Outcome, in ascending
 // task_id order (see jobs.TaskPage's doc comment for why that is not
-// creation order but IS a stable one). Reuses queryTasks/scanTask
+// creation order but is a stable one). Reuses queryTasks/scanTask
 // (tasks.go) rather than a second column list, so the two cannot drift.
 func (q *sqliteJobQueries) QueryTasks(ctx context.Context, filter jobs.TaskQuery, limit int, cursor string) (jobs.TaskPage, error) {
 	limit = clampPageSize(limit)

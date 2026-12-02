@@ -23,23 +23,13 @@ type serverCertNames struct {
 }
 
 // serverCertificateNames returns the names the server certificate carries:
-// tls.hostname, the advertised address's host and every tls.extra_names entry
-// (each an IP SAN when it is an IP address, a DNS SAN otherwise; RC-46), the
-// loopback addresses, and up to maxDetectedAddresses of the host's usable
-// unicast addresses, IPv4 first because a relay-daemon can dial an IPv4
-// literal today and cannot dial an IPv6 one without a server name override, so
-// the cap drops the less usable family first.
-//
-// Loopback is listed once, explicitly; every other loopback, multicast and
-// unspecified address is skipped, as is link-local: IPv6 fe80::/10 is only
-// meaningful with a zone, which a SAN cannot carry, and IPv4 169.254/16 is
-// self-assigned and unstable, not something a Node should be told to dial.
-//
-// The addresses are read once, when this is called; a host that gains one
-// afterwards needs a restart for the certificate to name it. Every configured
-// name is added before the addresses are read, so when interfaceAddrs fails
-// the result still holds them and loopback, returned beside the error so the
-// caller decides whether that is fatal.
+// tls.hostname, the advertised host and every tls.extra_names entry (RC-46),
+// loopback once, and up to maxDetectedAddresses of the host's usable unicast
+// addresses, IPv4 first because a relay-daemon cannot dial an IPv6 literal
+// without a server name override. Link-local addresses are skipped: a SAN
+// cannot carry an IPv6 zone, and 169.254/16 is unstable. Addresses are read
+// once, so a new one needs a restart. When interfaceAddrs fails, the
+// configured names and loopback are returned beside the error.
 func serverCertificateNames(hostname, advertisedHost string, extraNames []string, interfaceAddrs func() ([]net.Addr, error)) (serverCertNames, error) {
 	var names serverCertNames
 	seen := map[string]bool{}

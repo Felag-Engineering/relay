@@ -12,21 +12,10 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
 )
 
-// ControlAction names one administrative act on the control plane ITSELF —
-// the acts that are not dispatches and so carry no jobs.Action and no
-// Selector, but still have a role floor.
-//
-// It exists because "who may ask" is not only a question for things that
-// reach a Node. Minting an Enrollment Token, revoking one, revoking a Node,
-// engaging or releasing the Freeze, and cancelling a Job never touch the
-// dispatch pipeline, so a role gate on dispatch alone would leave every one
-// of them reachable by a viewer. Naming them here —
-// in the capability layer, beside the Action-shaped question — is what lets
-// a single Authorizer answer both, so MCP, the Control API, and the Console
-// inherit one table rather than each surface carrying its own (invariant 10).
-//
-// The values are stable, low-cardinality identifiers: they appear in refusal
-// reasons that land in the audit trail.
+// ControlAction names one administrative act on the control plane itself: not a dispatch, so
+// no jobs.Action or Selector, but still role-floored. Naming them here lets one Authorizer
+// answer both questions, so every surface inherits one table (invariant 10). The values are
+// stable identifiers: they appear in refusal reasons in the audit trail.
 type ControlAction string
 
 const (
@@ -53,13 +42,9 @@ const (
 	ControlFreezeRelease ControlAction = "freeze_release"
 
 	// ControlCancelJob is POST /api/v1/jobs/{id}/cancel, MCP's cancel_job and
-	// the Console's Cancel control. The ROLE floor
-	// is operator and not human-only: an AI-agent must be able to cancel its
-	// own dispatch (execution.md §Cancellation, owner decision
-	// 2026-09-14). The SCOPE differs by Kind (owner decision
-	// 2026-09-17): a human Account may cancel any Job, a machine Account
-	// only one whose recorded requester is itself — see
-	// Execution.CancelJob/authorizeMachineCancel.
+	// the Console's Cancel control. The role floor is operator and not
+	// human-only: an AI-agent must be able to cancel its own dispatch. The
+	// scope differs by Kind (EX-39, authorizeMachineCancel).
 	ControlCancelJob ControlAction = "cancel_job"
 
 	// Account and API-Token administration: GET/POST
@@ -114,7 +99,7 @@ const (
 	ControlTemporaryPasswordIssue ControlAction = "temporary_password_issue"
 )
 
-// TemporaryPasswordRecorder writes the Console's temporary-password acts AND
+// TemporaryPasswordRecorder writes the Console's temporary-password acts and
 // their audit records in one transaction: nil means both landed, an error means
 // neither did. It is kept off AuditSink, exactly like TagWriteRecorder, so a
 // sink that cannot make the two atomic cannot claim to.
@@ -160,7 +145,7 @@ type JobResultSource interface {
 	TasksByJob(ctx context.Context, jobID string) ([]jobs.Task, error)
 }
 
-// PolicyAliasRecorder makes a Policy alias change AND appends its audit record
+// PolicyAliasRecorder makes a Policy alias change and appends its audit record
 // in one transaction: nil means both landed, an error means neither did. It is
 // kept off AuditSink, exactly like IntentRecorder, so a sink that cannot make
 // the two atomic cannot claim to.
@@ -178,7 +163,7 @@ type PolicyAliasEvent struct {
 	Asserted    Assertions
 }
 
-// TagWriteRecorder makes a batch of tag changes AND appends their audit records
+// TagWriteRecorder makes a batch of tag changes and appends their audit records
 // in one transaction: nil means every change and record landed, an error means
 // none did. It is kept off AuditSink, exactly like PolicyAliasRecorder, so a
 // sink that cannot make the two atomic cannot claim to.
@@ -230,17 +215,12 @@ type EnrollmentMintEvent struct {
 	Asserted  Assertions
 }
 
-// Revoker is the ungated revocation act. The composition root implements it over
-// revocation.Service, which this layer cannot import (capability-imports: it
-// reaches internal/enroll and so the wire protocol). It decides nothing; who may
-// revoke and the record are Revocations'. No adapter holds one: the method names
-// are deliberately the identifiers the astguard revocation rule bans in adapter
-// packages.
-//
-// record is revocation.RevocationRecorder's contract: all-or-nothing per call,
-// nodeIDs is a read-only borrow, it never calls back into the Revoker, and it
-// returns in bounded time. Errors wrap ErrRevokeCascadeIncomplete and
-// ErrRevokeCascadeNotRecorded where the cascade fell short.
+// Revoker is the ungated revocation act, implemented over revocation.Service by the
+// composition root. It decides nothing; who may revoke and the record are Revocations'. No
+// adapter holds one: the method names are the identifiers the astguard revocation rule bans
+// in adapter packages. record is revocation.RevocationRecorder's contract: all-or-nothing, a
+// read-only nodeIDs, no call back into the Revoker, bounded time. Errors wrap
+// ErrRevokeCascadeIncomplete and ErrRevokeCascadeNotRecorded where the cascade fell short.
 type Revoker interface {
 	RevokeNodeRecorded(ctx context.Context, nodeID string, record func(nodeIDs []string) error) error
 	RevokeToken(ctx context.Context, tokenID string, record func(nodeIDs []string) error) error
@@ -289,7 +269,7 @@ type AccountStore interface {
 
 // APITokenStore is the API-Token half, narrowed exactly as
 // api.APITokenService was: Verify is deliberately absent — this surface
-// ISSUES credentials, the authenticator CHECKS them, and neither needs the
+// issues credentials, the authenticator checks them, and neither needs the
 // other's power.
 type APITokenStore interface {
 	Mint(ctx context.Context, accountID, name string, ttl time.Duration) (accounts.APIToken, accounts.Plaintext, error)
@@ -306,27 +286,16 @@ type ControlAuthorizer interface {
 	AuthorizeControl(ctx context.Context, p Principal, act ControlAction) error
 }
 
-// Authorizer decides whether p may perform act against sel, and whether p
-// may perform an administrative ControlAction. This seam is how surfaces
-// (MCP, Control API, Admin Console) plug into the pipeline.
-//
-// The two questions live on ONE interface deliberately. They are the same
-// question asked about different objects, and the production implementation
-// (authz.RoleGate) is one object holding one ladder; splitting them into two
-// independently-wired seams is how a deployment ends up with a real gate on
-// dispatch and an allow-all gate on enrollment.
+// Authorizer decides whether p may perform act against sel, and whether p may perform an
+// administrative ControlAction. One interface deliberately: two independently wired seams is
+// how a deployment ends up with a real gate on dispatch and an allow-all gate elsewhere.
 type Authorizer interface {
 	Authorize(ctx context.Context, p Principal, act jobs.Action, sel Selector) error
 	ControlAuthorizer
 }
 
-// allowAllAuthorizer authorizes every request. Only in-package tests install
-// it: NewExecution and NewAccountAdmin refuse it.
-//
-// NewExecution's fail-open guard refuses to build an Execution that pairs this with a
-// real dispatcher, which is what keeps it out of production for BOTH halves
-// of the interface — a Relay whose Freeze anyone may engage is the same class
-// of wiring bug as one whose Raw Exec anyone may run.
+// allowAllAuthorizer authorizes every request. Only in-package tests install it: NewExecution
+// and NewAccountAdmin refuse it, which keeps both halves of the interface out of production.
 type allowAllAuthorizer struct{}
 
 func (allowAllAuthorizer) Authorize(context.Context, Principal, jobs.Action, Selector) error {
@@ -363,42 +332,19 @@ type AuditSink interface {
 	// RecordFreeze records a Freeze engage/release event (ADR-0013).
 	RecordFreeze(ctx context.Context, e FreezeEvent) error
 
-	// RecordCancel records a Job cancel action, attributed to p (v0.0.6
-	// [5/8], owner DECISION 2). Cancellation is durably recorded on each
-	// affected Task via OutcomeCancelled regardless (ADR-0013) — this adds
-	// the principal-attributed audit row so *who* asked for the stop is
-	// queryable, mirroring RecordFreeze. Execution.CancelJob calls this only
-	// after the cancel itself was attempted successfully; see CancelJob's
-	// doc comment.
+	// RecordCancel records a Job cancel, attributed to p, beside the Tasks'
+	// cancelled outcomes, so who asked for the stop is queryable (EX-40).
+	// CancelJob calls it only after the cancel succeeded.
 	RecordCancel(ctx context.Context, p Principal, jobID string) error
 
-	// RecordRead records one metadata-only read-access event (ADR-0025,
-	// including the trail's own read lane): who read, which tool,
-	// what they aimed it at, and when — never the result. tool is a
-	// low-cardinality name (readlane.go's constants); selector, nodeID, and
-	// jobID are whichever of "what was aimed at" apply, empty otherwise.
-	//
-	// *auditsink.Sink already implements exactly this signature
-	// (auditsink.go), so it joins the AuditSink interface rather than
-	// getting its own seam — the same reason Record/RecordFreeze/
-	// RecordCancel are one interface (this file's doc comment above): a
-	// separately-wired read auditor is how a deployment ends up with audited
-	// dispatch and an unaudited trail, and NewExecution's real-dispatcher fail-open
-	// guard (pipeline.go) then covers the read lane for free, with no new
-	// guard to remember.
+	// RecordRead records one metadata-only read-access event (ADR-0025): who read, which
+	// tool, what they aimed it at, and when, never the result. selector, nodeID and jobID are
+	// whichever apply. It is on AuditSink, not its own seam, so a separately wired read
+	// auditor can never leave the trail unaudited while dispatch is audited.
 	RecordRead(ctx context.Context, p Principal, tool, selector, nodeID, jobID string) error
 
-	// RecordAccountAdmin records one Account or API-Token administration act
-	// — creating an Account, changing its role, enabling/disabling
-	// it, or minting/revoking an API Token. It joins this interface rather
-	// than getting its own seam for the same reason RecordRead does: a
-	// separately-wired administration auditor is how a deployment ends up
-	// with audited dispatch and unaudited identity changes, and NewExecution's
-	// real-dispatcher/NewReadLane fail-open guards then cover it for free.
-	//
-	// Reads (Accounts/Account/APITokens) never call this — see
-	// accountadmin.go's file header for why that is load-bearing, not an
-	// oversight.
+	// RecordAccountAdmin records one Account or API-Token administration act. It is on
+	// AuditSink for the same reason RecordRead is. A successful read never calls it.
 	RecordAccountAdmin(ctx context.Context, p Principal, e AccountAdminEvent) error
 }
 
@@ -419,8 +365,8 @@ const (
 )
 
 // AccountAdminEvent is what accountadmin.go passes to
-// AuditSink.RecordAccountAdmin. THE STRUCT HAS NO FIELD A Plaintext COULD
-// OCCUPY — the mint audit row's guarantee, expressed as a type: MintAPIToken
+// AuditSink.RecordAccountAdmin. The struct has no field a Plaintext could
+// occupy — the mint audit row's guarantee, expressed as a type: MintAPIToken
 // records TokenID here, never the minted credential.
 type AccountAdminEvent struct {
 	Kind AccountAdminKind
@@ -439,7 +385,7 @@ type AccountAdminEvent struct {
 	// package's import allowlist stays unaffected either way. Without it the
 	// trail cannot answer "was this Account created as a machine identity",
 	// which matters on a compromise — the account_id/account_name/role
-	// columns already on this event describe the TARGET, never the acting
+	// columns already on this event describe the target, never the acting
 	// Principal, and Kind is the fourth fact about that target.
 	AccountKind string
 
@@ -467,50 +413,24 @@ const (
 	// caller directly.
 	AuditKindPlan
 
-	// AuditKindApprovalRequested is a dispatch parked for a human (ADR-0027):
-	// Principal, Selector, and Action are set exactly as for a dispatch, plus
-	// ApprovalID and PlanHash, and Reason carries the Relay-authored summary.
-	// JobID and Results are empty — nothing ran and no Job exists yet.
-	//
-	// It is a distinct kind rather than a Refusal because it is not one:
-	// nothing was denied. Filing parks under refusals would make the approval
-	// mechanism look like breakage on every dashboard that counts them, which
-	// is how a safety feature gets switched off.
+	// AuditKindApprovalRequested is a dispatch parked for a human (ADR-0027): set as for a
+	// dispatch plus ApprovalID and PlanHash, Reason the Relay-authored summary, no JobID or
+	// Results. Not a Refusal: nothing was denied.
 	AuditKindApprovalRequested
 
 	// Reserved: this value is never written, so no later AuditKind value moves.
 	_
 
-	// AuditKindApprovalPendingObserved is a re-drive of a dispatch that is
-	// ALREADY parked: checkApproval found an existing pending Request
-	// rather than creating one. Fields are set exactly as for
-	// AuditKindApprovalRequested — ApprovalID and PlanHash name the request the
-	// caller bounced off.
-	//
-	// It is a distinct kind because re-driving is how a caller polls while
-	// waiting, and filing every poll as approval_requested would let the trail
-	// inflate until "how many approvals were asked for" needs de-duplication to
-	// answer — and would bury a genuine second request among the polls. Kept as
-	// a record at all (rather than silently dropped, as the notifier correctly
-	// does) because an AI-agent hammering a parked request is something an auditor
-	// plausibly wants to see; it just isn't a repeat ask.
+	// AuditKindApprovalPendingObserved is a re-drive of a dispatch already parked, fields set
+	// as for AuditKindApprovalRequested. Its own kind, so polls never inflate the count of
+	// asks, and still recorded, so an AI-agent hammering a parked request stays visible.
 	AuditKindApprovalPendingObserved
 
-	// AuditKindApprovalDecided is one recorded answer to a parked dispatch
-	// (ADR-0027): Principal is the decider, ApprovalID and PlanHash name
-	// what they answered, and Reason states the answer, the resulting request
-	// state, and the decider's own note.
-	//
-	// Selector, Action, JobID, and Results are all empty. A decision is not a
-	// dispatch and does not describe one — it is an act on the approval object,
-	// and the Job it eventually releases is joined through ApprovalID rather
-	// than by copying the Action into a second place where the two could
-	// disagree.
-	//
-	// Every decision is recorded, approving or denying.
-	//
-	// ApprovalAnswer and DecisionChannel are set by DecideApproval on
-	// this kind only.
+	// AuditKindApprovalDecided is one recorded answer, approving or denying, to a parked
+	// dispatch (ADR-0027): Principal is the decider, ApprovalID and PlanHash name what was
+	// answered, Reason states the answer and note, and ApprovalAnswer and DecisionChannel are
+	// set on this kind only. Selector, Action, JobID and Results are empty: the released Job
+	// joins through ApprovalID, never a second copy of the Action that could disagree.
 	AuditKindApprovalDecided
 
 	// AuditKindDispatchIntent is a Job's dispatch intent: Principal,
@@ -529,15 +449,9 @@ const (
 	AuditKindJobHalt
 )
 
-// ApprovalAnswer is the structured answer a Decision carries. package
-// capability may not import internal/audit (.golangci.yml's
-// capability-imports rule), so this mirrors — rather than shares —
-// audit.ApprovalAnswer*; auditsink, the one package that imports capability,
-// audit, AND approval, pins the two vocabularies equal.
-//
-// ApprovalAnswerUnrecorded (the zero value) means "no answer" — an AuditEntry
-// a kind writes without one — and NEVER "denied": "no value" is not "a value
-// that means no".
+// ApprovalAnswer is the structured answer a Decision carries, mirroring audit.ApprovalAnswer*
+// (auditsink pins the two equal). ApprovalAnswerUnrecorded, the zero value, means "no answer",
+// never "denied".
 type ApprovalAnswer string
 
 const (
@@ -546,24 +460,10 @@ const (
 	ApprovalAnswerDenied     ApprovalAnswer = "denied"
 )
 
-// AuditEntry is everything the pipeline knows about one Run call, passed to
-// AuditSink.Record. Principal is threaded through here so every future real
-// AuditSink can attribute the entry without the pipeline itself needing to
-// know audit's storage shape.
-//
-// For AuditKindDispatch, JobID and Results are set and Reason is empty. For
-// AuditKindRefusal (authz-deny, cap-reject, a zero-match dispatch
-// (no_nodes_matched), or CancelJob's machine-Account scoping),
-// Reason is set and Results is empty — the dispatcher was never reached —
-// but JobID is NOT always empty: refuseControl's role-floor refusal leaves
-// it empty (it precedes any existence check, so the id is unvalidated caller
-// text), while refuseCancel's machine-scoping refusal sets it to the store's
-// own echo of the Job authorizeMachineCancel's lookup actually found — never
-// a caller-supplied id the Relay never validated.
-// For AuditKindPlan, only Principal/Selector/Action are set — JobID,
-// Results, and Reason are all empty, since a Plan never dispatches (no
-// Job/Task exists to reference) even when it reports a would-be-rejected
-// cap/Freeze/no-Nodes-matched condition.
+// AuditEntry is everything the pipeline knows about one call, passed to AuditSink.Record.
+// AuditKindDispatch sets JobID and Results. AuditKindRefusal sets Reason, never Results, and
+// a JobID only from refuseCancel when the store confirmed that Job, never caller text.
+// AuditKindPlan sets only Principal, Selector and Action, whatever it reports.
 type AuditEntry struct {
 	Kind      AuditKind
 	Principal Principal
@@ -620,7 +520,7 @@ type FreezeEvent struct {
 	Asserted  Assertions
 }
 
-// noopAuditSink is the v0.0.5 default: nothing is recorded.
+// noopAuditSink records nothing. Only in-package tests install it.
 type noopAuditSink struct{}
 
 func (noopAuditSink) Record(context.Context, AuditEntry) error {
@@ -643,16 +543,9 @@ func (noopAuditSink) RecordAccountAdmin(context.Context, Principal, AccountAdmin
 	return nil
 }
 
-// FreezeStore is the persisted, Relay-wide emergency stop (ADR-0013): "I
-// don't trust what's driving this, stop dispatching everything." Execution.Run
-// consults Frozen before every dispatch (both risk classes); EngageFreeze/
-// ReleaseFreeze call Engage/Release. This seam takes only a context, so it is
-// allowlist-safe for capability's import-boundary guard
-// (.golangci.yml's capability-imports rule); the SQLite-backed
-// implementation (internal/store, behind internal/freeze.Repository, whose
-// method set mirrors this one) is wired in via NewControl, kept out of
-// package capability for the same import-boundary reason as Conduit/
-// AuditSink.
+// FreezeStore is the persisted, Relay-wide emergency stop (ADR-0013). Execution.Run consults
+// Frozen before every dispatch, both risk classes; EngageFreeze and ReleaseFreeze call
+// Engage and Release. The store-backed implementation is wired in via NewControl.
 type FreezeStore interface {
 	// Frozen reports whether the Freeze is currently engaged.
 	Frozen(ctx context.Context) (bool, error)
@@ -665,11 +558,8 @@ type FreezeStore interface {
 	Release(ctx context.Context, principal, reason string) error
 }
 
-// noopFreezeStore is the v0.0.5 default: "never frozen". This is a missing
-// stop-button, not a fail-open of authz/cap/audit — but see NewExecution's fail-open
-// guard (pipeline.go), which requires a real FreezeStore alongside a real
-// dispatcher for exactly that reason: an un-stoppable real executor is the
-// same class of composition-root wiring bug.
+// noopFreezeStore is "never frozen": a missing stop button, so NewExecution refuses it beside
+// a real dispatcher (checkRealDispatch).
 type noopFreezeStore struct{}
 
 func (noopFreezeStore) Frozen(context.Context) (bool, error) {
@@ -698,7 +588,7 @@ const (
 
 	// RefusalPendingApproval counts dispatches parked for a human (ADR-0027).
 	// It rides the refusal counter because it is a "did not dispatch" outcome
-	// and belongs on the same dashboard, but it is NOT a refusal: nothing was
+	// and belongs on the same dashboard, but it is not a refusal: nothing was
 	// denied. Kept a distinct value precisely so an operator can tell "the
 	// gate is working" apart from "the fleet is rejecting work".
 	RefusalPendingApproval
@@ -750,19 +640,9 @@ const (
 	JobCancelled
 )
 
-// JobEvent is one Job-grained transition, published through JobEventSink.
-// Purely observational, exactly like MetricsSink's doc above: it must never
-// affect a dispatch decision, and nothing here can — it is built and
-// published AFTER the decision it describes was already made.
-//
-// Outcomes carries per-outcome COUNTS — never []NodeResult. This is
-// deliberate and is the second place (alongside internal/events itself)
-// the no-read-output property is made structural: NodeResult carries
-// Stdout/Stderr (dispatch.go), and the audit path already proves how easily
-// output rides along on a "Job-grained" record (AuditEntry.Results,
-// auditsink copies Stdout/Stderr verbatim). Counts are the Job-grained
-// fact; the internal/eventsink adapter that maps this onto the bus
-// never holds output at all.
+// JobEvent is one Job-grained transition, published through JobEventSink after the decision
+// it describes, so it can never affect one. Outcomes carries per-outcome counts, never
+// []NodeResult, which carries output: the event path never holds read output at all.
 type JobEvent struct {
 	Transition JobTransition
 	JobID      string
@@ -785,7 +665,7 @@ type noopJobEventSink struct{}
 
 func (noopJobEventSink) RecordJob(JobEvent) {}
 
-// PolicyViewSource is the DISPLAY-ONLY read of a Node's daemon-reported
+// PolicyViewSource is the display-only read of a Node's daemon-reported
 // effective Policy (policyview.Cache). Get only — Set is deliberately
 // absent, so the lane structurally cannot write a Node's reported Policy
 // (invariant 2, ADR-0002): the Tunnel handler is the only writer and it
@@ -797,24 +677,16 @@ type PolicyViewSource interface {
 	Get(nodeID string) (policyview.Snapshot, bool)
 }
 
-// TemplateVocabularySource is the read of a Node's daemon-reported Template
-// Operation vocabulary (nodevocab.Cache): displayed by the read lane,
-// and read by template.go to decide a Template dispatch's fan-out and risk
-// class (ADR-0042) — never to decide an allow or a deny (invariant 12).
-// Get only, for the same reason PolicyViewSource's is: the concrete
-// *nodevocab.Cache pointer (which carries Set) stays with the Tunnel handler
-// and the composition root, never this package. A nil seam means "not
-// wired": DescribeNode and ListOperations report Reported=false for it
-// rather than an empty vocabulary, and a Template dispatch excludes every
-// Node.
+// TemplateVocabularySource is the read of a Node's daemon-reported Template vocabulary:
+// displayed by the read lane, and read to decide a Template dispatch's fan-out and class
+// (ADR-0042), never an allow or a deny (invariant 12). Get only: the writable cache stays
+// with the Tunnel handler. A nil seam reports Reported=false and excludes every Node.
 type TemplateVocabularySource interface {
 	Get(nodeID string) (nodevocab.Snapshot, bool)
 }
 
-// FrozenError is returned by Execution.Run when the Relay-wide Freeze is
-// engaged: dispatch is refused before any Task is sent. It is exported and
-// typed so a surface can recognize a Freeze refusal via errors.As without
-// string-matching (mirrors CapExceededError, caps.go).
+// FrozenError is returned by Execution.Run when the Relay-wide Freeze is engaged: dispatch is
+// refused before any Task is sent. A surface recognizes it via errors.As.
 type FrozenError struct{}
 
 func (*FrozenError) Error() string {

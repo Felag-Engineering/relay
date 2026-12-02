@@ -4,7 +4,7 @@ import "golang.org/x/mod/semver"
 
 // Outdated reports whether a Node's reported daemon version is below the
 // Relay's configured minimum (ADR-0014). An empty minimum means the gate is
-// off — always false. A malformed or empty reported version fails CLOSED:
+// off — always false. A malformed or empty reported version fails closed:
 // it is treated as outdated whenever a minimum is configured. A malformed
 // minimum is treated defensively — a misconfigured gate must never silently
 // flag the whole fleet as outdated — so it returns false.

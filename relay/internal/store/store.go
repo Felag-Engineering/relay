@@ -3,12 +3,9 @@
 // trail, and the Relay-wide Freeze, so all of them survive a restart
 // (ADR-0004, ADR-0013).
 //
-// This package is the ONLY place database/sql (and modernc.org/sqlite) may
-// appear in the Relay. Its accessors return the domain interfaces defined in
-// internal/registry, internal/jobs, internal/audit, and internal/freeze —
-// never a concrete SQL-backed type — so a later Postgres swap is a change to
-// this package alone, with no caller changes (per the original milestone's
-// deferred-Postgres note).
+// This package is the only place database/sql (and modernc.org/sqlite) may
+// appear in the Relay. Its accessors return the domain interfaces of
+// internal/registry, jobs, audit and freeze, never a concrete SQL type.
 package store
 
 import (
@@ -50,11 +47,9 @@ type Store struct {
 // Option configures a Store at Open time.
 type Option func(*Store)
 
-// WithMaxNodes caps the number of Nodes the registry will accept via INSERT.
-// When the cap is reached, Upsert returns registry.ErrAtCapacity for new
-// Nodes; updates to existing Nodes are always allowed. Pass 0 (the default)
-// to leave the registry unbounded. This mirrors registry.WithMaxNodes; the
-// cap now lives here because the registry it applies to is store-backed.
+// WithMaxNodes caps the number of Nodes the registry will accept via INSERT;
+// at the cap Upsert returns registry.ErrAtCapacity for a new Node, and an
+// update is always allowed. 0 (the default) means unbounded.
 func WithMaxNodes(n int) Option {
 	return func(s *Store) {
 		s.maxNodes = func() int { return n }
@@ -87,13 +82,8 @@ func WithMinDaemonVersionSource(src func() string) Option {
 	return func(s *Store) { s.minDaemonVersion = src }
 }
 
-// WithLogger overrides the Store's logger seam (production default:
-// slog.Default()), used to warn once per Open when schema_migrations holds
-// a version newer than this binary ships (migrate's tolerate-don't-refuse
-// posture). A nil l falls back to slog.Default(), mirroring
-// auditsink.WithLogger. Exists so a test can assert the warning actually
-// fires, with its attributes, rather than only that Open/migrate returns
-// nil.
+// WithLogger overrides the Store's logger (default slog.Default(), also for a
+// nil l), which carries Open's startup warnings.
 func WithLogger(l *slog.Logger) Option {
 	return func(s *Store) {
 		if l == nil {
@@ -108,42 +98,14 @@ func WithLogger(l *slog.Logger) Option {
 // sqliteDSN) rather than a one-shot pragma, since it is per-connection.
 const busyTimeoutMillis = 5000
 
-// sqliteDSN builds the modernc.org/sqlite DSN for path, with foreign_keys and
-// a busy_timeout applied through the driver's _pragma query parameter rather
-// than a one-shot db.Exec, and _txlock=immediate so every transaction takes
-// the write lock at BEGIN. Both pragmas are per-connection SQLite state: a
-// pragma run once through Exec applies only to whichever connection the pool
-// happens to hand back, and is silently lost on any connection database/sql
-// opens afterwards (to replace one it discarded, or to grow the pool). The
-// driver instead runs every _pragma value as "pragma <value>" on each new
-// connection it opens (modernc.org/sqlite's applyQueryParams), so a
-// replacement connection gets both settings exactly like the first one.
-//
-// The DSN is built as an escaped "file:" URI, not path+"?_pragma=...", for
-// two reasons. First, the driver only treats the string as a URI — and lets
-// SQLite's own URI parser decode %-escapes in the path — when it starts with
-// "file:"; otherwise it parses the DSN itself and cuts the path at the FIRST
-// "?", so a path containing "?" (or "#", "%", a space) would either be
-// truncated or would eat the pragma parameters. EscapedPath, not
-// url.URL.String(), does that escaping: String() renders a relative path as
-// "file://path/...", which SQLite reads as a URI authority rather than part
-// of the path. filepath.Abs guards the same case for a relative path or one
-// starting with "//", and resolves a relative path against the working
-// directory, matching sql.Open on a plain path.
-//
-// _txlock=immediate makes every transaction database/sql begins as
-// "BEGIN IMMEDIATE", taking the write lock at BEGIN. busy_timeout does not
-// cover a deferred transaction's read-to-write upgrade: SQLite returns
-// SQLITE_BUSY at once (SQLITE_BUSY_SNAPSHOT in WAL mode) instead of invoking
-// the busy handler, so a Hello upsert racing another process would fail
-// fast. A read-only transaction must opt out with sql.TxOptions{ReadOnly:
-// true}. SetMaxOpenConns(1) serialises only this process; "relay init"
-// opens the same file from another process, so cross-process safety is
-// busy_timeout plus IMMEDIATE.
-//
-// sqliteDSN assumes a POSIX path (as does the rest of this package and its
-// production deployment target); it has not been exercised against a
-// Windows-style path such as a DOS drive letter or UNC prefix.
+// sqliteDSN builds the modernc.org/sqlite DSN for path. foreign_keys and
+// busy_timeout go through _pragma, which the driver applies to every new
+// connection, unlike a one-shot Exec. _txlock=immediate makes every
+// transaction BEGIN IMMEDIATE, because busy_timeout does not cover a deferred
+// read-to-write upgrade and "relay init" opens the file from another process;
+// a read-only transaction opts out with sql.TxOptions{ReadOnly: true}. The DSN
+// is an escaped absolute "file:" URI so a "?", "#", "%" or space in the path
+// survives. POSIX paths only.
 func sqliteDSN(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -159,18 +121,9 @@ func sqliteDSN(path string) (string, error) {
 	return "file:" + u.EscapedPath() + "?" + q.Encode(), nil
 }
 
-// Open opens (creating if necessary) the SQLite database at path, applies
-// pragmas for correctness on a single-writer workload, restricts the pool to
-// a single connection so SQLite's single-writer constraint is never raced,
-// and applies every embedded migration that has not yet been applied.
-//
-// foreign_keys, busy_timeout and _txlock=immediate are set through the DSN
-// (sqliteDSN) rather than a one-shot Exec, because they are per-connection:
-// every connection the pool opens, including one opened to replace a
-// discarded connection, gets all three. journal_mode=WAL is different — it is a property of the
-// database file itself, so once one connection sets it every later
-// connection to that file is already in WAL — and is applied once below with
-// a plain Exec.
+// Open opens (creating if necessary) the SQLite database at path, restricts
+// the pool to one connection, sets WAL once (a property of the file, unlike
+// the per-connection DSN pragmas), and applies every pending migration.
 func Open(path string, opts ...Option) (*Store, error) {
 	// SQLite does not create missing parent directories itself (nor does the
 	// WAL journal_mode pragma), so create it first. 0o700 also keeps the
@@ -191,12 +144,9 @@ func Open(path string, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite database %q: %w", path, err)
 	}
 
-	// A single connection is the simplest correctness guarantee for the
-	// write path at this stage: SQLite allows only one writer at a time, and
-	// serializing all access through one *sql.DB connection avoids
-	// SQLITE_BUSY races within this process (cross-process safety is
-	// busy_timeout plus _txlock=immediate, see sqliteDSN) without a
-	// connection-pool-aware retry strategy.
+	// One connection serialises all access in this process, so SQLite's single
+	// writer is never raced; cross-process safety is busy_timeout plus
+	// _txlock=immediate (sqliteDSN).
 	db.SetMaxOpenConns(1)
 
 	// sql.Open is lazy and never dials, so a bad DSN or a failing
@@ -224,20 +174,11 @@ func Open(path string, opts ...Option) (*Store, error) {
 		db.Close() //nolint:errcheck
 		return nil, fmt.Errorf("migrate %q: %w", path, err)
 	}
-	// Migration 28 chains every audit row present when it runs, exactly once. There is
-	// deliberately no re-chaining here on every Open: it would vouch for any row
-	// inserted outside the chain since the last boot.
+	// Migration 28 chains every audit row present when it runs, once. Never
+	// re-chain on Open: it would vouch for rows inserted outside the chain.
 
-	// Diagnostic only, and deliberately after everything that can fail: it
-	// returns nothing and never gates startup (migrate's
-	// tolerate-don't-refuse posture). It shares s.logger, set above before
-	// migrate, so a caller's WithLogger sees it exactly as it sees the
-	// schema-newer-than-binary warning.
-	//
-	// It touches no audit row. The one thing it can write is its own
-	// audit_shape_alert row (0025), which is how a warning about a
-	// rolled-back binary survives the hundred appends that would otherwise
-	// bury the evidence; a failure to write it is logged, not returned.
+	// Diagnostic only, after everything that can fail: it never gates startup,
+	// and the only row it can write is its own audit_shape_alert.
 	warnOnLegacyAuditTimestamps(context.Background(), db, s.logger)
 
 	return s, nil
@@ -248,18 +189,9 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// Registry returns the SQLite-backed registry.Repository.
-//
-// MEMOISED, unlike the other repositories on this Store, and deliberately so:
-// the registry holds one piece of state that is not in SQLite — the
-// live Tunnel set behind SetConnected/Node.Connected. Handing out a fresh
-// instance per call would give each caller its own empty connection set, so the
-// transport would mark a Node connected on one object while a screen read
-// connectedness off another and rendered the whole fleet offline.
-//
-// The other accessors here are stateless wrappers over *sql.DB and are correct
-// to construct per call; this one is not, and the difference is worth the
-// asymmetry rather than making every caller remember to share one.
+// Registry returns the SQLite-backed registry.Repository. Unlike the other
+// accessors it is memoised: the registry holds the live Tunnel set in memory,
+// and a fresh instance per call would give each caller its own empty one.
 func (s *Store) Registry() registry.Repository {
 	s.regOnce.Do(func() {
 		s.reg = &sqliteRegistry{
@@ -273,22 +205,12 @@ func (s *Store) Registry() registry.Repository {
 	return s.reg
 }
 
-// LabelsDeclined returns the read-back label filter's live counters:
-// the number of stored pairs getNode's wellFormedLabels has declined to
-// serve so far this process, by namespace. This is the read side of
-// relay_labels_declined_total. The tag namespace is counted on the same filter
-// but not exported: no tag row can predate its gate, so a decline there means
-// a row written around the store.
-//
-// The atomics live in internal/store, on sqliteRegistry, because the
-// increment site is the SQLite read-back filter itself; internal/metrics
-// reads them through a GaugeSources closure exactly as it already reads
-// registry.Count, so neither package imports the other (metrics' package doc
-// pins its dependencies to capability + jobs).
-//
-// Calls s.Registry() first to force regOnce: a /metrics scrape can be the
-// first caller to ever touch the registry, and the counters live on the
-// memoised *sqliteRegistry, not on Store itself.
+// LabelsDeclined returns how many stored pairs getNode's read-back filter has
+// declined this process, by namespace: the read side of
+// relay_labels_declined_total. Tags are counted but not exported, since no
+// tag row can predate its gate. It calls s.Registry() first because a
+// /metrics scrape can be the first caller, and the counters live on the
+// memoised registry.
 func (s *Store) LabelsDeclined() (node, relay int64) {
 	s.Registry()
 	return s.reg.declined[nsNode].Load(), s.reg.declined[nsRelay].Load()
@@ -320,7 +242,7 @@ func (s *Store) AuditChain() audit.ChainHeadReader {
 
 // AuditQueries returns the SQLite-backed audit.QueryRepository — the trail's
 // filtered/paginated/aggregating read lane, the capability layer's
-// seam for it. Backed by the SAME *sqliteAudit type as Audit(): the two are
+// seam for it. Backed by the same *sqliteAudit type as Audit(): the two are
 // deliberately separate interfaces (append+by-key vs. query-only), not
 // separate implementations, so there is exactly one place the audit table's
 // SELECT logic lives.

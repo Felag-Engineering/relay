@@ -8,16 +8,11 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/accounts"
 )
 
-// temporarypasswords.go holds the admin acts of ADR-0045: creating a human
-// Account with a Relay-generated temporary password, and re-issuing one while
-// the Account's human has never set their own. Only the Console is handed this
-// object, so the Control API creates humans with no password and MCP has none
-// (ADR-0045 decision 11, the narrowing invariant 10 allows an adapter).
-//
-// The plaintext exists only in the TemporaryPassword returned to the caller.
-// It is hashed here and the recorder receives the hash alone, so no audit
-// record, event or store call can carry it; every error path returns the zero
-// TemporaryPassword.
+// The admin acts of ADR-0045: creating a human Account with a Relay-generated temporary
+// password, and re-issuing one until its human sets their own. Only the Console is handed
+// this object (ADR-0045 decision 11). The plaintext exists only in the returned
+// TemporaryPassword; the recorder receives the hash alone, and every error path returns the
+// zero value.
 
 // ErrTemporaryPasswordsUnavailable means temporary passwords are not
 // configured on this Relay.

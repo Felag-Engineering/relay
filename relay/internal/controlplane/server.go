@@ -53,15 +53,10 @@ type Config struct {
 	// the fleet, control-plane faces operators/AI — ADR-0009).
 	Addr string
 	// GetCertificate supplies the server certificate presented on the
-	// control-plane listener, asked once per handshake. The composition root
-	// hands it the same certificate the node plane presents (ADR-0031 §1) and
-	// re-issues it before it expires (ca.ServerCertificate, ADR-0031 §5). This
-	// listener's tls.Config stays its own and never asks for a client
-	// certificate.
-	//
-	// A callback rather than a tls.Certificate value: a certificate handed
-	// over once expires while the process still runs, which is how a Relay up
-	// longer than its leaf's lifetime came to serve a dead certificate.
+	// control-plane listener, asked once per handshake: the same certificate the
+	// node plane presents (ADR-0031), re-issued before it expires. A callback, not
+	// a value, so a long-running Relay never serves an expired leaf. This
+	// listener's tls.Config never asks for a client certificate.
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 	// RootRedirect, when set, answers exactly GET / with a redirect to this local
@@ -120,18 +115,12 @@ func New(cfg Config, authn *Authenticator) *Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/ping", handlePing)
 
-	// What answers before authentication, each registered here on `public` and
-	// wrapped around the authenticated mux rather than punched through it (the
-	// same shape as the daemon plane's single `certless` exemption for Enroll,
-	// internal/transport):
-	//   - RFC 9728 protected-resource metadata (ADR-0024). It has to be reachable
-	//     without a credential, because it tells a harness *how to get one*. It
-	//     discloses an issuer URL and a resource identifier, both public by
-	//     definition, and 404s when no IdP is configured.
-	//   - The health bit: serving or not serving, nothing else. It reads nothing
-	//     from the request (package health).
-	//   - The fixed GET / redirect (Config.RootRedirect), which reads nothing from
-	//     the request.
+	// What answers before authentication is registered here on `public`, wrapped
+	// around the authenticated mux rather than punched through it:
+	//   - RFC 9728 protected-resource metadata (ADR-0024): it tells a harness how
+	//     to get a credential, discloses only public identifiers, and 404s with no IdP.
+	//   - The health bit: serving or not, reading nothing from the request.
+	//   - The fixed GET / redirect (Config.RootRedirect).
 	//   - The Console's sign-in page, through Middleware's public predicate.
 	// Everything else on this listener goes through Middleware.
 	authenticated := authn.Middleware(mux)

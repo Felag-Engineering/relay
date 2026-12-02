@@ -1,16 +1,10 @@
 package console
 
-// banner.go fills the one slot in which the Console speaks about THE CONTROL
-// PLANE rather than about Nodes.
-//
-// Every other surface answers one of the four questions, and the four questions
-// are questions about machines. That leaves the product's two most catastrophic
-// failure modes with nowhere to appear: the fleet-wide Freeze, and the
-// certificates every other screen silently depends on. A Console full of green
-// Nodes while dispatch is halted is the failure this slot exists to prevent.
-//
-// Nothing here is configuration and nothing here is editable (invariant 11).
-// These are operational alarms.
+// banner.go fills the one slot in which the Console speaks about the control
+// plane rather than about Nodes: the fleet-wide Freeze and the certificates
+// every other screen silently depends on. A Console full of green Nodes while
+// dispatch is halted is the failure this slot exists to prevent. Nothing here
+// is configuration or editable (invariant 11); these are operational alarms.
 
 import "net/http"
 
@@ -38,7 +32,7 @@ func banner(d Deps, r *http.Request) *Banner {
 	if !frozen {
 		return nil
 	}
-	// State what is STILL TRUE. An emergency stop that reads as a total outage
+	// State what is still true. An emergency stop that reads as a total outage
 	// gets released in a panic by the next person to look at it, which is
 	// exactly the moment nobody should be releasing it.
 	return &Banner{

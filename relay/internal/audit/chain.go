@@ -90,18 +90,13 @@ func ParseChainAnchor(s string) (ChainAnchor, error) {
 // store depends on this package.
 const canonicalTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
-// CanonicalBytes is the v1 encoding of r that the chain hashes. Each of the
-// 31 base fields is written as uint32be(len) followed by its bytes, in a fixed
-// order. A record that carries a Policy rule reference then appends one
-// optional trailing group: the tag "policy_rule", the pass and section as
-// length-prefixed strings, and the index and line as two's-complement uint64s.
-// A record without one writes no group, so its bytes are exactly the 31 fields,
-// as they were before the group existed: that is what lets a trail written
-// before the group verify beside rows written after it. The base fields are
-// self-delimiting, so whether bytes follow PlanHash is unambiguous. It encodes
-// the decoded Record, so two stored spellings of one Record (NULL and ” for
-// an empty string, two renderings of one instant) hash alike; nil and empty
-// maps, slices and byte slices are the same.
+// CanonicalBytes is the v1 encoding of r that the chain hashes: each of the
+// 31 base fields as uint32be(len) and its bytes, in a fixed order, then an
+// optional "policy_rule" group (pass and section length-prefixed, index and
+// line as two's-complement uint64s) only when r carries a Policy rule
+// reference, so older rows still verify. It encodes the decoded Record, so
+// two stored spellings of one value (NULL and "", two renderings of one
+// instant, nil and empty collections) hash alike.
 func CanonicalBytes(r Record) []byte {
 	var b []byte
 	field := func(s string) {
@@ -195,7 +190,7 @@ type BreakReason string
 
 const (
 	// BreakSeqGap: a row's seq is not the previous seq + 1. The break is
-	// reported against the row AFTER the gap, since that is the only row the
+	// reported against the row after the gap, since that is the only row the
 	// walk can see; Detail names the seq that was expected.
 	BreakSeqGap BreakReason = "seq_gap"
 	// BreakPrevMismatch: prev_hash is not the previous row's hash.

@@ -13,15 +13,11 @@ import (
 // surface (invariant 11).
 const DefaultCheckpointInterval = 5 * time.Minute
 
-// Checkpointer periodically logs the audit chain's head. The line is
-// the ADR-0025 metadata stream's anchor: it carries the chain format, a seq and
-// a hash and nothing about any record's content. An operator who keeps these
-// lines in their log pipeline can later pass any of them to
-// relay-audit-verify -expect SEQ:HASH, which detects tail truncation and
-// re-chaining that the chain alone cannot.
-//
-// It is a log line and not an audit row on purpose: a checkpoint inside the
-// chain it anchors cannot anchor that chain.
+// Checkpointer periodically logs the audit chain's head: the chain format, a
+// seq and a hash, and nothing about any record's content (ADR-0025). Kept
+// lines can be passed to relay-audit-verify -expect SEQ:HASH to detect tail
+// truncation and re-chaining. It is a log line, not an audit row, because a
+// checkpoint inside the chain cannot anchor it.
 type Checkpointer struct {
 	reader   audit.ChainHeadReader
 	interval time.Duration

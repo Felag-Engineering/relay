@@ -7,17 +7,11 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/capability"
 )
 
-// Asserted-attribution request headers (ADR-0027
-// decision 10; docs/specs/approval.md).
-//
-// Headers rather than tool arguments or a request-body field, for three
-// reasons. They are uniform across both surfaces — MCP rides Streamable HTTP,
-// so one mechanism covers MCP tool calls and /api/v1 calls identically. They
-// are set by the *harness* rather than chosen by the model, which does not
-// make them trustworthy but does make them meaningfully less
-// model-influenced. And `traceparent` is already a standard header (W3C Trace
-// Context), so accepting it anywhere else would be inventing a second spelling
-// for something the ecosystem already agrees on.
+// Asserted-attribution request headers (ADR-0027; docs/specs/approval.md).
+// Headers rather than tool arguments or a body field: one mechanism covers MCP
+// (Streamable HTTP) and /api/v1 alike; the harness sets them rather than the
+// model, which makes them less model-influenced though not trustworthy; and
+// `traceparent` is already the W3C Trace Context spelling.
 const (
 	// HeaderTraceparent is the standard W3C Trace Context header, taken
 	// verbatim under its own name.

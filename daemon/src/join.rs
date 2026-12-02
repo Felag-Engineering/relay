@@ -1,49 +1,23 @@
-//! `relay-daemon join`: enrolls this Node, in the process that read the join
-//! string (DI-42). It reads the join string from a prompt with echo off, or from
-//! standard input, never from its arguments; pins the Relay's CA from the string's
-//! fingerprint and enrolls through `relay_transport`'s pinned enrollment path
-//! (`enroll::ensure_enrolled`); persists the identity and the Relay address; then
-//! enables and starts the unit through `systemctl` (the spawn is in
-//! [`systemctl`]). The daemon reads no join string, so the string is written
-//! nowhere and never sits in an environment: the environment file is read here,
-//! never written.
+//! `relay-daemon join`: enrolls this Node in the process that read the join string
+//! (DI-42). The string comes from a no-echo prompt or standard input, never argv;
+//! the CA is pinned from its fingerprint and enrollment goes through
+//! `enroll::ensure_enrolled`; then the unit is enabled and started ([`systemctl`]).
+//! The string is written nowhere and never enters an environment.
 //!
-//! Settings. When the environment file exists it governs, as it does for
-//! `relay-daemon.service`, and a process-environment value for a setting `join`
-//! reads that the file does not assign identically is refused before anything is
-//! read. Without an environment file the process environment governs. `join`
-//! parses a subset of systemd's `EnvironmentFile=` grammar and refuses what lies
-//! outside it: a value it reads that holds a backslash or an unbalanced quote, and
-//! any line ending in a backslash. It reads one file; an `Environment=` or extra
-//! `EnvironmentFile=` in a drop-in can still give the unit a `RELAY_STATE_DIR` it
-//! never sees.
+//! Settings: an existing environment file governs, as for the unit, and a
+//! process-environment value it does not assign identically is refused. Only a
+//! subset of systemd's `EnvironmentFile=` grammar is parsed; a backslash, an
+//! unbalanced quote or a continuation line is refused.
 //!
-//! Order. Every refusal happens before the join string is read and before any
-//! dial, and writes nothing. An existing state directory is checked before anything
-//! in it is read: it is refused if it is a symlink, group- or world-writable, or
-//! owned by neither root nor the user `join` runs as, and `relay_addr` is opened
-//! without following a symlink under the same owner and mode rule. An existing
-//! identity is found next, so a rerun by config management exits 0 whatever its
-//! shell exports. After the read, `join` takes an exclusive lock on the state
-//! directory and looks for an identity again, so a second `join` is refused while
-//! the first runs and one that lost the race finds the first's identity. The
-//! enrollment then races an interrupt: a failed or interrupted enrollment removes
-//! what `join` created and restores what it changed, so the state directory is as
-//! it was found, and the message says what, if anything, could not be put back. A SIGKILL cannot be caught; one inside the
-//! persist leaves a partial identity, which every rerun refuses with the missing
-//! files named.
+//! Order: every refusal precedes reading the string and any dial, and writes
+//! nothing. An existing state directory that is a symlink, group- or
+//! world-writable, or owned by neither root nor the caller is refused. An existing
+//! identity exits 0. After the read, an exclusive lock serialises `join`s, and a
+//! failed or interrupted enrollment restores the directory as found.
 //!
-//! The unit is started only where systemd runs and only for the state directory
-//! the unit reads. Signals: SIGINT, SIGTERM and SIGHUP are caught from the end of
-//! the read to the end of the run, so a Ctrl-C during `systemctl` reaches
-//! `systemctl` (the foreground group) and `join` waits for it to exit.
-//!
-//! The join string is held as the redacting `JoinString` once decoded, and every
-//! buffer this module owns that holds its text is wiped when dropped. Standard
-//! input is read unbuffered and the decoder is wiped; the enroller's copy is wiped
-//! only if enrollment ends before the request is built. The copies inside prost,
-//! tonic, h2 and rustls cannot be wiped. No message this module prints carries the
-//! join string or any part of it.
+//! The decoded string is the redacting `JoinString`; every buffer this module owns
+//! that holds its text is wiped on drop (copies inside prost, tonic, h2 and rustls
+//! cannot be). No message carries any part of it.
 
 mod systemctl;
 

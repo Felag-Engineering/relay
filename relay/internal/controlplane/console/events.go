@@ -1,131 +1,13 @@
 package console
 
-// events.go is the Console's ONE live-read path: GET /console/events, a
-// server-sent-event stream over the in-process event seam.
-//
-// # One route, extended per screen — never one route per screen
-//
-// Spec 11: "One connection per Console session, multiplexing all event kinds;
-// screens subscribe to the kinds they render." Day one implements the
-// `enrollment` kind and nothing else. Activity EXTENDS this route with
-// its own projection; a second streaming route would be a second live path and
-// would have to be unbuilt (invariant 10).
-//
-// # Every kind names the role that may see it
-//
-// This route's own Route.MinRole is RoleViewer, so Register's
-// mount-time gate places a floor at "any valid role" and refuses nothing an
-// authenticated principal can be — it is not double-gating, and the per-kind
-// table below stays the only control that discriminates between kinds. Day
-// one recorded the earlier, ungated state as a deliberate absence and
-// said the absence stops being right the moment a second kind is added.
-// Activity adds one, so the gate is here: consoleEventKinds carries a
-// MinRole per kind and handleEvents checks it against the acting Principal
-// before a stream is opened. Today every admitted kind sits AT the route's
-// RoleViewer floor (consoleEventKinds below), not above it; the per-kind
-// table is the thing that must move when a kind needing more than Viewer is
-// added, not this route's MinRole. A valid role clears the route gate
-// unconditionally and is judged again per kind; an INVALID role reaches that
-// same per-kind check and is refused there with 403 (events.go, below) — the
-// route passes it through unwrapped because its MinRole is RoleViewer.
-//
-// THE DISCLOSURE TABLE — for each admitted kind, what the PROJECTION carries
-// and why that role:
-//
-//   - enrollment (viewer): a source address, the PUBLIC half of a token ID,
-//     and a refusal reason. Every authenticated principal may see them.
-//
-//   - job (viewer): the JOB ID, a TRANSITION WORD and a TIMESTAMP, and
-//     nothing else. Deliberately NOT the Selector, NOT the Operation, NOT the
-//     Account, NOT the outcome counts, even though events.JobEvent carries
-//     all of them. Viewer-level because accounts.Role defines viewer as "may
-//     read ... Jobs and audit", and the same principal can already read the
-//     whole dispatch record — with argv — from /console/activity and from
-//     /console/jobs/{id}. THE PROJECTION IS THE PRIMARY CONTROL HERE; the
-//     role check is the second one.
-//
-// Two kinds the seam carries STAY OUT, and why:
-//
-//   - tool_call: events.ToolCallEvent carries raw_exec's full argv. Admitting
-//     it needs its own role decision, not a widening that inherits this one.
-//   - registry: events.RegistryEvent carries no attribution at all, so it
-//     could only ever produce the unattributed rows spec 04's "Must not
-//     appear" forbids.
-//
-// What the gate BUYS today is not a restriction — both admitted kinds are
-// viewer-level. It is (a) fail-closed refusal of an unrecognised role, and
-// (b) making the next widening impossible to do without naming a role in the
-// same edit. TestConsoleEvents_EveryKindNamesTheRoleThatMaySeeIt is the
-// tripwire, and it asserts the allowlist's exact SIZE for that reason.
-//
-// # THE SUBSCRIPTION IS A RECORDED READ
-//
-// A subscription to this route is a read of the fleet's live activity, and
-// ADR-0025 audits it exactly as it audits QueryJobs or ListNodes: one
-// KindRead record, written through capability.ReadLane.RecordEventSubscription
-// (the read lane, never a RecordRead call in this package — invariant 10),
-// BEFORE d.Events.Subscribe runs.
-//
-// PER SUBSCRIPTION, NOT PER EVENT. events.Bus.Subscribe builds its kind set
-// once, at open, and exposes no method that widens a live Subscription — so
-// one record, naming the kinds asked for, completely describes what could
-// ever cross the stream for its whole life, including, were tool_call ever
-// admitted, whether raw_exec argv could. Recording per event would be the
-// first read on this Relay whose trail entry described a RESULT rather than
-// a FILTER (ADR-0025 decision 2 forbids exactly that), and would tie the
-// trail's write rate to fleet activity times open Console tabs, synchronously
-// and fail-closed, on the pump path below — a trail hiccup would kill every
-// open Console. What this trades away, plainly: the trail can say who opened
-// a watch, over which kinds, and whether it resumed, never which events
-// actually crossed or when the stream closed. There is no close record, so
-// exposure duration is an open interval an auditor infers from elsewhere.
-// Nothing in this codebase may come to depend on the trail answering "did
-// this session see Job X's argv" — it does not, and per RecordEventSubscription's
-// own doc comment, it will not without a deliberate, separate decision.
-//
-// A RECONNECT IS ITS OWN RECORD, for free: recording is per HTTP REQUEST, not
-// per logical session, so a resume writes a second record naming resume=yes.
-// This matters because a resume replays the bus's retained backlog
-// immediately on Subscribe — the reconnecting request's exposure window
-// starts BEFORE its own timestamp, up to the bus's retention bound. A record
-// that did not say "this resumed" would understate exactly the subscriptions
-// most likely to be interesting.
-//
-// FAIL CLOSED: the record is written before
-// Subscribe, so a failure to record means no Subscription was ever created,
-// nothing was buffered and nothing replayed — the refusal can honestly say
-// nothing was disclosed. There is deliberately no mid-stream audit write and
-// therefore no mid-stream failure to decide: that is the direct consequence
-// of recording being per-subscription (above), not a separate dodge. Should
-// anything ever reintroduce a write during or at the end of an open stream —
-// per-event/per-batch recording, a periodic "still open" record, or a
-// close/duration record — fail-closed stops being available for it: the
-// disclosure will already have happened by the time such a write could fail,
-// and a refused close-record could only be logged, never used to undo the
-// stream. Decide that separately, deliberately, if it ever comes up;
-// admitting tool_call would not, because the kind set stays fixed at Subscribe.
-//
-// THE STREAM SUBSCRIBES TO WHAT THE TRAIL RECORDED, NEVER TO A SEPARATELY
-// COMPUTED SET. Building wanted.Kinds and wanted.Names in the same loop does
-// not by itself stop them drifting: replace the wanted.Names argument to
-// RecordEventSubscription with strings.Split(r.URL.Query().Get("kinds"), ",")
-// — re-deriving what gets RECORDED from the raw query string instead of
-// reusing what the loop built — and the entire suite would still pass,
-// because for a clean query string the re-derivation happens to equal the
-// original. capability.ReadLane.RecordEventSubscription returns the canonicalised
-// names it actually recorded, and THAT return value — not wanted.Kinds, not
-// a second parse of the query string — is the only thing kindsFromNames
-// below ever turns into d.Events.Subscribe's argument. A caller cannot
-// subscribe to a kind set the trail does not hold a record of, because after
-// a successful call there is no other kind set in scope to subscribe with.
-//
-// # Projection, not marshalling
-//
-// Nothing here marshals an events.Event. Each kind is projected field by field
-// into an explicit struct, for two reasons: a field added to the seam's event
-// types later cannot silently reach a browser, and display copy stays in Go —
-// one reason table shared by the server-rendered rows and the live ones, so the
-// two paths can never word the same refusal differently.
+// events.go is the Console's one live-read path: GET /console/events, a
+// server-sent-event stream over the in-process event seam, one connection per
+// session multiplexing the kinds each screen renders (11-console-shell.md). A
+// second streaming route would be a second live path (invariant 10). The
+// route's MinRole is RoleViewer; consoleEventKinds names a role per kind and
+// is the control. The subscription is one recorded read, written before
+// Subscribe and fail-closed (audit-and-read-lane.md); each kind is projected
+// field by field, so a new event field cannot reach a browser unnoticed.
 
 import (
 	"encoding/json"
@@ -140,7 +22,7 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/events"
 )
 
-// sseKeepalive and sseWriteTimeout are vars rather than consts for ONE reason:
+// sseKeepalive and sseWriteTimeout are vars rather than consts for one reason:
 // the regression test for the HTTP/2 stream teardown described below has to
 // watch several keepalive intervals pass, and at the shipping values that is
 // forty seconds in the standard test gate. They are unexported, unreachable
@@ -152,59 +34,27 @@ var (
 	// peer into a returned handler instead of a parked goroutine.
 	sseKeepalive = 20 * time.Second
 
-	// sseWriteTimeout bounds ONE frame write, and is armed only for the
-	// duration of that write.
-	//
-	// Why it is needed: the control-plane server sets no WriteTimeout
-	// (controlplane/server.go), which is what makes a long-lived response
-	// possible at all — and also what makes an unbounded write possible. A
-	// client that stops reading without closing the connection (a closed
-	// laptop, a dropped link) fills the socket buffer and leaves w.Write
-	// blocked with nothing to interrupt it. The keepalive does not rescue
-	// that: the keepalive write is itself the write that blocks, and the
-	// request context is never cancelled because nothing cancelled it.
-	//
-	// Why it is CLEARED IMMEDIATELY AFTER EACH WRITE, which is not optional:
-	// over HTTP/2 — and the control-plane listener serves h2, since it sets
-	// no NextProtos/TLSNextProto and every browser negotiates it — a write
-	// deadline is not a bound on a blocking write at all. It arms a
-	// PER-STREAM TIMER, and when that timer expires net/http's h2 server
-	// sends RST_STREAM(INTERNAL_ERROR) whether or not a write is pending. A
-	// deadline left armed therefore kills every idle stream on a fixed
-	// schedule: with a 10s deadline and a 20s keepalive, the stream dies at
-	// 30s, every time, and the client reconnects successfully and dies again
-	// forever. Set it, write, clear it.
+	// sseWriteTimeout bounds one frame write. The control-plane server sets
+	// no WriteTimeout, so a client that stops reading would block w.Write
+	// forever, keepalive included. It is cleared right after each write:
+	// over HTTP/2 a write deadline arms a per-stream timer that sends
+	// RST_STREAM when it expires whether or not a write is pending, so a
+	// deadline left armed kills every idle stream on a fixed schedule.
 	sseWriteTimeout = 10 * time.Second
 )
 
 const (
 	// maxConcurrentStreams and maxStreamsPerPrincipal bound how many of
-	// these a Relay will hold open at once.
-	//
-	// This is not resource tidiness. Bus.publish walks the entire
-	// subscription set holding the bus's single global mutex, and it is
-	// called from enrollment, from tunnel-connect and from dispatch — so an
-	// unbounded stream count lets the LOWEST role add O(N) work to the lock
-	// that gates a Node enrolling and a Job dispatching. Spec 11 says one
-	// connection per Console session, so the per-principal cap can be tight;
-	// it is above one only so a reconnect overlapping its predecessor, or a
-	// second tab, is not refused.
-	//
-	// There are now TWO live screens (day one and Activity), which still fits
-	// inside a cap of four. A THIRD must revisit this number deliberately
-	// rather than discovering it: this is a lock-contention control on the
-	// path a Node enrolls and a Job dispatches, not tidiness.
+	// these a Relay holds open. Bus.publish walks every subscription under
+	// the bus's one mutex on the enrollment, tunnel-connect and dispatch
+	// paths, so an unbounded count lets the lowest role slow a Node enrolling
+	// and a Job dispatching. The per-principal cap allows a reconnect overlap
+	// and a second tab across the two live screens; a third revisits it.
 	maxConcurrentStreams = 64
 
-	// maxStreamsPerPrincipal is a CONST: as a var, its correctness would
-	// depend on this package never calling t.Parallel, and nothing enforces
-	// that. It is unexported, unreachable from any surface, and never read
-	// from configuration (invariant 11); the test seam
-	// events_audit_test.go's B7 needs is streamLimiter.perCap
-	// below, a FIELD initialised from this const rather than the const
-	// itself, so shrinking the cap for one test mutates one *streamLimiter
-	// instance instead of a value every concurrent test in this package
-	// shares.
+	// maxStreamsPerPrincipal is a const, never read from configuration
+	// (invariant 11). Tests shrink streamLimiter.perCap on one instance
+	// instead, so no package-wide value is shared across parallel tests.
 	maxStreamsPerPrincipal = 4
 )
 
@@ -215,9 +65,12 @@ type consoleEventKind struct {
 	MinRole accounts.Role
 }
 
-// consoleEventKinds is the CLOSED allowlist of kinds this route will serve.
-// Every entry names a role; see this file's disclosure table for what each
-// one's projection carries and why that role is the right one.
+// consoleEventKinds is the closed allowlist of kinds this route will serve;
+// every entry names a role (TestConsoleEvents_EveryKindNamesTheRoleThatMaySeeIt).
+// enrollment carries a source address, a token's public half and a reason;
+// job carries an ID, a transition word and a time, less than a viewer already
+// reads on Activity. tool_call stays out because it carries raw_exec's argv
+// and needs its own role decision; registry carries no attribution.
 var consoleEventKinds = map[string]consoleEventKind{
 	"enrollment": {events.KindEnrollment, accounts.RoleViewer},
 	"job":        {events.KindJob, accounts.RoleViewer},
@@ -230,36 +83,23 @@ var consoleEventKinds = map[string]consoleEventKind{
 type sseEnrollment struct {
 	Outcome string `json:"outcome"` // "accepted" | "rejected"
 
-	// Reason is the humanised refusal text, chosen in Go, and is present
-	// ONLY on a rejection.
-	//
-	// That omission is not tidiness. enroll.Server publishes its success
-	// with no Reason at all, and eventsink's exhaustive switch maps the
-	// resulting zero value through its safe default to
-	// events.ReasonInternal — so every ACCEPTED attempt reaches this seam
-	// carrying "internal". Rendering it unconditionally would label the
-	// first successful enrollment on a brand-new fleet "accepted —
-	// internal error", on the one screen whose entire job is that moment.
+	// Reason is the humanised refusal text, present only on a rejection:
+	// every accepted attempt reaches this seam as events.ReasonInternal, so
+	// rendering it unconditionally would label a first successful enrollment
+	// "internal error".
 	Reason string `json:"reason,omitempty"`
 
-	// TokenID is the PUBLIC half of the presented credential, never the
+	// TokenID is the public half of the presented credential, never the
 	// secret half and never the plaintext (events.EnrollmentEvent).
 	TokenID string `json:"token_id"`
 	Source  string `json:"source"`
 	At      string `json:"at"` // UTC, the same format screenFuncs "stamp" renders
 }
 
-// sseJob is the projection of one Job-grained transition.
-//
-// THREE STRINGS. events.JobEvent also carries the Selector, the Operation,
-// the Account, the risk class, the Node count and eight per-outcome counts,
-// and NONE of them crosses this seam: a field that never crosses cannot leak
-// through it, and the client needs only "which row, and did it finish".
-//
-// That is also what keeps the live lane from becoming a second renderer. The
-// browser cannot build an Activity row out of this, because the facts a row
-// needs are not here — so it counts and it reloads, which is what spec 11's
-// "reload the affected region rather than splicing" asks for.
+// sseJob is the projection of one Job-grained transition: three strings.
+// events.JobEvent's Selector, Operation, Account, risk class and counts never
+// cross this seam, so they cannot leak through it, and the browser cannot
+// build an Activity row: it counts and reloads (11-console-shell.md).
 type sseJob struct {
 	JobID string `json:"job_id"`
 
@@ -279,15 +119,8 @@ type sseGap struct {
 }
 
 // streamLimiter bounds concurrent streams, in total and per principal. One
-// instance per route table (handleEvents closes over it), so the bound is
-// process-wide and not per-request.
-//
-// perCap holds the per-principal bound as a FIELD, initialised from the
-// maxStreamsPerPrincipal const by newStreamLimiter, rather than reading the
-// const directly in acquire. The const stays a const — nothing in production
-// code needs it to vary — and events_audit_test.go's B7 shrinks ONE *streamLimiter instance's
-// field instead of a package-wide var every concurrent test in this package
-// would otherwise share.
+// instance per route table, so the bound is process-wide. perCap is a field
+// initialised from maxStreamsPerPrincipal so a test can shrink one instance.
 type streamLimiter struct {
 	mu     sync.Mutex
 	total  int
@@ -336,14 +169,8 @@ func handleEvents(d Deps) http.HandlerFunc {
 }
 
 // newEventsHandler is handleEvents parameterised by an explicit
-// *streamLimiter. Production has exactly one caller, handleEvents above,
-// which supplies the shipped default (newStreamLimiter). The parameter
-// exists for events_audit_test.go's B7: it
-// needs a per-principal cap of 1 to reach the limiter's refusal without
-// holding maxConcurrentStreams-many streams open, and does it by
-// constructing a *streamLimiter with perCap set directly, rather than by
-// mutating a package-wide value every concurrent test in this package would
-// otherwise share.
+// *streamLimiter. Production's one caller passes newStreamLimiter(); tests
+// pass a limiter with a small perCap to reach its refusal.
 func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		wanted, ok := parseEventKinds(r.URL.Query().Get("kinds"))
@@ -378,18 +205,10 @@ func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		// The role check, BEFORE a stream slot is taken: a refused caller must
-		// not consume one. accounts.Role.AtLeast is used rather than a switch
-		// precisely for its fail-closed direction — it ranks an unrecognised
-		// role at zero and returns false for every valid want, so an empty,
-		// corrupted or future role is REFUSED here rather than admitted.
-		//
-		// POSITION (1 of 4): the read record below must come AFTER
-		// this check, never before it. A refused caller disclosed nothing,
-		// and recording a 403 as a read would put non-accesses into read
-		// egress's enumeration count — the same reasoning DescribeNode's
-		// "record the probe" precedent does NOT extend to a role refusal,
-		// because a 403 is not a probe for the existence of anything.
+		// The role check comes before a stream slot is taken, and before the
+		// read record: a refused caller disclosed nothing, and a 403 is not a
+		// read. accounts.Role.AtLeast ranks an unrecognised role at zero, so
+		// an empty, corrupted or future role is refused here.
 		if !accounts.Role(p.Role).AtLeast(wanted.Needed) {
 			http.Error(w,
 				"the event kind \""+wanted.NeededFor+"\" needs the role \""+string(wanted.Needed)+"\" on this "+
@@ -403,13 +222,9 @@ func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 		if key == "" {
 			key = p.Account
 		}
-		// POSITION (2 of 4): the read record below must come AFTER
-		// this acquire, not before it. The 429 is the cheap refusal this
-		// code already orders first; an audit-store write in front of it
-		// would let any viewer already at their cap make this Relay perform
-		// a durable write per attempt — unbounded work behind a bounded
-		// check. DescribeNode's "record the probe" precedent does not apply
-		// here either: a 429 is not a probe for the existence of anything.
+		// The read record must come after this acquire: an audit-store write
+		// in front of the cheap 429 would let a viewer at their cap force a
+		// durable write per attempt. A 429 is not a probe for anything.
 		if allowed, why := limiter.acquire(key); !allowed {
 			// 429 with an explanation, and a Retry-After, because the
 			// client's own backoff is what will act on it.
@@ -432,21 +247,12 @@ func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 			unavailable(w, queryLaneName)
 			return
 		}
-		// POSITION (3 of 4): the read record MUST be written before
-		// Subscribe, non-negotiable. Subscribe registers this request with
-		// the bus, and a resume replays the retained backlog immediately —
-		// a record written after Subscribe could not honestly claim that
-		// nothing was disclosed.
-		//
-		// recorded is what actually gets subscribed to, below — never
-		// wanted.Kinds. wanted.Names and wanted.Kinds being built by the
-		// same loop does not keep the record and the stream from drifting,
-		// because nothing stops a future edit from re-deriving the RecordEventSubscription
-		// argument from somewhere else while leaving the Subscribe argument
-		// alone. Building Subscribe's kind set from RecordEventSubscription's
-		// own return value removes that possibility structurally: after a
-		// successful call, this handler has no OTHER kind list to give
-		// Subscribe.
+		// The read record must be written before Subscribe: a resume replays
+		// the retained backlog immediately, so a later record could not claim
+		// nothing was disclosed. Subscribe's kinds come only from recorded,
+		// the names RecordEventSubscription returns, never from wanted.Kinds:
+		// with no other kind list in scope, the stream cannot drift from the
+		// trail.
 		recorded, err := d.Queries.RecordEventSubscription(r.Context(), p, wanted.Names, lastEventID != "")
 		if err != nil {
 			readFailed(w, err, "this live event watch")
@@ -454,16 +260,10 @@ func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 		}
 		kinds, known := kindsFromNames(recorded, consoleEventKinds)
 		if !known {
-			// Defensive, and should not be reachable for a request that
-			// already passed parseEventKinds above: canonicalEventKinds
-			// (capability/readlane.go) only sorts and dedups the names this
-			// handler validated against consoleEventKinds, so its return
-			// should always resolve here too. If it ever does not — a
-			// future divergence between the two allowlists, say — refusing
-			// is the only safe response: the read has ALREADY been
-			// recorded, so opening a stream with a guessed-at kind set
-			// would let the record and the stream disagree, which is
-			// exactly the failure this whole mechanism exists to prevent.
+			// Unreachable for a request that passed parseEventKinds: the
+			// read lane only sorts and dedups validated names. If it ever
+			// happens the read is already recorded, and a guessed-at kind
+			// set would let the record and the stream disagree, so refuse.
 			http.Error(w, "the Console could not resolve its own recorded kind set to a live stream",
 				http.StatusInternalServerError)
 			return
@@ -504,7 +304,7 @@ func serveEventStream(w http.ResponseWriter, r *http.Request, flusher http.Flush
 	write := func(frame string) bool {
 		// Tolerating ErrNotSupported is for httptest.ResponseRecorder,
 		// which cannot take a deadline. It is a real hole if a
-		// ResponseWriter WRAPPER is ever added to this chain that
+		// ResponseWriter wrapper is ever added to this chain that
 		// implements Flush (so it passes newEventsHandler's Flusher check) without
 		// Unwrap: the deadline would silently stop being set on a real
 		// connection. TestConsoleEvents_WriteDeadlinesSurviveTheMiddleware
@@ -550,20 +350,10 @@ func serveEventStream(w http.ResponseWriter, r *http.Request, flusher http.Flush
 }
 
 // eventSubscription is one parsed ?kinds= request: the events.Kind values,
-// the exact allowlist names that produced them, and the role gate they
-// impose together.
-//
-// Kinds is NOT what handleEvents hands to d.Events.Subscribe — that argument is built by kindsFromNames from
-// RecordEventSubscription's own return value, so the record and the stream
-// cannot drift even under a future edit. Kinds still exists here because
-// resolveEventKinds' own tests (dayone_test.go) assert on it directly — most
-// usefully, that a refusal returns it nil — and because computing it beside
-// Names, from the same allowlist lookup, is what keeps this function honest
-// about the fact that every admitted name has both. Names is left
-// un-deduped and in request order: events.Bus.Subscribe already folds Kinds
-// to a set internally, and the read lane's canonicalEventKinds sorts and
-// dedups Names before it lands in the trail, so doing either job here would
-// be duplicated work with no consumer.
+// the allowlist names that produced them, and the role they need together.
+// Kinds is not what handleEvents subscribes with (that comes from
+// kindsFromNames); it stays for resolveEventKinds' own tests. Names is left
+// un-deduped and in request order: the read lane canonicalises it.
 type eventSubscription struct {
 	Kinds     []events.Kind
 	Names     []string
@@ -575,7 +365,7 @@ type eventSubscription struct {
 // allowlist. An empty or unrecognised parameter is refused rather than defaulted:
 // this route must never widen by omission.
 //
-// It also returns the HIGHEST MinRole across the requested kinds, and the name
+// It also returns the highest MinRole across the requested kinds, and the name
 // of the kind that set it. The whole request is then admitted or refused
 // together — a client that asked for job,enrollment and silently got only one
 // of them would render a live region that is blind and looks healthy.
@@ -583,19 +373,10 @@ func parseEventKinds(param string) (eventSubscription, bool) {
 	return resolveEventKinds(param, consoleEventKinds)
 }
 
-// resolveEventKinds is parseEventKinds against an explicit allowlist, so the
-// accumulation below can be tested against a table this package would never
-// ship — which is the only way to test what it does with a MinRole that is not
-// a role.
-//
-// sub.Names is appended in the SAME LOOP, from the SAME `name` variable, that
-// appends sub.Kinds, never reconstructed later by re-splitting param — that
-// is worth keeping, because it means sub.Names is a faithful record of what
-// this handler actually validated. It is NOT, on its own, what keeps the
-// trail and the stream from drifting: nothing stops a later edit from handing
-// something OTHER than sub.Names to RecordEventSubscription while still
-// handing sub.Kinds to Subscribe. That guarantee lives in handleEvents building Subscribe's argument from
-// RecordEventSubscription's own return value via kindsFromNames, not here.
+// resolveEventKinds is parseEventKinds against an explicit allowlist, so a
+// table this package would never ship (a MinRole that is not a role) can be
+// tested. sub.Names is appended in the same loop as sub.Kinds, so it records
+// exactly what was validated.
 func resolveEventKinds(param string, allow map[string]consoleEventKind) (sub eventSubscription, ok bool) {
 	if param == "" {
 		return eventSubscription{}, false
@@ -606,15 +387,10 @@ func resolveEventKinds(param string, allow map[string]consoleEventKind) (sub eve
 		if !known {
 			return eventSubscription{}, false
 		}
-		// An entry whose MinRole is not a role AT ALL is a bug in the table,
-		// and the safe reading of a bug in an authz table is REFUSE. It is
-		// checked here, before the accumulation below, because the maximum is
-		// only well-defined over comparable values: `needed` starts as the
-		// empty role, `Role.AtLeast` is false whenever EITHER side is invalid,
-		// and an unconditional "raise on !AtLeast" therefore OVERWRITES an
-		// invalid requirement with the next valid one — making the result
-		// depend on the order the caller listed the kinds in. Refusing here is
-		// what lets the loop below be a real maximum.
+		// An entry whose MinRole is not a role is a bug in an authz table,
+		// and the safe reading is refuse. It is checked before the maximum
+		// below, because AtLeast is false whenever either side is invalid
+		// and would make the result depend on the order of the kinds.
 		if !entry.MinRole.Valid() {
 			return eventSubscription{}, false
 		}
@@ -630,23 +406,10 @@ func resolveEventKinds(param string, allow map[string]consoleEventKind) (sub eve
 	return sub, true
 }
 
-// kindsFromNames maps names — the CANONICAL names RecordEventSubscription
-// just recorded, always, never a set computed independently — back onto the
-// events.Kind values d.Events.Subscribe needs, against the same allowlist
-// resolveEventKinds validated them against in the first place.
-//
-// This is what keeps the trail and the stream agreeing: handleEvents calls
-// this on RecordEventSubscription's return value and nothing else, so the
-// kind set a stream is opened with is always the one the trail already holds
-// a record of — there is no code path that lets the two disagree,
-// because there is no second kind list in scope to disagree with.
-//
-// A name RecordEventSubscription returns that this map does not recognise
-// reports ok=false rather than silently dropping it or guessing: every name
-// reaching this function passed resolveEventKinds' own lookup against the
-// same allow map moments earlier, so this should be unreachable in
-// production, and treating it as anything other than a refusal would be
-// exactly the kind of "probably fine" this ticket exists to rule out.
+// kindsFromNames maps the canonical names RecordEventSubscription just
+// recorded back onto the events.Kind values d.Events.Subscribe needs, so the
+// kind set a stream opens with is always the one the trail holds a record of.
+// An unrecognised name reports ok=false, never a silent drop or a guess.
 func kindsFromNames(names []string, allow map[string]consoleEventKind) (kinds []events.Kind, ok bool) {
 	kinds = make([]events.Kind, 0, len(names))
 	for _, name := range names {
@@ -687,16 +450,11 @@ func frameEvent(ev events.Event) (string, bool) {
 	}
 }
 
-// frame assembles one SSE frame.
-//
-// json.Marshal escapes newlines inside strings, so no value in the PAYLOAD can
-// break the frame's line structure. That guarantee does NOT extend to idLine,
-// which is raw concatenation of events.Event.ID — a newline there would split
-// one frame into two and let a publisher forge an event on this stream. The
-// bus mints IDs as hex plus a sequence number (internal/events), so no such ID
-// exists; this is pinned by TestConsoleEvents_FrameIDsCannotBreakFrameStructure
-// HERE, where the property is relied on, rather than two packages away where
-// it happens to be true.
+// frame assembles one SSE frame. json.Marshal escapes newlines, so no payload
+// value can break the frame's line structure; idLine is raw, and a newline in
+// it would let a publisher forge an event. The bus mints IDs as hex plus a
+// sequence number; TestConsoleEvents_FrameIDsCannotBreakFrameStructure pins
+// that here, where it is relied on.
 func frame(idLine, name string, payload any) (string, bool) {
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -735,7 +493,7 @@ func projectJob(e events.JobEvent, at time.Time) sseJob {
 	}
 }
 
-// enrollmentReasonText is the ONE humanisation of a Relay-side refusal, used by
+// enrollmentReasonText is the one humanisation of a Relay-side refusal, used by
 // this stream and by day one's server-rendered rows alike.
 //
 // These reasons never travel on the wire to the enrolling daemon — every
@@ -753,7 +511,7 @@ func enrollmentReasonText(r events.EnrollmentReason) string {
 		return "the token had reached its maximum number of uses"
 	case events.ReasonMalformed:
 		// Deliberately not "the token was malformed". enroll raises this for
-		// an empty token or CSR AND for a self-reported label outside the
+		// an empty token or CSR and for a self-reported label outside the
 		// `node:` namespace — a fault in the daemon's own configuration, not
 		// in the credential. Naming only the credential sends an operator to
 		// re-copy something that was never wrong.
@@ -769,7 +527,7 @@ func enrollmentReasonText(r events.EnrollmentReason) string {
 		return "the Relay failed to complete the enrollment"
 	case events.ReasonInvalidScope:
 		// Deliberately not framed as a daemon-side problem: this names a fault
-		// in the TOKEN's stored scope, minted before this well-formedness gate
+		// in the token's stored scope, minted before this well-formedness gate
 		// existed — the same "wrong side" concern ReasonMalformed's
 		// comment raises, mirrored for relay-space.
 		return "the token's stored scope is not a valid set of relay: labels — mint a replacement token"

@@ -1,30 +1,12 @@
 package console
 
-// fleet.go is the landing screen (spec 01) and, when the registry is empty, day
-// one (spec 10).
+// fleet.go is the landing screen (spec 01) and, when the registry is empty, day one (spec 10).
 //
-// # The rule this screen is built around
-//
-// A list is a bug. Fleets run 100–10,000 Nodes, and a screen that renders one
-// row per Node has handed the operator the job the computer was supposed to do.
-// So this screen computes what is INTERESTING and renders only that: the mode
-// as one compressed line, the deviations as rows, sorted by rarity so the
-// weirdest Node is row one.
-//
-// Everything here answers one of the four questions in 00-foundations.md — can I
-// reach it, will it take work, what will it permit, who is it and who vouched.
-// There is no CPU, no memory, no load, no latency and no uptime graph, and their
-// absence is a product decision rather than an unfinished backlog: this is not a
-// monitoring product and the moment it imitates one, the four questions stop
-// being the contract.
-//
-// # Filtering is targeting
-//
-// The filter box speaks Selector syntax — literally capability.ParseSelector,
-// the same parser a dispatch resolves through — because browsing trains
-// targeting. An operator who filters to a set and then asks "what would a Job
-// hit?" must get the same answer, and the only way to guarantee that is to run
-// the same code. A second, Console-local parser that agreed today would drift.
+// A list is a bug: fleets run 100 to 10,000 Nodes, so this screen renders what is interesting,
+// the mode as one line and the deviations as rows sorted by rarity. It answers only the four
+// questions of 00-foundations.md; there is no host telemetry. The filter box is
+// capability.ParseSelector, the parser a dispatch resolves through, so browsing and targeting
+// can never disagree.
 
 import (
 	"maps"
@@ -44,17 +26,10 @@ import (
 // wallBucket is one bucket of the pixel wall: four colours, plus one hollow
 // cell for a Node that has not reported.
 //
-// FOUR colours, and not five. Preattentive vision — the "pop-out" that lets you find
-// the odd cell in four thousand without reading anything — handles about four
-// categories and then collapses. A fifth bucket does not add information; it
-// destroys the property the wall exists for. The deviation table beneath names
-// which is which, and the wall's only job is to make the one quarantined Node in
-// a 4,000-Node group findable without reading a word.
-//
-// "Not reported" is not a fifth hue. It is a hollow cell — an outline with no
-// fill — on the fill-versus-outline channel, which is separate from hue, so
-// the four-hue pop-out argument survives. Without it an unreported Node is
-// drawn as a filled green "normal" cell, which is false reassurance.
+// Four, because preattentive pop-out handles about four categories and a fifth
+// destroys the property the wall exists for. "Not reported" is an outline with
+// no fill, a separate channel from hue; drawing it filled would be false
+// reassurance.
 type wallBucket string
 
 const (
@@ -67,18 +42,11 @@ const (
 	// value and not a Selector term (owner decision, 2026-10-01).
 	wallUnreported wallBucket = "unreported"
 
-	// wallFenced is "a person deliberately took this Node out of the fleet" —
-	// BOTH lower rungs of the incident ladder, quarantine and revoke.
-	//
-	// One bucket for two rungs because the wall may hold exactly four, and
-	// because at wall distance the useful distinction is human-act versus
-	// machine-condition: an amber cell is something that happened TO a Node, an
-	// indigo one is something somebody DID to it. Which rung it was is named in
-	// the deviation table a few inches below — the wall finds it, the table
-	// says what it is.
-	//
-	// Filing revoked under wallAttention instead would put a deliberate,
-	// irreversible act in the same colour as "the daemon is down".
+	// wallFenced is "a person deliberately took this Node out of the fleet":
+	// quarantine and revoke. At wall distance the useful distinction is
+	// human act versus machine condition; the deviation table names which
+	// rung. Revoked under wallAttention would share a colour with "the daemon
+	// is down".
 	wallFenced wallBucket = "fenced"
 )
 
@@ -99,22 +67,16 @@ type fleetNode struct {
 	// never as an edit affordance — nobody sets these, including admins.
 	States []Label
 
-	// Labels are the declared namespaces drawn on this screen: node:, tag: and
-	// relay:. Separate from States because the difference
-	// between an observation and a declaration is the whole point of the
+	// Labels are the declared namespaces drawn on this screen: node:, tag:
+	// and relay:, kept apart from the observed States.
 	// namespace model.
 	Labels []Label
 
 	Quarantined bool
 
-	// Revoked is the middle rung of the incident ladder, and the irreversible
-	// one. The registry RETAINS the record after revocation — deliberately, so
-	// the Node stays investigable and its audit history stays answerable — so
-	// it belongs on this screen rather than vanishing from it.
-	//
-	// Dropping it was the first build's worst omission: a revoked Node rendered
-	// identically to `state:offline`, so an operator would raise a ticket
-	// against a machine nobody will ever reach again.
+	// Revoked is the irreversible rung of the incident ladder. The registry
+	// retains the record so the Node stays investigable, so it stays on this
+	// screen and never renders as `state:offline`.
 	Revoked   bool
 	RevokedAt string
 
@@ -131,24 +93,18 @@ type fleetNode struct {
 	PolicyFP policyFP
 
 	// policyTerm, templateTerm and versionTerm are the Selector terms the
-	// facet rail links to for the three fields above — never the raw values
-	// themselves. Unexported because no template may render them (precedent:
-	// rarity, signature): the only writer is nodestate.Facts, in
-	// newFleetNode, mirroring buildNodeView (node.go:234-251). Empty means
-	// nodestate refused the raw value (validFactValue rejected a comma,
-	// whitespace or a namespace prefix), and buildFacets must then produce an
-	// unlinkable row rather than a term built by concatenation — the bug this
-	// change exists to close.
+	// facet rail links to for the three fields above, written only by
+	// nodestate.Facts in newFleetNode and never rendered. Empty means
+	// nodestate refused the raw value, and buildFacets then draws an
+	// unlinkable row rather than a term built by concatenation.
 	policyTerm   string
 	templateTerm string
 	versionTerm  string
 
 	Bucket wallBucket
 
-	// BucketLabel is the legend's wording for Bucket. The hover title said
-	// `attention`, an internal token an operator has never seen; the key three
-	// inches above says "needs attention". Two names for one colour on one
-	// screen is how a key stops being a key.
+	// BucketLabel is the legend's wording for Bucket, so the hover title and
+	// the key name one colour the same way.
 	BucketLabel string
 
 	// rarity is how many Nodes in the group share this Node's deviation
@@ -169,16 +125,9 @@ type facetValue struct {
 	Label string
 	Term  string // the Selector term clicking this fills into the filter
 
-	// Href is the full link, precomputed server-side. It carries the CURRENT
-	// grouping and APPENDS to the current filter rather than replacing it.
-	//
-	// Both halves were bugs. Dropping `group` made a facet click silently
-	// re-default the grouping, so the filter box and the group control — one
-	// GET form — disagreed with the links beside them. Replacing the filter
-	// made `node:env=prod, node:role=web` unreachable by clicking, which is
-	// exactly the Selector composition this screen exists to teach: browsing
-	// trains targeting, and a filter you can only ever set one term of trains
-	// nothing.
+	// Href is the full link, precomputed server-side. It carries the current
+	// grouping and appends to the current filter rather than replacing it,
+	// so a click composes Selector terms as a dispatch would.
 	Href string
 
 	Count int
@@ -189,42 +138,27 @@ type facetValue struct {
 	FP        *policyFP
 	AliasEdit *policyAliasForm
 
-	// Chip renders this value through the shared label-chip component when the
-	// value IS a label. The State facet listed `offline` and
-	// `quarantine (relay:)` as bare strings under one heading — a derived
-	// observation and a declared act, told apart by a parenthetical, on a
-	// screen whose entire chip grammar exists to keep those two apart by hue,
-	// glyph and mono prefix.
+	// Chip renders this value through the shared label-chip component when
+	// the value is a label, so a derived observation and a declared act are
+	// told apart by the chip grammar.
 	Chip *Label
 
-	// Fenced renders this value as a declared act — the same chip the deviation
-	// table uses — rather than as a label.
-	//
-	// Revocation is not a label at all. Rendering it as `state:revoked` in the
-	// facet while the table three inches away rendered it as a fenced act meant
-	// one screen described one fact two ways, and in the two grammars that most
-	// need to stay apart: an observation the Relay derived, versus an
-	// irreversible thing a person did.
+	// Fenced renders this value as a declared act, the same chip the
+	// deviation table uses. Revocation is not a label, and is never drawn as
+	// `state:revoked`.
 	Fenced string
-	// Targetable is false for a value the Selector parser cannot express (for
-	// example a self-reported value outside the Label allowlist). Rendered as text rather
-	// than a link, because a filter link that produced a parse error would teach
-	// an operator that the filter box is unreliable.
+	// Targetable is false for a value the Selector parser cannot express
+	// (for example a self-reported value outside the Label allowlist), which
+	// renders as text: a link that produced a parse error teaches nothing.
 	Targetable bool
 
-	// key is the map key this value was built from — the FULL self-reported
-	// value for the fingerprint/version facets and a discriminated key for
-	// the template-set facet's sentinels, never the shortHash Label. Never
-	// rendered; it exists solely as sortFacet's final tiebreak. Two distinct
-	// full values can render the same Label (a shared 12-character prefix, or
-	// a self-reported string landing beside a sentinel's LABEL though never
-	// its key), and without a deterministic tiebreak, sort.Slice is not
-	// stable and facetFrom ranges a map — the page order would flap between
-	// renders.
+	// key is the map key this value was built from: the full value, never
+	// the shortHash Label. It is sortFacet's final tiebreak only, since two
+	// values can share a Label and facetFrom ranges a map.
 	key string
 }
 
-// facet is one distribution in the facet rail. The facets ARE the summary
+// facet is one distribution in the facet rail. The facets are the summary
 // statistics — there is no separate stats panel, because a count of Nodes
 // sharing a value is both the statistic and the way to select them.
 type facet struct {
@@ -235,10 +169,8 @@ type facet struct {
 	// a facet name, and so renders as code, verbatim.
 	LabelKey bool
 
-	// Hint is one VISIBLE line explaining why this facet's values are not
-	// links. It replaced a per-row `title` attribute, which a keyboard user
-	// never sees and a touch user cannot reach — an explanation nobody can read
-	// is not an explanation.
+	// Hint is one visible line explaining why this facet's values are not
+	// links; a title attribute is unreachable by keyboard or touch.
 	Hint string
 }
 
@@ -262,10 +194,8 @@ type fleetGroup struct {
 	// Unreported counts Nodes with no recorded Hello (see unreported). They
 	// are counted here once and never in OffMode.
 	Unreported int
-	// Expiring counts state:cert-expiring — the identity-alarm marker
-	// (ADR-0034). A marker no rollup counts is a half-landed
-	// marker: it would render on the row but never surface in the card's
-	// header line.
+	// Expiring counts state:cert-expiring, the identity-alarm marker
+	// (ADR-0034), so the card's header surfaces it.
 	Expiring int
 
 	Facets     []facet
@@ -277,10 +207,8 @@ type fleetGroup struct {
 	ShowState bool
 
 	// ModeLine is the calm sentence beneath the deviations: how many Nodes
-	// carry nothing at all. It is drawn only for a group with some deviation
-	// and is deliberately the last thing on the card — most Nodes are normal,
-	// and normal is not what anyone came to read. A group with no deviation
-	// has an empty ModeLine and says so with NoDeviation instead.
+	// carry nothing at all, drawn only for a group with some deviation. A
+	// group with none says so with NoDeviation instead.
 	ModeLine string
 
 	// NoDeviation is true when no Node in the group carries a state,
@@ -290,10 +218,8 @@ type fleetGroup struct {
 	// in a sentence (01-fleet-view.md, D34).
 	NoDeviation bool
 
-	// ListsWholeFleet is true when the table below is every Node in the group
-	// rather than only its deviations. It changes what the table MEANS, so the
-	// card says which it is showing instead of leaving the reader to infer it
-	// from the row count.
+	// ListsWholeFleet is true when the table is every Node in the group
+	// rather than only its deviations, and the card says which.
 	ListsWholeFleet bool
 
 	// Elided is how many rows the table dropped at deviationRows.
@@ -357,26 +283,15 @@ type fleetView struct {
 	// naming no label key any Node carries.
 	Note string
 
-	// Now is when this page was rendered, stated relatively through Rendered.
-	//
-	// "Can I reach it?" is answered from a socket state read at render time,
-	// and live updates are not built. With scripts on, the stated age advances
-	// and an old tab says so, rather than showing a confidently green fleet
-	// from twelve hours ago. With scripts off it reads correctly as at render
-	// and no later: the UTC instant is in the title, and the words do not age.
+	// Now is when this page was rendered, stated relatively through
+	// Rendered. With scripts on the stated age advances, so an old tab says
+	// so; with scripts off the UTC instant is in the title.
 	Now time.Time
 
 	Groups []fleetGroup
 
-	// Wall is the WHOLE matched fleet as one block, above the groups: system
-	// state at a glance, before any question about a particular group.
-	//
-	// One wall, not one per group. The acceptance criterion is "one segmented
-	// summary, one pixel wall, and the deviating rows" — singular — and the
-	// first build got this wrong in a way only visible on a real fleet: a
-	// per-group wall of three cells is three specks nobody can see, and at
-	// 10,000 Nodes across forty groups it is forty walls nobody can compare.
-	// The whole point of the wall is that it is ONE image of the system.
+	// Wall is the whole matched fleet as one block, above the groups: one
+	// image of the system, not one wall per group.
 	Wall []wallGroup
 
 	// CellSize buckets the fleet size into a cell scale. It is an attribute,
@@ -391,16 +306,13 @@ type fleetView struct {
 	WallCap    int
 	WallElided int
 
-	// GroupsElided is how many rollup cards were not drawn. Said out loud: a
-	// truncated page that looks complete is how an operator concludes a group
-	// has no Nodes in it.
+	// GroupsElided is how many rollup cards were not drawn, said out loud so
+	// a truncated page does not look complete.
 	GroupsElided int
 
-	// Reachable, PolicyFingerprintCount, PolicyFingerprints,
-	// PolicyFingerprintsElided and PolicyFingerprintUnreported are the
-	// System-state headline (spec 01, D27). Counted over the WHOLE matched set:
-	// never over the wall, which caps at wallCap, and never over the drawn
-	// cards, which cap at groupCards.
+	// Reachable through PolicyFingerprintUnreported are the System-state
+	// headline (spec 01, D27), counted over the whole matched set, never
+	// over the capped wall or cards.
 	Reachable                   int
 	PolicyFingerprintCount      int                   // distinct, exact
 	PolicyFingerprints          []headlineFingerprint // drawn, at most headlineFingerprints
@@ -408,26 +320,16 @@ type fleetView struct {
 	PolicyFingerprintUnreported int // matched Nodes with no Policy fingerprint
 	PolicyFingerprintMalformed  int // distinct reported values not of the SHA-256 hex shape, counted and never drawn
 
-	// CertExpiryKnown reports whether the registry holds certificate validity
-	// for EVERY matched Node, and CertExpiryUnknown counts the ones it
-	// does not — Nodes that enrolled before the Relay began recording validity
-	// and have not renewed since.
-	//
-	// The threshold now exists (ADR-0034): a Node with under 25% of its
-	// certificate's remaining lifetime shows state:cert-expiring like any
-	// other marker, counted in Expiring above and chipped on its row. What
-	// these two fields still gate is narrower — whether the judgement can be
-	// COMPLETE: a Node with no recorded validity at all cannot be judged
-	// either way, so a clean State column has two possible causes (nothing is
-	// close to lapsing, or the Relay cannot yet say), and the banner names
-	// which Nodes fall in the second bucket rather than letting a clean
+	// CertExpiryKnown reports whether the registry holds certificate
+	// validity for every matched Node, and CertExpiryUnknown counts the ones
+	// it does not. A Node without it cannot be judged for state:cert-expiring
+	// (ADR-0034), so the banner names them rather than letting a clean State
 	// column read as "no Node is near losing its identity".
 	CertExpiryKnown   bool
 	CertExpiryUnknown int
 
-	// Pin is the pinned-Node set this request carried, set by the handler
-	// after the view is built. It only ever travels through this screen —
-	// every row and facet link appends it so a click does not lose the pins.
+	// Pin is the pinned-Node set this request carried, set by the handler.
+	// Every row and facet link appends it so a click does not lose the pins.
 	Pin pinState
 
 	// TagSelection is the bulk-tag form, set by the handler only when the
@@ -467,33 +369,22 @@ type headlineFingerprint struct {
 
 // headlineFingerprints bounds how many fingerprints the headline lists. Policy
 // is written locally on each Node (invariant 2), so a fleet can report
-// thousands of distinct fingerprints, and spec 01 asks for a screen that
-// renders without a scrollable list. The count is always exact and anything not
-// listed is stated as a number. The list is in count-descending order, so the
-// cap hides the rarest fingerprints.
+// thousands; the count is always exact and the rarest beyond the cap are
+// stated as a number.
 const headlineFingerprints = 8
 
 // wallGroup is one run of cells in the fleet-wide wall, kept together and
-// labelled.
-//
-// The wall preserves the fleet's STRUCTURE rather than sorting by bucket.
-// Sorting by bucket would make the counts trivially readable and destroy the
-// thing the wall is for: an operator learns where their groups sit in the
-// block, and then a colour appearing in an unusual place is itself information.
-// The legend carries the counts, which is the readable form.
+// labelled. The wall keeps the fleet's structure rather than sorting by bucket,
+// so a colour in an unusual place is itself information; the legend carries
+// the counts.
 type wallGroup struct {
 	Key   string
 	Nodes []fleetNode
 }
 
-// wallLegend is one bucket in the wall's key.
-//
-// Counts only, no Selector term. The legend once carried one and never rendered
-// it; then `fenced` grew to span two rungs of the incident ladder and no single
-// term could select the bucket at all. Filtering is the facet rail's job — "one
-// pixel wall, one facet rail", and the specification is explicit that clicking
-// a facet is the interaction. A key explains the colours; it is not a second,
-// weaker filter.
+// wallLegend is one bucket in the wall's key: counts only, no Selector term.
+// Filtering is the facet rail's job, and `fenced` spans two rungs no single
+// term selects.
 type wallLegend struct {
 	Bucket wallBucket
 	Label  string
@@ -509,26 +400,14 @@ const wallCap = 10000
 // "N more deviate the same way" ladder takes over.
 const deviationRows = 25
 
-// legibleGroup is the size at or below which a group lists EVERY Node rather
-// than only its deviations.
-//
-// "A list is a bug" is a claim about ten thousand Nodes, not about three. Spec
-// 01 says it in the small-fleet clause — "the deviation table simply IS the
-// fleet. Nothing special-cased" — and the first build of this screen missed it:
-// a healthy three-Node fleet compressed to two one-line cards and showed the
-// operator nothing at all. A screen that computes what is interesting still has
-// to show you your fleet when the interesting set is empty and the fleet fits.
-//
-// Fifty is where a table stops being readable in one glance. Above it the
-// deviations are the answer; at or below it, the fleet is.
+// legibleGroup is the size at or below which a group lists every Node rather
+// than only its deviations: "a list is a bug" is about ten thousand Nodes, and
+// at small sizes "the deviation table simply is the fleet" (spec 01).
 const legibleGroup = 50
 
 func handleFleet(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// The read lane takes a capability.Principal, so this screen reads
-		// the one the Authenticator injected as well as the Page the shell
-		// needs. Both are context reads; page() resolves the same principal
-		// itself.
+		// The read lane takes a capability.Principal as well as the Page.
 		caller, ok := principal(w, r)
 		if !ok {
 			return
@@ -543,20 +422,13 @@ func handleFleet(d Deps) http.HandlerFunc {
 			unavailable(w, auditedReadLaneName)
 			return
 		}
-		// Every read this page makes goes through the latch, so the "a page
-		// whose read cannot be audited is not served" rule is one call at the
-		// end rather than a branch per read (screen.go).
+		// Every read goes through the latch, so "a page whose read cannot be
+		// audited is not served" is one call at the end (screen.go).
 		d, lane := latched(d)
 
-		// THE FLEET ENUMERATION IS AN AUDITED READ (ADR-0025). This
-		// screen discloses every Node's name, Labels, Facts and certificate
-		// provenance in one page, which is the disclosure ADR-0025 names
-		// first — so it asks the capability layer, which writes the
-		// list_nodes access record BEFORE it touches the registry and returns
-		// the failure instead of the fleet when it cannot.
-		//
-		// Fail closed, with no exception for this screen or any other: a
-		// Console page whose read cannot be audited refuses to render.
+		// The fleet enumeration is an audited read (ADR-0025): the capability
+		// layer writes the list_nodes record before it touches the registry,
+		// and a page whose read cannot be audited refuses to render.
 		listing, err := d.Queries.ListNodes(r.Context(), caller, "")
 		if err != nil {
 			readFailed(w, err, "this Relay's Node registry")
@@ -565,17 +437,11 @@ func handleFleet(d Deps) http.HandlerFunc {
 		if refusedUnaudited(w, lane, "this Relay's Node registry") {
 			return
 		}
-		// listing.Nodes may be a NIL slice when the whole fleet is empty —
-		// buildFleetView and resolveIn both range over it, so both already
-		// tolerate that; stated here so the next reader does not have to
-		// re-derive it.
+		// listing.Nodes may be nil for an empty fleet.
 		nodes := listing.Nodes
 
-		// An empty registry is not an empty table. Spec 10: a Console with zero
-		// Nodes is a distinct screen with a distinct job — it is watching for
-		// the first enrollment, and rendering column headings over nothing
-		// would say "this works and you have no machines" when what is true is
-		// "you have not started yet".
+		// An empty registry is day one (spec 10), a distinct screen watching
+		// for the first enrollment, not column headings over nothing.
 		if len(nodes) == 0 {
 			renderDayOne(w, p, d)
 			return
@@ -593,20 +459,15 @@ func handleFleet(d Deps) http.HandlerFunc {
 			return
 		}
 
-		// The page states its age relative to when it was rendered, so a copy
-		// shown from the HTTP cache would claim "rendered just now" about an old
-		// read. A back navigation therefore re-reads, which is an audited read
-		// and a deliberate act, not a timer.
+		// The page states its age, so a cached copy would lie about it; a back
+		// navigation re-reads, which is an audited read.
 		w.Header().Set("Cache-Control", "no-store")
 
-		// The pin is carried, not computed: this screen is where an operator
-		// picks the second and third Node of a comparison, and a fleet view
-		// that dropped the pin on the way through would make pinning one Node
-		// the only thing possible.
+		// The pin is carried through, so an operator can pick a comparison's
+		// second and third Node here.
 		pins, _ := parsePins(r.URL.Query().Get("pin"))
-		// Pins resolve against the page this screen ALREADY read and already
-		// audited, not through a second door into the registry: one screen,
-		// one disclosure, one record.
+		// Pins resolve against the page this screen already read and audited:
+		// one screen, one disclosure, one record.
 		v.Pin = buildPinState(resolveIn(nodes), pins, fleetPath, "pin")
 		pinRows(v.Groups, pins)
 		var edit *policyAliasForm
@@ -715,10 +576,9 @@ func (v fleetView) ClearHref() string {
 }
 
 // buildFleetView is the whole screen as a pure function of the fleet, the
-// filter and the grouping; certExpiringWithin is the capability layer's
-// state:cert-expiring window for this read (ListNodes' Eval), so the Console
-// never holds a copy that a reload could leave stale. Kept separate from the handler so it is testable
-// against a slice of registry.Node with no HTTP anywhere.
+// filter and the grouping, testable with no HTTP. certExpiringWithin is the
+// capability layer's state:cert-expiring window for this read, so the Console
+// holds no copy a reload could leave stale.
 func buildFleetView(d Deps, nodes []registry.Node, certExpiringWithin time.Duration, filter, groupBy string) fleetView {
 	v := fleetView{
 		Now:      d.now(),
@@ -735,9 +595,8 @@ func buildFleetView(d Deps, nodes []registry.Node, certExpiringWithin time.Durat
 		if err != nil {
 			v.FilterOK = false
 			v.FilterError = err.Error()
-			// A refused filter leaves the WHOLE fleet on the page, drawn
-			// de-emphasised under a note that it is unfiltered (spec 01, D26),
-			// never blanked: a typo must not feel like an outage.
+			// A refused filter leaves the whole fleet on the page, de-emphasised
+			// under a note (spec 01, D26): a typo must not feel like an outage.
 			matched = nodes
 		} else {
 			matched = m
@@ -764,10 +623,8 @@ func buildFleetView(d Deps, nodes []registry.Node, certExpiringWithin time.Durat
 		groups = nil
 	}
 
-	// "A list is a bug" is a claim about THE PAGE, not about one card. Deciding
-	// it per group meant grouping 10,000 Nodes by a thousand-valued label key
-	// produced a thousand open cards of ten rows each — ten thousand rows, and
-	// verbatim the acceptance criterion this screen exists to satisfy.
+	// "A list is a bug" is decided for the page, not per card: a
+	// thousand-valued label key would otherwise list every Node.
 	listWhole := v.Matched <= legibleGroup
 	link := linkContext{Filter: v.Filter, GroupBy: v.GroupBy}
 
@@ -781,8 +638,7 @@ func buildFleetView(d Deps, nodes []registry.Node, certExpiringWithin time.Durat
 	buildWall(&v, groups)
 	buildHeadline(&v, fns)
 
-	// Counted over the MATCHED set, not the whole fleet: the sentence the
-	// banner renders is about the Nodes on this page.
+	// Counted over the matched set: the banner is about this page's Nodes.
 	for _, n := range matched {
 		if !nodestate.CertExpiryKnown(n) {
 			v.CertExpiryUnknown++
@@ -838,9 +694,8 @@ func buildWall(v *fleetView, groups []namedGroup) {
 	}
 	v.CellSize = cellSize(v.Matched)
 
-	// Ordered by how much they should draw the eye, not by count: the
-	// quarantined Node is the reason the wall exists, and it must not sort
-	// itself to the bottom by being rare.
+	// Ordered by how much they should draw the eye, not by count, so a rare
+	// fenced Node never sorts itself to the bottom.
 	for _, b := range []struct {
 		bucket wallBucket
 		label  string
@@ -877,13 +732,9 @@ func buildHeadline(v *fleetView, nodes []fleetNode) {
 		tally[n.PolicyFingerprint]++
 	}
 	v.PolicyFingerprintCount = len(tally)
-	// The headline is the most prominent text on the Console and a fingerprint
-	// is a string the Node reports about itself (invariant 7: a Node is
-	// untrusted for what it says). Spec 01 D27 asks for the full hash, so a
-	// value is drawn only if it has the shape a well-behaved daemon sends,
-	// lowercase SHA-256 hex. Any other value still counts toward the exact
-	// distinct total but is never drawn: unbounded length or bidi characters
-	// would bury the page or spoof its wording.
+	// A fingerprint is self-reported and untrusted (invariant 7), so only
+	// lowercase SHA-256 hex is drawn; any other value counts toward the
+	// distinct total but never renders, so it cannot bury or spoof the page.
 	fps := make([]headlineFingerprint, 0, len(tally))
 	for hash, count := range tally {
 		if !capability.ValidPolicyFingerprint(hash) {
@@ -906,13 +757,9 @@ func buildHeadline(v *fleetView, nodes []fleetNode) {
 	v.PolicyFingerprints = fps
 }
 
-// cellSize picks a cell scale for the fleet size.
-//
-// A fixed cell size cannot serve both ends of the range this product targets.
-// At three Nodes a 10px cell is a speck an operator does not notice is there;
-// at ten thousand it is a wall four screens tall. The scale is a class name
-// rather than a computed style because `style-src 'self'` discards inline
-// styles — see console.css.
+// cellSize picks a cell scale for the fleet size, so three Nodes are not specks
+// and ten thousand are not four screens tall. It is a class name because
+// `style-src 'self'` discards inline styles.
 func cellSize(n int) string {
 	switch {
 	case n <= 24:
@@ -927,14 +774,9 @@ func cellSize(n int) string {
 }
 
 // unreported reports whether the registry holds no recorded Hello for n: no
-// daemon version or no Policy fingerprint. A Node with no recorded version
-// cannot be called current, and one with no recorded fingerprint cannot be
-// called permitted.
-//
-// A Console presentation bucket only. It is NOT a state: value, not a
-// Selector term, and never placed in nodestate — the owner's decision of
-// 2026-10-01, which leaves the closed state: vocabulary (invariant 7)
-// untouched. Node detail uses this same function.
+// daemon version or no Policy fingerprint, so it cannot be called current or
+// permitted. A Console presentation bucket only, never a state: value or a
+// Selector term, so the closed state: vocabulary (invariant 7) is untouched.
 func unreported(n registry.Node) bool {
 	return n.DaemonVersion == "" || n.PolicyFingerprint == ""
 }
@@ -946,9 +788,8 @@ func newFleetNode(d Deps, n registry.Node, certExpiringWithin time.Duration) fle
 	fn := fleetNode{
 		ID:       n.NodeID,
 		Hostname: primaryHostname(n.Facts.Hostname),
-		// Href carries NO query string, and must not start: the template
-		// appends the pin with fleetView.Pin.Query, which begins with "?".
-		// A parameter added here would silently produce "...?a=b?pin=...".
+		// Href carries no query string: the template appends the pin, which
+		// begins with "?".
 		Href:                "/console/nodes/" + n.NodeID,
 		Connected:           n.Connected,
 		LastSeen:            nodestate.Since(n.LastSeen, d.now()),
@@ -967,15 +808,9 @@ func newFleetNode(d Deps, n registry.Node, certExpiringWithin time.Duration) fle
 		fn.RevokedAt = utcStamp(n.RevokedAt)
 	}
 
-	// Selector terms for the three self-reported facts, derived through
-	// nodestate.Facts rather than concatenated here, the same seam
-	// buildNodeView uses and for the same reason: nodestate.Facts is the only
-	// place permitted to turn one into a Selector-syntax string. The fields
-	// above are already bounded, at the Hello and Enroll ingresses and again
-	// on registry read-back (registry.DeclineMalformedSelfReport), and
-	// nodestate.Facts still applies its own render check. A key nodestate
-	// refused is simply absent from the loop, leaving the matching term field
-	// at its zero value.
+	// Selector terms for the three self-reported facts come from
+	// nodestate.Facts, the only place permitted to turn one into Selector
+	// syntax. A key it refused is absent, leaving the term field empty.
 	for _, l := range nodestate.Facts(in) {
 		switch l.Key {
 		case string(nodestate.FactPolicyFingerprint):
@@ -988,19 +823,14 @@ func newFleetNode(d Deps, n registry.Node, certExpiringWithin time.Duration) fle
 	}
 
 	switch {
-	// Revoke outranks quarantine: it is the higher rung and the one that cannot
-	// be undone, so it is what the row should say first.
+	// Revoke outranks quarantine: the higher rung, and irreversible.
 	case fn.Revoked, fn.Quarantined:
 		fn.Bucket = wallFenced
 	case nodestate.Attention(in):
 		fn.Bucket = wallAttention
-	// Unreported sits BELOW attention: offline comes from the tunnel and
-	// cert-expiring from the certificate, neither depends on Hello, and both
-	// are live alarms the hollow cell must never mask. An unreported Node that
-	// also raises an attention marker stays amber; it is still counted in
-	// fleetGroup.Unreported and still carries the "not reported" chip. It sits
-	// above drift because it is the larger unknown: no recorded Hello means no
-	// basis to call the Node current or permitted at all.
+	// Unreported sits below attention, because offline and cert-expiring do
+	// not depend on Hello and the hollow cell must never mask a live alarm,
+	// and above drift, because no Hello is the larger unknown.
 	case fn.Unreported:
 		fn.Bucket = wallUnreported
 	case n.TemplateSetFingerprint == nodestate.TemplateUnloadable:
@@ -1011,11 +841,9 @@ func newFleetNode(d Deps, n registry.Node, certExpiringWithin time.Duration) fle
 
 	fn.BucketLabel = bucketLabel(fn.Bucket)
 
-	// The signature is what "deviates the same way" means: two Nodes collapse
-	// into one ladder rung only if their state chips AND their quarantine
-	// status match. Fingerprint is deliberately NOT part of it — a fingerprint
-	// difference is drift, drift is an observation rather than a deviation, and
-	// folding it in here would make every rollout look like an incident.
+	// The signature is what "deviates the same way" means. Fingerprint is not
+	// part of it: drift is an observation, and folding it in would make every
+	// rollout look like an incident.
 	var sig []string
 	for _, s := range fn.States {
 		sig = append(sig, s.Key)
@@ -1058,24 +886,16 @@ func stateChips(ls []nodestate.Label) []Label {
 			Namespace: NamespaceState,
 			Key:       l.Key,
 			Value:     l.Value,
-			// nodestate already decided which markers demand attention. The
-			// first build computed it there and threw it away here, so every
-			// state chip rendered the same inert grey.
+			// nodestate already decided which markers demand attention.
 			Attention: l.Attention,
 		})
 	}
 	return out
 }
 
-// declaredChips returns the labels somebody SET that this screen draws: node:,
-// tag: and relay:.
-//
-// Tags live in their own map (Node.TagLabels), so the relay loop below can never
-// render one as a `relay:` chip — lock glyph, security hue, data-lane="security"
-// — which is the single confusion the four-namespace grammar exists to prevent
-// (invariant 7: `tag:` is never a valid security-lane target). A tag chip is
-// built here, in one place, and never takes the security lane
-// (Label.SecurityLane is relay: only).
+// declaredChips returns the labels somebody set that this screen draws: node:,
+// tag: and relay:. Tags come from their own map, so a tag can never render as
+// a security-lane `relay:` chip (invariant 7).
 func declaredChips(n registry.Node) []Label {
 	var out []Label
 	for _, k := range slices.Sorted(maps.Keys(n.NodeLabels)) {
@@ -1093,10 +913,8 @@ func declaredChips(n registry.Node) []Label {
 // parseFleetFilter runs the filter through the real Selector parser and renders
 // a refusal in this screen's register.
 //
-// Every namespace resolves through capability.ParseSelector and Matches, so the
-// filter box and MCP's list_nodes answer the same term the same way and this
-// box evaluates nothing itself. `state:offline` narrows the table the same way
-// a facet click does (ADR-0034) — one resolver, no surface-local evaluation.
+// Every namespace resolves through capability.ParseSelector and Matches, so
+// the filter box and MCP's list_nodes answer a term the same way (ADR-0034).
 func parseFleetFilter(s string) (capability.Selector, error) {
 	sel, err := capability.ParseSelector(s)
 	if err != nil {
@@ -1152,10 +970,8 @@ func groupKeys(nodes []registry.Node) []string {
 // chooseGroupBy honours an explicit choice, falls back to the conventional
 // taxonomy keys, and otherwise groups by nothing.
 //
-// "env" then "role" is a guess about the customer's taxonomy and is only a
-// DEFAULT — the per-Account saved view is what makes an operator land on
-// their own slice. Until that lands, guessing well beats landing on an
-// undifferentiated wall.
+// "env" then "role" is only a default guess at the customer's taxonomy;
+// guessing well beats landing on an undifferentiated wall.
 func chooseGroupBy(requested string, available []string) string {
 	if requested == "-" {
 		return ""
@@ -1240,14 +1056,11 @@ func buildGroup(key string, nodes []fleetNode, listWhole bool, link linkContext)
 
 	g.ModeLine = groupModeLine(deviating, len(nodes)-deviating, g.Unreported)
 
-	// A group opens when it has something to show: a deviation, drift, or few
-	// enough Nodes that the fleet itself is the thing worth showing. Only a
-	// LARGE, uniformly healthy group compresses to one line — which is the case
-	// the compression was for.
+	// A group opens when it has a deviation, drift, or few enough Nodes that
+	// the fleet is worth showing; only a large healthy group compresses.
 	g.Open = deviating > 0 || g.OffMode > 0 || g.ListsWholeFleet
-	// The state-derived header counts are all part of the signature, so
-	// deviating == 0 already excludes them; drift is the one header chip that
-	// is not.
+	// The state-derived header counts are all in the signature; drift is the
+	// one header chip that is not.
 	g.NoDeviation = deviating == 0 && g.OffMode == 0
 	return g
 }
@@ -1287,9 +1100,7 @@ func tallyGroup(g *fleetGroup, nodes []fleetNode) {
 		if n.Unreported {
 			g.Unreported++
 		}
-		// A Node with no recorded fingerprint is not "on a different Policy
-		// fingerprint". It is not reported, and it is counted once, in
-		// g.Unreported.
+		// A Node with no recorded fingerprint is counted once, in g.Unreported.
 		if modeFingerprint != "" && n.PolicyFingerprint != "" && n.PolicyFingerprint != modeFingerprint {
 			g.OffMode++
 		}
@@ -1302,16 +1113,8 @@ func tallyGroup(g *fleetGroup, nodes []fleetNode) {
 }
 
 // deviationTable returns the Nodes a group's table lists, most anomalous
-// first: the deviating Nodes, or every Node when listWhole is set.
-//
-// Anomaly-first by RARITY, never alphabetically. Sorting a deviation table
-// by name is how the one quarantined Node ends up on page nine.
-//
-// Below legibleGroup every Node is a row and the rarity sort still applies,
-// so the weird one is row one whether the table is the deviations or the
-// whole fleet. That is what "nothing special-cased" means: one sort, one
-// table, and the only thing that changes with size is how much of the group
-// reaches it.
+// first: the deviating Nodes, or every Node when listWhole is set. One sort by
+// rarity, never alphabetically, so the odd Node is row one at any size.
 func deviationTable(nodes []fleetNode, listWhole bool) []fleetNode {
 	var dev []fleetNode
 	for _, n := range nodes {
@@ -1320,14 +1123,8 @@ func deviationTable(nodes []fleetNode, listWhole bool) []fleetNode {
 		}
 	}
 	sort.SliceStable(dev, func(i, j int) bool {
-		// Deviating before normal, ALWAYS — before rarity is even consulted.
-		//
-		// Rarity alone inverts the table whenever the deviating Nodes are the
-		// majority: a normal Node's rarity is the count of normal Nodes, so in
-		// a group of 50 with 40 offline, the ten healthy machines sort to the
-		// top of a table captioned "oddest first". Every fixture had the
-		// deviations in the minority, which is the one case where rarity and
-		// oddness happen to agree.
+		// Deviating before normal, always, before rarity: when deviations are
+		// the majority, a normal Node's rarity is low and would sort first.
 		iDev, jDev := dev[i].signature != "", dev[j].signature != ""
 		if iDev != jDev {
 			return iDev
@@ -1366,27 +1163,10 @@ func groupModeLine(deviating, normal, unreported int) string {
 	}
 }
 
-// countOf renders a count AND its noun: "1 Node", "3 Nodes". It is the Go-side
-// counterpart to the template funcMap's "plural" (screen.go), which returns
-// ONLY the word and leaves the number to the template.
-//
-// The two are deliberately named differently because they once were not. Both
-// took (int, string, string) and returned string, so nothing at either
-// definition revealed that a sibling with the opposite contract existed, and
-// which one you got depended purely on whether you were inside a template or
-// inside Go. That cost three wrong conclusions in a single session: a
-// double-prefixed "1 1 Account" written in Go from the template's contract, a
-// correct template line reported as a double-render bug from this contract,
-// and a reviewer who believed the report and nearly filed ~25 phantom bugs.
-// No code was ever wrong; only readers were. Hence a name that states the
-// contract instead of a comment asking people to remember it.
 // modalValue returns the most common non-empty value of f across nodes, or ""
-// when nothing is reported.
-//
-// The mode is used ONLY to count how many Nodes differ from it, and that count
-// is rendered as an observation ("4 Nodes on 3 Policy fingerprints"), never
-// as a state label. See nodestate's package doc for why a fleet-relative label
-// would be wrong.
+// when nothing is reported. It is used only to count how many Nodes differ
+// from it, rendered as an observation and never as a state label (nodestate's
+// package doc says why).
 func modalValue(nodes []fleetNode, f func(fleetNode) string) string {
 	counts := map[string]int{}
 	for _, n := range nodes {
@@ -1403,12 +1183,6 @@ func modalValue(nodes []fleetNode, f func(fleetNode) string) string {
 	return best
 }
 
-// buildFacets renders the distributions, in the specified order: state, daemon
-// version, Policy fingerprint, template set, node:role.
-//
-// The daemon-version facet is the upgrade dashboard (ADR-0014) and it offers
-// nothing — no push, no copyable inventory, no install shortcut. The Relay
-// never pushes binaries; the distribution is the whole feature.
 // linkContext is the view state every facet link must preserve.
 type linkContext struct {
 	Filter  string
@@ -1424,11 +1198,8 @@ func (c linkContext) href(term string) string {
 	return "/console/?" + q.Encode()
 }
 
-// appendTerm adds term to a Selector-syntax filter, unless it is already there.
-//
-// Idempotent on purpose: clicking the same facet twice must not produce
-// `node:role=web, node:role=web`, which parses to a redundant predicate and
-// reads as a bug in the product.
+// appendTerm adds term to a Selector-syntax filter, unless it is already
+// there, so clicking a facet twice does not repeat a term.
 func appendTerm(filter, term string) string {
 	term = strings.TrimSpace(term)
 	if term == "" {
@@ -1445,6 +1216,10 @@ func appendTerm(filter, term string) string {
 	return filter + ", " + term
 }
 
+// buildFacets renders the distributions, in the specified order: state, daemon
+// version, Policy fingerprint, template set, node:role. The daemon-version
+// facet offers no push or install shortcut: the Relay never pushes binaries
+// (invariant 14).
 func buildFacets(nodes []fleetNode, link linkContext) []facet {
 	var out []facet
 	for _, build := range []func([]fleetNode, linkContext) (facet, bool){
@@ -1463,11 +1238,9 @@ func buildFacets(nodes []fleetNode, link linkContext) []facet {
 
 // stateFacet builds the State facet; false when no Node contributes a value.
 //
-// The State facet mixes two namespaces on purpose — an operator scanning for
-// "what is wrong here" wants derived conditions and declared fences in one
-// list — so each row renders as its own CHIP and the namespace stays
-// visible. Both `relay:` fences and `state:` markers resolve as a Selector
-// term; `revoked` alone does not, because it is not a label at all.
+// It mixes two namespaces on purpose, derived conditions and declared fences
+// in one list, so each row renders as its own chip. `revoked` is not a label
+// and is not a Selector term.
 func stateFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 	stateRows := facet{Title: "State"}
 	stateCounts := map[string]int{}
@@ -1508,16 +1281,8 @@ func stateFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 }
 
 // daemonVersionFacet builds the Daemon version facet; false when no Node contributes a value.
-//
-// Daemon version is self-reported (registry.Node.DaemonVersion, copied
-// straight out of Hello — tunnel.go) and has the IDENTICAL bypass the
-// fingerprint facets below had: no short hash, so the raw value went
-// straight into the href. It is also validFactValue's own documented
-// example of the injection (nodestate.go's doc comment uses
-// `"1.4.2, tag:x=y"`), so leaving it out would leave the exemplar live.
-// The map is already keyed by the full value with no sentinels, so no
-// re-keying is needed here — only routing the term through nodestate.Facts
-// instead of concatenating it.
+// The version is self-reported, so its term comes from nodestate.Facts and is
+// never concatenated: a value like "1.4.2, tag:x=y" would inject a term.
 func daemonVersionFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 	return reportedValueFacet("Daemon version", nodes, link,
 		func(n fleetNode) (value, term string) { return n.DaemonVersion, n.versionTerm },
@@ -1529,17 +1294,10 @@ func daemonVersionFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 const policyFingerprintFacetTitle = "Policy fingerprint"
 
 // policyFingerprintFacet builds the Policy fingerprint facet; false when no Node contributes a value.
-//
-// Policy fingerprint is BUCKETED by the FULL self-reported value, not the
-// short hash — the short hash is only ever a display convenience
-// (shortHash, in render below). Bucketing by the truncated form let a
-// hostile value sharing twelve characters with an honest one either
-// hijack the honest bucket's link (last-writer-wins over the nodes slice)
-// or poison its count; keying by the full value makes both impossible,
-// because a Node can only ever share a bucket with another Node reporting
-// the SAME full value. The facet has one sentinel, "not reported", for a Node
-// with no recorded fingerprint; real values are keyed through facetValueKey so
-// a Node self-reporting the literal "not reported" never joins the sentinel row.
+// It buckets by the full self-reported value, never the short hash, so a
+// hostile value sharing a prefix cannot hijack an honest bucket's link or
+// count. Keys go through facetValueKey, so a literal "not reported" never
+// joins the sentinel row.
 func policyFingerprintFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 	return reportedValueFacet(policyFingerprintFacetTitle, nodes, link,
 		func(n fleetNode) (value, term string) { return n.PolicyFingerprint, n.policyTerm },
@@ -1572,21 +1330,10 @@ func reportedValueFacet(title string, nodes []fleetNode, link linkContext, field
 }
 
 // templateSetFacet builds the Template set facet; false when no Node contributes a value.
-//
-// The template-set facet, in its specified slot. Omitting it left question
-// two of the four ("will it take work?") with no fleet-level answer for
-// template vocabulary: `state:template-unloadable` was countable, but the
-// fingerprint that says WHICH set is installed — and therefore whether a
-// rollout is half-landed — was nowhere.
-//
-// This map mixes real values with two closed-vocabulary sentinels, so —
-// unlike the Policy fingerprint facet above — bucketing by the raw full
-// value is NOT safe on its own: the sentinel literal "no templates installed" is
-// itself a legal (if unlikely) self-reported string, and a Node reporting
-// it verbatim would key into the genuine "no templates installed" bucket
-// and inflate its count. facetValueKey and the sentinel consts
-// below give the two kinds of key disjoint PREFIXES, so that collision is
-// structurally unreachable rather than merely unlikely.
+// It answers "will it take work?" for template vocabulary: which set is
+// installed, and so whether a rollout is half-landed. Real values and the two
+// sentinels have disjoint key prefixes, so a Node reporting a sentinel's
+// literal text cannot inflate its count.
 func templateSetFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 	tally := newFactTally()
 	for _, n := range nodes {
@@ -1616,15 +1363,9 @@ func templateSetFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 }
 
 // nodeRoleFacet builds the node:role facet; false when no Node contributes a value.
-//
-// node:role's value is well-formed BY CONSTRUCTION at ingress
-// (registry.WellFormedLabel, applied by protoconv.ParseNodeLabel): every node: label stored in the registry has already been
-// refused if it could render as more than one Selector term, so
-// "node:role=" + k below is safe for exactly that reason, at the one
-// gate that protects the registry, the Control API and MCP too, not just
-// this renderer. Naming the predicate here rather than re-deriving the
-// argument is deliberate — a second, Console-local validation path is
-// precisely the fork the single ingress gate exists to prevent.
+// "node:role=" + k is safe because every stored node: label already passed
+// registry.WellFormedLabel at ingress; a second, Console-local check would be
+// the fork that single gate exists to prevent.
 func nodeRoleFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 	roles := map[string]int{}
 	for _, n := range nodes {
@@ -1642,27 +1383,16 @@ func nodeRoleFacet(nodes []fleetNode, link linkContext) (facet, bool) {
 }
 
 // facetRefusalHint is the facet rail's one visible line explaining why some
-// of a facet's values render as text instead of a link (facet.Hint,
-// :195-ish, styled .fhint in assets/console.css).
-//
-// Driven by a REFUSAL bool at each of the three facet builders above, never by
-// `!Targetable`: "no templates installed" is also unlinkable, and there is nothing
-// wrong with that value — this hint would be a lie about it. It is only ever
-// true when nodestate rejected a self-reported value outright.
+// of a facet's values render as text instead of a link (facet.Hint). It is set
+// only when nodestate refused a self-reported value, never for an unlinkable
+// sentinel such as "no templates installed", which nothing is wrong with.
 const facetRefusalHint = "One reported value is not a link: a Selector cannot express it."
 
-// facetValuePrefix and the sentinel consts below key the counts map of the
-// three self-reported value facets: Daemon version, Policy fingerprint and
-// Template set. A facet's real values and its sentinels are DISJOINT KEY
-// SPACES BY CONSTRUCTION: every real key is built by facetValueKey, the ONLY
-// place a self-reported value becomes a key, and begins with facetValuePrefix;
-// every sentinel key is one of the literals below and begins with
-// sentinelPrefix instead. Whatever a Node sends — including the literals
-// "no templates installed" or "not reported" — it can only ever reach the value space,
-// never the sentinel space, because nothing outside this file ever builds a
-// key with anything but facetValuePrefix in front of it. Both sides are
-// prefixed, not only the sentinels, so the invariant survives someone later
-// editing one constant without noticing the other.
+// facetValuePrefix and the sentinel consts key the counts map of the three
+// self-reported value facets. Real values and sentinels are disjoint key spaces:
+// facetValueKey is the only place a self-reported value becomes a key, and it
+// always prefixes facetValuePrefix, so whatever a Node sends can never reach a
+// sentinel. Both sides are prefixed so editing one constant cannot break it.
 const (
 	facetValuePrefix = "v:"
 
@@ -1696,9 +1426,8 @@ func (t *factTally) addSentinel(key string) { t.counts[key]++ }
 func (t *factTally) addValue(value, term string) {
 	key := facetValueKey(value)
 	t.counts[key]++
-	// Harmless last-writer-wins: every Node reporting the same value
-	// produces the same term, because nodestate.Facts is a pure function
-	// of the value.
+	// Last-writer-wins is harmless: nodestate.Facts is a pure function of
+	// the value.
 	t.terms[key] = term
 	if term == "" {
 		t.refused = true
@@ -1719,8 +1448,8 @@ func (t *factTally) facet(title string, link linkContext, render func(key string
 	return f, true
 }
 
-// facetValueKey is the ONLY way a self-reported value becomes a key in a
-// value facet's counts map — see the key-space comment above.
+// facetValueKey is the only way a self-reported value becomes a key in a
+// value facet's counts map.
 func facetValueKey(value string) string {
 	return facetValuePrefix + value
 }
@@ -1732,14 +1461,9 @@ const fencedRevoked = "revoked"
 
 // sortFacet orders a facet's values, largest bucket first.
 //
-// key is the LAST tiebreak, after Count then Label. It is REQUIRED, not
-// cosmetic: the fingerprint and template-set facets now key by the full
-// self-reported value while displaying only a shortHash Label, so two
-// distinct keys can share a Label. facetFrom ranges a map to build Values, so
-// without a deterministic final tiebreak the order among same-Label rows
-// would be Go's map-iteration order — different on every render, on a screen
-// this file's own comment says exists so the operator can browse it as a
-// stable page.
+// key is the last tiebreak, after Count then Label, and is required: two
+// distinct keys can share a shortHash Label, and facetFrom ranges a map, so
+// without it the order would change between renders.
 func sortFacet(f *facet) {
 	sort.Slice(f.Values, func(i, j int) bool {
 		if f.Values[i].Count != f.Values[j].Count {
@@ -1754,14 +1478,10 @@ func sortFacet(f *facet) {
 
 // facetFrom builds one facet, largest bucket first.
 //
-// render is keyed by the map's FULL-value key, not the display string: the
-// fingerprint and template-set facets bucket by the full self-reported value
-// while displaying a shortHash label, so label and key are not the same
-// string. render returns the label, the recorded Selector term, and
-// whether the value is targetable; a refused value MUST come back with an
-// empty term — facetFrom uses targetable, never term itself, to decide
-// whether to compute an Href, so a caller cannot smuggle a term through
-// without also setting targetable.
+// render is keyed by the full-value key, not the display label. It returns the
+// label, the recorded Selector term and whether the value is targetable; only
+// targetable decides whether an Href is built, so a refused value's term never
+// becomes a link.
 func facetFrom(title string, counts map[string]int, link linkContext, render func(key string) (label, term string, targetable bool)) facet {
 	f := facet{Title: title}
 	for k, c := range counts {

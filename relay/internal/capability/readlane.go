@@ -10,19 +10,10 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// readlane.go is the TRAIL AND JOB half of the read lane on *ReadLane:
-// the capability layer's seam over the audit trail's and Jobs/Tasks'
-// filtered, paginated queries. Its registry half — the fleet enumeration and
-// the single-Node read — is readlane_registry.go; both obey the order
-// below without exception.
-//
-// Every method follows the same order: validate the filter -> record the
-// read, FAIL CLOSED -> delegate to the seam. Recording first mirrors
-// mcp/readaudit.go's auditRead and ADR-0025: an unauditable read of the
-// trail must not silently happen. That is a real cost, stated plainly on the
-// same precedent readaudit.go states it on: a Relay that cannot write its
-// audit trail stops answering these queries rather than answering them
-// invisibly.
+// The trail-and-Job half of the read lane on *ReadLane (the registry half is
+// readlane_registry.go). Every method validates, then records the read failing closed, then
+// delegates to the seam (ADR-0025): a Relay that cannot write its audit trail stops answering
+// rather than answering invisibly.
 
 // Read-lane tool names. Low-cardinality and stable — they land in the audit
 // trail via RecordRead, so they must read the same way a year from now as
@@ -34,21 +25,13 @@ const (
 	toolAuditCounts = "audit_counts"
 	toolAuditReach  = "audit_reach"
 
-	// toolWatchEvents names the read RecordEventSubscription records.
-	// "watch" rather than "stream_events": GLOSSARY.md lists "event stream"
-	// among the Event seam's rejected synonyms, and this name lands in the
-	// append-only trail forever — verb_noun, in this const block's own
-	// register, surface-neutral rather than screen-named, exactly like
-	// toolQueryAudit and toolListNodes beside it.
+	// toolWatchEvents names the read RecordEventSubscription records; GLOSSARY.md rejects
+	// "event stream", and this name lands in the append-only trail forever.
 	toolWatchEvents = "watch_events"
 )
 
-// maxEventKinds and maxEventKindBytes bound the DISTINCT kind names
-// RecordEventSubscription will record, mirroring AuditFilter.validate's
-// Kinds bounds (32 entries, 64 bytes each) for the same reason: a
-// caller-controlled list lands in the append-only trail as this read
-// record's own selector, and console/events.go's closed allowlist bounds
-// which NAMES are legal, not how many of them a query string may repeat.
+// maxEventKinds and maxEventKindBytes bound the distinct kind names RecordEventSubscription
+// records, mirroring AuditFilter.validate's Kinds bounds: the list lands in the trail.
 const (
 	maxEventKinds     = 32
 	maxEventKindBytes = 64
@@ -84,14 +67,9 @@ func (l *ReadLane) QueryAudit(ctx context.Context, p Principal, f AuditFilter, p
 	return l.auditQ.QueryAudit(ctx, f, PageRequest{Limit: clampPage(page), Cursor: page.Cursor})
 }
 
-// AuditCounts returns f's matching Records grouped by verified Account and
-// by time bucket.
-//
-// f must carry a bounded Since/Until window (validateWindow) and bucket is
-// floored to MinAuditBucket (clampBucket) — F1, cycle-2 security
-// review: unlike QueryAudit, this path has no LIMIT, so AuditFilter{} with a
-// caller-chosen sub-second bucket would otherwise be an unbounded,
-// repeatable multi-GB allocation on a large trail.
+// AuditCounts returns f's matching Records grouped by verified Account and by time bucket. f
+// must carry a bounded window (validateWindow) and bucket is floored (clampBucket): this path
+// has no LIMIT, so an unbounded filter with a tiny bucket would be a multi-GB allocation.
 func (l *ReadLane) AuditCounts(ctx context.Context, p Principal, f AuditFilter, bucket time.Duration) ([]PrincipalBucket, error) {
 	if l.auditQ == nil {
 		return nil, ErrQueriesUnavailable
@@ -112,10 +90,8 @@ func (l *ReadLane) AuditCounts(ctx context.Context, p Principal, f AuditFilter, 
 // AuditReach returns f's call count, distinct-target count, and
 // distinct-Node count: how far a query's matching Records reached.
 //
-// f must carry a bounded Since/Until window (validateWindow) — F1,
-// cycle-2 security review: AuditReach has no LIMIT either, and its
-// distinct-target expression evaluates a json_extract COALESCE per matching
-// row (F6), so an unbounded filter is a full scan of the largest table.
+// f must carry a bounded window (validateWindow): there is no LIMIT, and an unbounded filter
+// is a full scan of the largest table.
 func (l *ReadLane) AuditReach(ctx context.Context, p Principal, f AuditFilter) (Reach, error) {
 	if l.auditQ == nil {
 		return Reach{}, ErrQueriesUnavailable
@@ -151,29 +127,11 @@ func (l *ReadLane) QueryJobs(ctx context.Context, p Principal, f JobFilter, page
 	return l.jobQ.QueryJobs(ctx, f, PageRequest{Limit: clampPage(page), Cursor: page.Cursor})
 }
 
-// QueryTasks returns one page of TaskRow for f.JobID, optionally filtered by
-// f.Outcome.
-//
-// **D3** (flagged for human review; TaskRow's doc comment carries the full
-// reasoning): output is stripped here, on the returned
-// TaskRow, for every Task EXCEPT one whose RiskClass is explicitly
-// jobs.RiskClassMutate — keyed on the class, so the Console (or any future
-// caller) is not the layer that has to remember the rule. Mutate-class Tasks
-// keep their captured Stdout/Stderr, which job detail needs to cluster
-// identical output.
-//
-// The strip condition is "!= Mutate", not "== Read" (F3, cycle-2
-// security review): everywhere else in this codebase RiskClassUnspecified is
-// deliberately treated as mutate ("a guardrail must fail safe"), but for
-// OUTPUT RETENTION that direction is inverted — an unrecognised or
-// unspecified class must default to STRIPPING the bytes, not keeping them.
-// tasks.risk_class is NOT NULL: written from the Native catalog, as mutate for
-// Raw Exec, and for a Template Operation from that Task's OWN Node's reported
-// class, normalised to read or mutate (ADR-0042) — so RiskClassUnspecified is
-// not reachable through this path yet, but a future schema or catalog change
-// must not silently turn a permissive default into a read-output leak. This
-// deliberately diverges from auditsink.go's `!= RiskClassRead`
-// (retain-unless-Read): that call site is unchanged by this issue.
+// QueryTasks returns one page of TaskRow for f.JobID, optionally filtered by f.Outcome. Output
+// is stripped from every Task whose class is not explicitly mutate, so no caller has to
+// remember the rule. The condition is "!= Mutate", not "== Read": for output retention an
+// unspecified class fails safe toward stripping, the opposite of the sink's retain-unless-read
+// (docs/specs/audit-and-read-lane.md; TestReadLane_QueryTasksStripsReadClassOutput).
 func (l *ReadLane) QueryTasks(ctx context.Context, p Principal, f TaskFilter, page PageRequest) (TaskPage, error) {
 	if l.jobQ == nil {
 		return TaskPage{}, ErrQueriesUnavailable
@@ -197,18 +155,10 @@ func (l *ReadLane) QueryTasks(ctx context.Context, p Principal, f TaskFilter, pa
 	return tp, nil
 }
 
-// recordQueryRead writes the read-lane's own access record and fails closed:
-// an unauditable read of the trail must not silently happen (ADR-0025,
-// mirroring mcp/readaudit.go's auditRead). Called BEFORE the seam runs, on
-// the same precedent — readlane_test.go's spy proves the seam is never
-// reached when this write fails.
-//
-// The returned error wraps BOTH ErrReadUnaudited (readlane_registry.go) and
-// the sink's own error. The sentinel is what lets a surface distinguish "this
-// Relay could not record your read, so it did not serve it" from "the thing
-// you asked to read could not be read" — two failures that send an operator
-// to opposite components, and one of which is the audit trail itself. The
-// underlying error is still wrapped, so a log or a test can say why.
+// recordQueryRead writes the read lane's access record before the seam runs and fails closed
+// (ADR-0025; readlane_test.go's spy proves the seam is never reached on failure). The error
+// wraps ErrReadUnaudited, so a surface can tell "your read could not be recorded" from "the
+// thing could not be read", and the sink's own error.
 func (l *ReadLane) recordQueryRead(ctx context.Context, p Principal, tool, selector, nodeID, jobID string) error {
 	if err := l.rec.audit.RecordRead(ctx, p, tool, selector, nodeID, jobID); err != nil {
 		return fmt.Errorf("%w: recording %s: %w", ErrReadUnaudited, tool, err)
@@ -216,65 +166,13 @@ func (l *ReadLane) recordQueryRead(ctx context.Context, p Principal, tool, selec
 	return nil
 }
 
-// RecordEventSubscription writes the read record for one subscription to the
-// Console's live event stream (ADR-0025): who opened it, over which
-// kinds, and whether it asked to resume — never the rows that later cross it.
-//
-// It returns the CANONICALISED names it just recorded, and this is not a
-// convenience: two kind lists built from "the same loop" over the query
-// string can drift unnoticed, because for a clean query string a
-// re-derivation of only the RECORDED argument happens to equal the original.
-// Returning the names this method actually validated and wrote removes the
-// possibility structurally rather than rhetorically: the caller has no OTHER
-// kind list available after a successful call, because handleEvents builds
-// Subscribe's argument from this return value, not from anything computed
-// earlier. A caller that still tried to feed Subscribe a different set would
-// have to ignore the return value and reintroduce a second, independent
-// source of kinds — a much louder change than swapping one function
-// argument, and one console/events.go's own doc comment names as the
-// thing never to do.
-//
-// # Why this method records without delegating to a seam
-//
-// Every other method in this file follows "validate -> record -> delegate to
-// the seam". This one does not delegate to anything, which is a genuine
-// departure from that shape: the event bus is not on the capability layer.
-// The cost is
-// that nothing HERE forces a caller to subscribe at all, or to subscribe only
-// after this returns successfully — that obligation is enforced by
-// console/read_audit_test.go's sweep driving the real handler, not by this
-// function's control flow. Named RecordEventSubscription, not
-// RecordSubscribe or Subscribe, precisely so no reader mistakes it for a
-// method that opens the stream.
-//
-// # Why per subscription, not per event
-//
-// A subscription is one query with an open-ended page; ?kinds= is its
-// filter, and the kind set is fixed for the stream's whole life
-// (events.Bus.Subscribe builds it once and never widens it) — so ONE record
-// at open completely describes what could ever cross the stream, including
-// whether raw_exec argv could. Recording per EVENT would be the
-// first place the trail recorded a read's RESULT SET, which ADR-0025
-// decision 2 forbids, and would couple the trail's write rate to fleet
-// activity times open tabs, synchronously, fail-closed, on the pump path —
-// the volume argument ADR-0025 already rejected.
-//
-// What this loses, plainly: the trail can say who opened a live watch, when,
-// over which kinds, whether it asked to resume, and how many times — never
-// which events actually crossed, how many, or when the stream closed. There
-// is no end record, so the trail carries an open interval; exposure duration
-// must be inferred from other evidence. Nothing may come to depend on this
-// trail answering "did this session see Job X's argv".
-//
-// resumed's true value records "resume=yes" in the selector, never the
-// caller's cursor. Three reasons, not one: the cursor is caller-ASSERTED and
-// unverified (the bus may answer any cursor with a gap), so recording it
-// verbatim would put an asserted value in a field the trail reads as fact;
-// it is caller-controlled and unbounded (an HTTP header, roughly 1 MB); and
-// it is uninterpretable later, since the bus's retention ring is
-// memory-only and epoch-scoped, so a cursor recorded today names nothing
-// after a restart. "This stream may have covered up to one retention window
-// before its own timestamp" is fully carried by the boolean.
+// RecordEventSubscription writes the one read record for a subscription to the Console's live
+// event stream (ADR-0025 decision 2): who, which kinds, whether it asked to resume, never the
+// events that cross it, and no end record. It returns the canonicalised kinds it recorded,
+// and the caller subscribes with exactly those, so the recorded and subscribed sets cannot
+// drift. It opens nothing itself; subscribing only after it succeeds is pinned by
+// console/read_audit_test.go. A resume is recorded as "resume=yes", never the caller's
+// cursor, which is asserted, unbounded and meaningless after a restart.
 func (l *ReadLane) RecordEventSubscription(ctx context.Context, p Principal, kinds []string, resumed bool) ([]string, error) {
 	if err := l.auditSinkPresent(); err != nil {
 		return nil, err
@@ -289,49 +187,12 @@ func (l *ReadLane) RecordEventSubscription(ctx context.Context, p Principal, kin
 	return names, nil
 }
 
-// canonicalEventKinds sorts and dedups kinds before RecordEventSubscription
-// records them, and only THEN bounds the distinct count and each name's
-// length.
-//
-// DEDUP BEFORE THE COUNT BOUND, not after — and the order matters more than
-// it looks. console/events.go's closed allowlist bounds which NAMES are
-// legal, not how many times a caller may repeat one:
-// resolveEventKinds has no dedup and no count cap, so ?kinds=job,job,...
-// times 100,000 is a request this route accepts and opens a stream for
-// TODAY. Bounding the raw, un-deduped slice here would turn that working
-// URL into a 500 the moment this ticket's auditing landed — auditing a read
-// must never break a request that worked before it existed. The bound
-// belongs on what actually gets RECORDED: the distinct set.
-//
-// Canonicalising also makes the trail GROUPABLE, which is separate from and
-// beyond mere safety: job,enrollment / enrollment,job / job,job,enrollment
-// all record identically, so an auditor can group by subscription shape.
-// Injection is already impossible without this — filterSummary escapes ';'
-// and '=' and strips control characters — canonical form is not a safety
-// property, it is what keeps the trail legible.
-//
-// THE BOUNDS DO NOT COMPOSE ON THEIR OWN, and this function is where that
-// gets fixed. maxEventKinds (32) times
-// maxEventKindBytes (64) is a joined value of roughly 2,079 bytes, and
-// eventSubscriptionSummary's filterSummary.String truncates silently at
-// maxFilterSummaryBytes (256) with no marker — and because names are SORTED
-// here, whatever gets dropped is whatever sorts LAST, which is exactly where
-// a name like "tool_call" lands relative to "enrollment" and "job". A
-// validated input could therefore be recorded UNDERSTATED, in precisely the
-// failure mode this ticket exists to prevent. Not reachable through
-// console/events.go's two-name (soon three) allowlist today, but this
-// function's own doc says the bound belongs here because "the lane must not
-// trust its caller" — the same reason applies to a future caller with a
-// bigger allowlist.
-//
-// REFUSE rather than truncate-and-mark: every other bound in this function
-// already refuses (count, per-name length) rather than accepting a
-// caller-supplied value in some shortened form, and a marker would only
-// paper over a selector an auditor still could not read completely. Checked
-// against the RESUMED form of the summary, because "resume=yes" only makes
-// the recorded value longer — a kind set whose resumed selector fits always
-// has its non-resumed selector fit too, so this is the one check that covers
-// both.
+// canonicalEventKinds sorts and dedups kinds, then bounds the distinct count and each name's
+// length: a repeated name is legal on the route, so the bound belongs on the distinct set
+// that gets recorded. Canonical form also makes subscriptions groupable in the trail. The
+// per-name bounds do not compose into the 256-byte selector, which would truncate silently
+// and drop whatever sorts last, so a set whose selector (checked in its longer resumed form)
+// would not fit is refused rather than recorded understated.
 func canonicalEventKinds(kinds []string) ([]string, error) {
 	seen := make(map[string]bool, len(kinds))
 	var names []string
@@ -364,14 +225,8 @@ func canonicalEventKinds(kinds []string) ([]string, error) {
 	return names, nil
 }
 
-// eventSubscriptionSummary renders the canonicalised kind names — and,
-// when resumed, that the request asked to resume — as
-// RecordEventSubscription's selector, using the same filterSummary and the
-// same field name AuditFilter.summary already uses for a kind list
-// ("kinds=..."), so an auditor reads one vocabulary across both.
-//
-// See RecordEventSubscription's doc comment for why the cursor itself is
-// never a field here: only the boolean that a resume was asked for is.
+// eventSubscriptionSummary renders the canonicalised kinds, and "resume=yes" when resumed, as
+// RecordEventSubscription's selector, in AuditFilter.summary's vocabulary ("kinds=...").
 func eventSubscriptionSummary(names []string, resumed bool) string {
 	var s filterSummary
 	s.field("kinds", strings.Join(names, ","))
@@ -396,12 +251,8 @@ func (f JobFilter) validate() error {
 	return validateOnBehalfOf(f.OnBehalfOf)
 }
 
-// maxJobIDBytes bounds a caller-supplied Job ID on the read lane. A Job ID
-// the Relay issued is 32 hex characters (execution.go), so this is four
-// times the real thing and still a bound — the value is caller-controlled
-// and lands in the append-only trail as the read record's own selector, the
-// same reason AuditFilter.validate bounds Kinds and Operations (F2,
-// cycle-2 security review).
+// maxJobIDBytes bounds a caller-supplied Job ID on the read lane, which lands in the trail. A
+// Relay-issued Job ID is 32 hex characters plus its prefix.
 const maxJobIDBytes = 128
 
 func validateJobID(id string) error {
@@ -411,17 +262,9 @@ func validateJobID(id string) error {
 	return nil
 }
 
-// maxOnBehalfOfBytes bounds a caller-supplied asserted on-behalf-of on the
-// read lane, mirroring maxJobIDBytes above and audit's own
-// MaxAssertedFieldBytes (256) — a value that could never have been RECORDED
-// longer than that is not one worth accepting as a filter for.
-//
-// The recorded read record is already safe without this: filterSummary.String
-// control-strips and truncates to maxFilterSummaryBytes. The bound is here
-// because the value crosses the capability boundary INTACT on its way to the
-// store, and net/http's roughly 1 MB header limit is not a bound this layer
-// should be relying on. Bounded here means bounded for every surface, not
-// only for the one whose transport happens to bound it.
+// maxOnBehalfOfBytes bounds a caller-supplied asserted on-behalf-of on the read lane,
+// matching audit's MaxAssertedFieldBytes: no longer value could ever have been recorded. It
+// is bounded here because the value reaches the store intact, for every surface alike.
 const maxOnBehalfOfBytes = 256
 
 func validateOnBehalfOf(v string) error {
@@ -442,11 +285,7 @@ func (f JobFilter) summary() string {
 		field("state", jobStateLabel(*f.State))
 	}
 	field("requester", f.RequesterAccountID)
-	// The asserted lane is recorded too, so the trail can answer "who searched
-	// for whose work". No extra validation is needed for it: the value lands
-	// only in the read record's selector, and filterSummary.String already
-	// strips control characters and truncates to maxFilterSummaryBytes, which
-	// is the whole bound this field needs.
+	// Recorded so the trail can answer "who searched for whose work".
 	field("on_behalf_of", f.OnBehalfOf)
 	field("op", f.Operation)
 	if f.RiskClass != nil {

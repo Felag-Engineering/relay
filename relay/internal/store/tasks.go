@@ -67,15 +67,10 @@ func (t *sqliteTasks) MarkDispatched(ctx context.Context, taskID string, at time
 
 // Resolve transitions a Task from Dispatched to Resolved, recording r.
 // Returns jobs.ErrTaskNotFound if the Task does not exist, or
-// jobs.ErrInvalidTaskState if it is not currently Dispatched.
-//
-// Stdout/Stderr are persisted exactly as delivered, size-capped upstream by
-// the daemon per /proto. This is where Task output lives for the Task store;
-// the audit trail ALSO retains full per-Task output for a mutate-class Task
-// (full-output-always as ADR-0025 amends it, internal/audit,
-// internal/store/audit.go) — a deliberate
-// retention posture, not a desired-state spec, documented in
-// docs/operations/audit-output-retention.md.
+// jobs.ErrInvalidTaskState if it is not currently Dispatched. Stdout/Stderr
+// are stored as delivered, size-capped by the relay-daemon per /proto; the
+// audit trail also keeps mutate-class output (ADR-0025,
+// docs/operations/audit-output-retention.md).
 func (t *sqliteTasks) Resolve(ctx context.Context, taskID string, r jobs.Result) error {
 	return t.transition(ctx, taskID, jobs.TaskEventResolve, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `

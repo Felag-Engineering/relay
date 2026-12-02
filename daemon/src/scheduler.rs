@@ -1,33 +1,16 @@
 //! Per-Node concurrency scheduler: mutate Tasks strictly serial, read Tasks
-//! bounded-parallel (ADR-0004 concurrency amendment, ADR-0012, ADR-0013).
+//! bounded-parallel (ADR-0054, ADR-0012, ADR-0013).
 //!
-//! Two independent [`tokio::sync::Semaphore`]s gate the two risk lanes:
-//! - `mutate_gate`: permits = 1 — mutate Tasks are strictly serial per Node.
-//! - `read_gate`: permits = [`READ_CONCURRENCY`] — read Tasks run concurrently
-//!   up to the fixed bound.
+//! Two independent [`tokio::sync::Semaphore`]s gate the lanes: `mutate_gate` with
+//! one permit, `read_gate` with [`READ_CONCURRENCY`]; a read and a mutate Task may
+//! run at once. Risk class picks the lane; Policy applies identically after.
 //!
-//! Two separate semaphores give read+mutate concurrency: a read Task and a
-//! mutate Task may hold their respective gates simultaneously.
-//!
-//! # Queued-Task lifecycle
-//!
-//! [`Scheduler::acquire`] blocks until the caller's risk-class gate has an
-//! available permit, the Task's deadline expires, or an explicit cancel signal
-//! fires. Dropping the losing [`tokio::sync::Semaphore::acquire`] future is
-//! cancel-safe — tokio removes the caller from the semaphore queue without
-//! consuming a slot.
-//!
-//! # ADR references
-//!
-//! - ADR-0004: at-most-once. `acquire` is called INSIDE `DedupStore::run_once`'s
-//!   closure, so a Task whose deadline expires or is cancelled while queued still
-//!   gets its `task_id` recorded. Its id is deduplicated on re-send.
-//! - ADR-0012: risk class drives the concurrency lane, not Policy. Policy
-//!   applies identically after a slot is acquired.
-//! - ADR-0013: honest cancel/race. [`queued_cancel`] mirrors `recv_cancel` in
-//!   executor.rs — a dropped sender (deregister) maps to `pending()` and can
-//!   NEVER trigger a spurious cancel. Only `CancelRegistry::cancel` (an explicit
-//!   `send(())`) fires the cancel arm.
+//! [`Scheduler::acquire`] waits for a permit, the Task's deadline, or an explicit
+//! cancel; dropping the losing acquire is cancel-safe. It is called inside
+//! `DedupStore::run_once`'s closure, so a Task that expires or is cancelled while
+//! queued is still recorded and deduplicated on re-send (invariant 4).
+//! [`queued_cancel`] mirrors `recv_cancel` in `executor.rs`: only an explicit
+//! `send(())` cancels, never a dropped sender.
 
 use std::sync::Arc;
 
@@ -91,15 +74,10 @@ impl Scheduler {
 
     /// Classifies a [`TaskRequest`] into a risk [`Class`].
     ///
-    /// - `RawExec` → always [`Class::Mutate`] (arbitrary-command path, ADR-0001).
-    /// - `Operation` → the Node's effective vocabulary: [`operations::risk_class`]
-    ///   for a Native Operation, then the loaded [`TemplateSet`] for a Template
-    ///   Operation's authored `risk_class` (ADR-0012/0021 — a `mutate` template
-    ///   takes the serial lane exactly like a native one). A name in neither
-    ///   falls to [`Class::Mutate`] (strict lane; dispatch reports
-    ///   `unsupported` without executing, so the gate is held only momentarily).
-    /// - Missing action → [`Class::Mutate`] (protocol error; dispatch returns
-    ///   FAILURE without executing, releasing the gate immediately).
+    /// Raw Exec is always [`Class::Mutate`] (invariant 13). An `Operation` takes its
+    /// Native risk class, else its loaded Template's authored class (ADR-0021). An
+    /// unknown name or a missing action also takes [`Class::Mutate`]; dispatch then
+    /// refuses it without executing, so the gate is held only momentarily.
     pub fn classify(task: &TaskRequest, templates: &TemplateSet) -> Class {
         match &task.action {
             Some(task_request::Action::RawExec(_)) => Class::Mutate,
@@ -120,30 +98,10 @@ impl Scheduler {
 
     /// Acquires a concurrency slot for a Task.
     ///
-    /// Blocks until one of (in priority order):
-    ///
-    /// 1. **Cancel** (biased highest): an explicit `send(())` on the paired
-    ///    cancel sender → returns `Err(QueuedOutcome::Cancelled)`.
-    /// 2. **Deadline** (biased second): `deadline` expires while queued →
-    ///    returns `Err(QueuedOutcome::Timeout)`.
-    /// 3. **Slot available**: the risk-class gate has a free permit →
-    ///    returns `Ok(permit)`. The caller MUST hold the permit across execution
-    ///    (keeping the gate occupied while the Task runs).
-    ///
-    /// Biased ordering (cancel > timeout > permit) ensures that an explicit cancel
-    /// or an expired deadline wins over a just-freed permit; the Task NEVER begins
-    /// execution after either event.
-    ///
-    /// Dropping the losing `gate.acquire()` future is cancel-safe: tokio removes
-    /// the caller from the semaphore queue, freeing the slot for the next Task.
-    ///
-    /// # Cancel borrow semantics (ADR-0013)
-    ///
-    /// `cancel` is borrowed (not moved): if the permit arm wins, `cancel` is
-    /// still `Some(rx)` and can be forwarded to the executor for the in-flight
-    /// cancel path. A dropped sender (deregister) resolves to `Err` inside
-    /// [`queued_cancel`], which maps to `pending()` — only an explicit `send(())`
-    /// can trigger the cancel arm.
+    /// Biased cancel > deadline > permit, so a Task never starts after a cancel or
+    /// an expired deadline. The caller must hold the returned permit across
+    /// execution. `cancel` is only borrowed, so when the permit wins it can still be
+    /// forwarded to the executor (ADR-0013).
     pub async fn acquire<'a>(
         &'a self,
         class: Class,
@@ -161,15 +119,8 @@ impl Scheduler {
 
 /// Resolves only when an explicit `send(())` fires on the paired cancel sender.
 ///
-/// Mirrors `recv_cancel` in executor.rs (ADR-0013 honest-race contract):
-/// - `Some(rx)` + `Ok(())` → resolves immediately (explicit cancel signal).
-/// - `Some(rx)` + `Err(_)` → sender was dropped (deregister); maps to
-///   `pending()` — never resolves. A dropped sender MUST NOT trigger cancellation.
-/// - `None` → maps to `pending()` — uncancellable path.
-///
-/// **Borrow-only** (`&mut Option<Receiver<()>>`): if another `select!` arm wins,
-/// the future is dropped and the borrow is released. The receiver remains
-/// `Some(rx)` and is forwarded to the executor for the in-flight cancel path.
+/// Mirrors `recv_cancel` in `executor.rs` (ADR-0013): a dropped sender or no
+/// handle never resolves. Borrow-only, so the receiver survives a lost race.
 async fn queued_cancel(cancel: &mut Option<oneshot::Receiver<()>>) {
     match cancel.as_mut() {
         Some(rx) => match (&mut *rx).await {

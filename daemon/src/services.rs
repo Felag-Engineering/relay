@@ -10,23 +10,11 @@ use crate::templates::TemplateSet;
 /// The objects every Task on this Node shares: the live Policy, the loaded
 /// Template Operations, the dedup store and the concurrency scheduler.
 ///
-/// Constructed exactly **once per process**, in `main`, before the first
-/// connect, and shared (as `Arc<Services>`) across every reconnect and every
-/// spawned per-Task future for the process's whole lifetime. Nothing here is
-/// ever rebuilt on a reconnect:
-///
-/// - `dedup` surviving a reconnect is what makes Task execution at-most-once
-///   across a Relay redelivery (ADR-0004, invariant 4) — a per-connection
-///   store would forget every task_id the previous stream had seen.
-/// - `scheduler` surviving a reconnect keeps the mutate lane strictly serial
-///   across connections: a Task still running from a dropped stream holds its
-///   permit against one from the new stream (ADR-0012).
-/// - `policy` and `templates` are locally rooted and never settable over the
-///   wire (ADR-0002, ADR-0021), so the fingerprints reported in `Hello` are
-///   stable across a reconnect.
-///
-/// This is plumbing only: it owns the four objects and decides nothing. The
-/// dedup → schedule → Policy → execute ordering lives in `dispatch`.
+/// Constructed once per process, in `main`, and never rebuilt on a reconnect:
+/// `dedup` carries at-most-once across a redelivery (invariant 4), `scheduler`
+/// keeps the mutate lane serial across connections, and `policy` and `templates`
+/// are locally rooted (invariant 2), so their `Hello` fingerprints are stable.
+/// Plumbing only: the dedup → schedule → Policy → execute ordering is `dispatch`'s.
 pub struct Services {
     /// The live Policy (ADR-0002/0011).
     pub policy: Policy,

@@ -66,14 +66,10 @@ func advertisedNodePlaneAddress(cfg Config) (string, error) {
 }
 
 // issueServerCertificate resolves the node-plane address a join string will
-// carry and issues the Relay's one TLS server certificate naming it, which
-// both listeners present (ADR-0031 §1). It returns the advertised address
-// beside the certificate because the enrollment minter must receive the same
-// one (RC-46).
-//
-// Failing to list the host's addresses is a warning, not a refusal: they are a
-// convenience on top of the configured names, and a detector must not become
-// an outage.
+// carry and issues the one TLS server certificate both listeners present
+// (ADR-0031 §1), returning the address too because the enrollment minter
+// must receive the same one (RC-46). Failing to list the host's addresses is
+// a warning: they are a convenience on top of the configured names.
 func issueServerCertificate(cfg Config, relayCA *ca.CA, appMetrics *metrics.Metrics) (cert *ca.ServerCertificate, advertisedAddress string, err error) {
 	advertisedAddress, err = advertisedNodePlaneAddress(cfg)
 	if err != nil {

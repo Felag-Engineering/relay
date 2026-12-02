@@ -73,23 +73,13 @@ func assetURL(name string) string {
 
 const immutableCache = "public, max-age=31536000, immutable"
 
-// assetHandler serves the Console's own static assets. It exists because the
-// content security policy admits styles, scripts and fonts only from this
-// origin and nothing inline, so none of them can live in the layout.
-//
-// Files under the current hash are immutable, and so are the canonicalising
-// redirects FileServer issues there, which are fixed per hash. Directory
-// listings (a trailing slash) are not: a listing is not content-addressed
-// bytes. Any other path, the unhashed one included, is no-store, and a stale
-// hash finds no file and is a 404 rather than current bytes under an old name.
-//
-// StripPrefix is load-bearing rather than tidy: the FileServer is rooted at
-// the embedded "assets/" directory, so it must see "/console.css", not the
-// request path; otherwise it 404s and every Console page renders unstyled.
-//
-// TestConsole_StylesheetIsActuallyServed is the regression guard, and it
-// asserts the BODY rather than the status, because a 404 page is also a 200-
-// shaped thing to a careless assertion.
+// assetHandler serves the Console's own static assets: the content security
+// policy admits styles, scripts and fonts only from this origin. Files and
+// FileServer's redirects under the current hash are immutable; directory
+// listings and every other path, the unhashed one included, are no-store, and
+// a stale hash is a 404 rather than current bytes under an old name.
+// StripPrefix matters: the FileServer is rooted at "assets/", so without it
+// every page renders unstyled (TestConsole_StylesheetIsActuallyServed).
 func assetHandler(Deps) http.HandlerFunc {
 	sub, err := fs.Sub(assetsFS, "assets")
 	if err != nil {

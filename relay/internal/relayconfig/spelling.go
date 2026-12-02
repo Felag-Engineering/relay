@@ -120,11 +120,8 @@ func renderSegment(written, name string) string {
 // array tables (AP-89, RC-53): an inline array, any other value written at
 // approval.rules, a dotted rules.<field> outside a rule section, and the
 // single-bracket [approval.rules] table. One form keeps one line-index element
-// per rule, and it keeps a refused field nameable as approval.rules.<field>,
-// which the decoder cannot do for a field inside an inline array.
-//
-// If the parser stops on a syntax error it returns what it found so far, and
-// decode reports the syntax error.
+// per rule and a refused field nameable as approval.rules.<field>. On a syntax
+// error it returns what it found so far, and decode reports the error.
 func preDecode(data []byte) []*Error {
 	var (
 		errs           []*Error

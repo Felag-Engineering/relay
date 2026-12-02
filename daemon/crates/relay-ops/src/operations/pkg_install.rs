@@ -7,17 +7,9 @@
 //! which command runs (ADR-0001). An unsupported distro (no apt-get/dnf/yum
 //! found) yields a structured `OUTCOME_FAILURE`, never a panic.
 //!
-//! `install_argv` is the pure primary test seam: tests call it directly to
-//! assert the exact argv without spawning a package manager. The async
-//! `pkg_install_with_manager` accepts an injectable `run` closure and an
-//! injectable `mgr: Option<PackageManager>` so the apt/dnf/yum/unsupported
-//! paths are all testable without touching a real package manager.
-//!
-//! KNOWN LIMITATION: only `-y` (non-interactive) is passed; `DEBIAN_FRONTEND=
-//! noninteractive` is deferred — `ExecRequest` has no env field (out of scope
-//! for this issue). KNOWN LIMITATION: the dnf/yum `name-version` pkgspec is a
-//! simplification of full NEVRA syntax — harmless, since it is never exec'd in
-//! CI (all executor-touching tests inject a fake runner).
+//! Known limitations: only `-y` is passed (`ExecRequest` has no env field for
+//! `DEBIAN_FRONTEND=noninteractive`), and the dnf/yum `name-version` pkgspec is a
+//! simplification of full NEVRA syntax.
 
 use std::path::Path;
 use std::time::Duration;
@@ -48,25 +40,14 @@ impl PackageManager {
     }
 }
 
-/// Validates that `name` is a safe package name.
+/// Validates that `name` is a safe package name: non-empty, `[A-Za-z0-9+._-]`,
+/// starting and ending alphanumeric. A leading `-` is
+/// option injection; a trailing `-` or `+` is an apt action modifier
+/// (`apt-get install foo-` removes `foo`), which would let the argument change what
+/// runs (invariant 1). `=` is excluded so a name cannot smuggle a `name=version`.
 ///
-/// 1. Rejects empty strings.
-/// 2. Requires the name to *start and end* with an alphanumeric character.
-///    A leading `-` (e.g. `--reinstall`) is an option to the package manager
-///    itself, not a package name — argv does not prevent option injection.
-///    A trailing `-` or `+` is a per-package action modifier to apt
-///    (`apt-get install foo-` REMOVES `foo`; `foo+` marks it for install) —
-///    an interior-only charset would let an argument change which action
-///    runs, violating ADR-0001 invariant 1. Debian/RPM package names never
-///    legitimately start or end with `-`, `+`, `.`, or `_` anyway.
-/// 3. Rejects any interior character outside `[A-Za-z0-9+._-]`. Notably
-///    excludes `=` so a name can never smuggle an apt `name=version`
-///    pkgspec separator.
-///
-/// `pub`: called by `operations::schema`'s exhaustive byte-space proof test
-/// and by the bin's dispatch tests; the proof test binds the schema's
-/// independently-declared charset to this real validator (ADR-0015) without
-/// rewriting it.
+/// `pub` so `operations::schema`'s byte-space proof binds the schema's charset to
+/// this validator (ADR-0015).
 pub fn validate_pkg_name(name: &str) -> Result<(), super::OperationError> {
     let invalid = || Err(super::OperationError::InvalidPackageName(name.to_string()));
 
@@ -92,19 +73,10 @@ pub fn validate_pkg_name(name: &str) -> Result<(), super::OperationError> {
 
 /// Validates that `version` is a safe package version.
 ///
-/// Interior characters allow a charset wide enough for real version strings
-/// (epoch, tilde pre-release suffixes): `[A-Za-z0-9+._:~-]`. But the *first
-/// and last* characters must be alphanumeric (`[A-Za-z0-9]`) — apt strips a
-/// trailing `+`/`-` modifier off the whole `name=version` token before
-/// splitting on `=`, so a version like `1.0-` turns `nginx=1.0-` into a
-/// REMOVE of `nginx`, and a leading `-` risks option injection. This is the
-/// same install→remove flip [`validate_pkg_name`] closes on the name side,
-/// now closed on the version side.
-///
-/// `pub`: called by `operations::schema`'s exhaustive byte-space proof test
-/// and by the bin's dispatch tests; the proof test binds the schema's
-/// independently-declared charset to this real validator (ADR-0015) without
-/// rewriting it.
+/// `[A-Za-z0-9+._:~-]` (epochs, tilde pre-releases), starting and ending
+/// alphanumeric: apt strips a trailing `+`/`-` off the whole `name=version` token,
+/// so `nginx=1.0-` would remove `nginx` — the flip [`validate_pkg_name`] closes on
+/// the name side. `pub` for the same schema proof (ADR-0015).
 pub fn validate_pkg_version(version: &str) -> Result<(), super::OperationError> {
     let invalid = || {
         Err(super::OperationError::InvalidPackageVersion(
@@ -135,9 +107,8 @@ pub fn validate_pkg_version(version: &str) -> Result<(), super::OperationError> 
 /// Validates `name` (and `version`, if present) and returns the exact argv for
 /// `<mgr> install -y <pkgspec>`.
 ///
-/// This is the **primary test seam** — tested directly and never executes.
-/// Validation always runs BEFORE the pkgspec is built (ADR-0001 invariant 1):
-/// an invalid name or version returns `Err` with no argv constructed.
+/// Pure and never executes. Validation runs before the pkgspec is built
+/// (invariant 1): an invalid name or version returns `Err` with no argv.
 ///
 /// pkgspec shape: Apt uses `name` or `name=version`; Dnf/Yum use `name` or
 /// `name-version` (a simplification of full NEVRA — see module docs).
@@ -191,18 +162,10 @@ pub struct Package<'a> {
 }
 
 /// Validates `package` against `mgr`, builds the argv, and delegates
-/// execution to `run`. Injectable core: `mgr` and `run` are both parameters,
-/// so apt, dnf, yum, and the unsupported-distro path are all unit-testable
-/// without touching a real package manager.
+/// execution to `run`; `mgr` and `run` are injectable for tests.
 ///
-/// `mgr: None` (no supported package manager detected) short-circuits to
-/// `OUTCOME_FAILURE(UnsupportedPackageManager)` — `run` is **never called**,
-/// no process spawned, no panic.
-///
-/// `cancel` is threaded into the [`ExecRequest`] so the executor can kill the
-/// process group on an in-flight cancel signal (ADR-0013). If `mgr` is `None`
-/// or the name/version fails validation, `cancel` is dropped (no process
-/// spawned) and `run` is **never called**.
+/// `mgr: None` or a failed validation returns `OUTCOME_FAILURE` without calling
+/// `run`. `cancel` is threaded into the [`ExecRequest`] (ADR-0013).
 pub async fn pkg_install_with_manager<F, Fut>(
     task_id: String,
     mgr: Option<PackageManager>,

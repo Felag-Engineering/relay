@@ -73,25 +73,14 @@ func WithPasswordChanges(r PasswordChangeRecorder) ServiceOption {
 	return func(s *Service) { s.passwordChanges = r }
 }
 
-// ChangePassword changes the session's OWN Account's password and returns the
-// session's rotated identifier. The caller MUST reissue the cookie from it.
-//
-// It lives here beside Login and StepUp, not in the capability layer, because
-// it is a credential act on the session's own Account, proven by this lane's
-// step-up: no target Account is taken from the request, so the Console decides
-// nothing (ADR-0045 decisions 6 and 7, invariant 10). The capability layer
-// holds the admin issuance acts.
-//
-// The proof of the current password is a step-up: throttled on the same
-// (source, name) as sign-in, recorded as step_up, step_up_failed or
-// step_up_throttled, and verified on every request. The recent-authentication
-// window is never consulted (decision 7). Bounds, confirmation and "unchanged"
-// are refused before any credential is compared and record nothing.
-//
-// A successful change ends the Account's other sessions and rotates this one
-// (decision 9). The recorded count is taken before the write; a session that
-// signs in between is still ended, so the count can under-report by such a
-// session.
+// ChangePassword changes the session's own Account's password and returns the session's rotated
+// identifier; the caller must reissue the cookie from it. It lives beside Login and StepUp, not in
+// the capability layer, because it is a credential act on the session's own Account and takes no
+// target from the request (ADR-0045 decisions 6 and 7, invariant 10). The current password is
+// proven by a step-up, throttled and recorded like one, never by the recent-authentication window.
+// Bounds, confirmation and "unchanged" are refused before any compare and record nothing. Success
+// ends the Account's other sessions and rotates this one (decision 9); the recorded count is taken
+// before the write, so it can miss a session that signs in between.
 func (s *Service) ChangePassword(ctx context.Context, id SessionID, c PasswordChange) (SessionID, error) {
 	if s.passwordChanges == nil {
 		return SessionID{}, ErrPasswordChangeUnavailable

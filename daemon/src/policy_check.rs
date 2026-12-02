@@ -1,39 +1,21 @@
 //! `relay-daemon policy check <file>` — offline Policy lint + `--would-allow`
 //! for IaC pipelines.
 //!
-//! Reads the Policy file directly with `std::fs::read_to_string` — **not**
-//! `policy::load_policy` — because this subcommand runs pre-deployment on a
-//! non-root IaC checkout, where `load_policy`'s owner/group-write fail-closed
-//! gate (a runtime-load concern, ADR-0002) would spuriously reject an
-//! otherwise-valid file. This does not weaken runtime Policy: the daemon
-//! still applies the full permission gate when it loads the Policy on the
-//! Node.
+//! Reads the Policy file directly, not through `policy::load_policy`: it runs on a
+//! non-root IaC checkout where the runtime owner/mode gate would spuriously refuse
+//! a valid file. Runtime Policy is not weakened; the daemon applies the gate on load.
 //!
-//! With `--policy-dir <dir>` it reads every file in `<dir>` as a Policy
-//! fragment, the same way, and lints and compiles them with `<file>` through
-//! `policy::lint_composed` and `policy::compose` — the functions the daemon's
-//! own composition uses (DI-36, DI-46) — so the verdict and the printed
-//! fingerprint are the ones the Node will have. A symlinked directory, and a
-//! symlink or a non-regular entry, are errors here because the daemon refuses
-//! to start on one; the directory's and a fragment's mode and owner are not
-//! checked, for the reason the Policy file's are not. A missing `<file>`
-//! beside a fragment composes the fragments alone, through
-//! `policy::lint_fragments` and `policy::compose_fragments`, as the daemon
-//! does (DI-20).
+//! `--policy-dir <dir>` lints and composes each fragment with `<file>` through the
+//! daemon's own composition functions (DI-36, DI-46, DI-20), so the verdict and
+//! fingerprint are the Node's. A symlink or non-regular entry is an error, as it
+//! stops the daemon; modes and owners are not checked, as above.
 //!
-//! `--would-allow` is answered by building a [`crate::gen::PolicyQuery`] and
-//! calling the exact same [`crate::dispatch::evaluate_policy_query`] entry
-//! point the live wire path uses — ADR-0011: no second evaluator. Reusing
-//! that function (rather than calling `Policy::decide` directly) also reuses
-//! its `operation_inputs` arg-key mapping and `deciding_rule` formatting, so a
-//! `--would-allow` verdict can never diverge from what a real Task dispatch
-//! would decide. `policy explain` makes the same `decide_query` call and prints
-//! the pass and rule behind the verdict.
+//! `--would-allow` builds a [`crate::gen::PolicyQuery`] and calls the same
+//! [`crate::dispatch::evaluate_policy_query`] the wire path uses, so its verdict
+//! never diverges from a real dispatch (invariant 12, ADR-0011).
 //!
-//! This module runs **before** `tracing_subscriber::fmt().init()` in `main`
-//! (it is fully offline and needs no network/identity setup) — it must print
-//! directly to stdout/stderr and must **never** call `tracing::*`; those
-//! calls are silently dropped before the subscriber is installed.
+//! Runs before the tracing subscriber is installed: it prints to stdout/stderr
+//! and must never call `tracing::*`, which would be silently dropped.
 
 use std::collections::HashMap;
 
@@ -287,7 +269,7 @@ pub fn run(argv: &[String]) -> i32 {
     }
 
     // Self-reference lint: does this Policy's reach include the
-    // daemon's own trust root? Answered by probing the LIVE engine, never by a
+    // daemon's own trust root? Answered by probing the live engine, never by a
     // second matcher (ADR-0011) — so it can only run once the file compiles.
     let compiled = match (&report.parse_error, &contents) {
         (Some(_), _) => None,
@@ -358,13 +340,9 @@ pub fn run(argv: &[String]) -> i32 {
 
 /// Runs `policy explain` and returns the process exit code.
 ///
-/// `argv` is what follows `policy explain` on the command line:
-/// `<file> [--templates <dir>] <spec>`. Prints which pass and rule decided the
-/// hypothetical — the same `decide` call `--would-allow` makes
-/// ([`decide_query`]), so the two can never disagree. Prints plain text to
-/// stdout (never `tracing`, which is not yet initialised here); a rule's line
-/// is where the loader knew it, and no argument value is ever printed except in
-/// the Deny reason, which Policy already bounds.
+/// `argv` is `<file> [--templates <dir>] <spec>`. Prints which pass and rule
+/// decided the hypothetical, through the same [`decide_query`] as `--would-allow`.
+/// No argument value is printed except in the Deny reason, which Policy bounds.
 ///
 /// Exit codes: 0 allow, 2 deny or unsupported, 1 invalid.
 pub fn run_explain(argv: &[String]) -> i32 {
@@ -507,13 +485,10 @@ fn parse_explain_args(args: &[String]) -> Result<(String, Option<String>, WouldA
 
 /// Loads the Template Operations a hypothetical resolves names against.
 ///
-/// The same per-Node vocabulary the live engine uses (ADR-0011): Native
-/// Operations plus the Template Operations of the root the caller named — or,
-/// absent `--templates`, whatever is installed on THIS machine. Loaded silently
-/// (this subcommand runs before tracing is initialized and its output is a
-/// machine-readable contract) and fail-closed, so a broken or absent root simply
-/// yields no template vocabulary and a template name then answers
-/// `unsupported`, exactly as a dispatch here would.
+/// The same per-Node vocabulary the live engine uses (ADR-0011), from the
+/// `--templates` root or else this machine's. Loaded silently and fail-closed: a
+/// broken or absent root yields no templates, so a template name answers
+/// `unsupported`, as a dispatch here would.
 fn load_vocabulary_templates(dir: Option<&str>) -> templates::TemplateSet {
     let template_dir = dir
         .map(std::path::PathBuf::from)
@@ -549,13 +524,10 @@ fn policy_file_is_missing(file: &str) -> bool {
 
 /// Reads every entry of the Policy directory at `dir` as a Policy fragment.
 ///
-/// The offline counterpart of the daemon's loader: the directory itself must
-/// be a real directory, checked without following a symlink, and every entry
-/// is a fragment (no suffix filter); an entry the daemon refuses to start on,
-/// a symlink or a non-regular file, is an error. Mode and owner are not checked,
-/// of the directory or of a fragment (the module doc says why). Every problem
-/// with an entry is collected, so a pipeline sees them all at once. The order
-/// of the result is unspecified: composition sorts.
+/// The offline counterpart of the daemon's loader: the directory must be a real
+/// directory (not followed through a symlink) and every entry is a fragment; a
+/// symlink or non-regular entry is an error. Mode and owner are not checked (see
+/// the module doc). All problems are collected; the result order is unspecified.
 fn read_fragment_dir(dir: &str) -> Result<Vec<policy::Fragment>, Vec<String>> {
     // `read_dir` follows a symlink, and the daemon refuses to start on a
     // symlinked Policy directory: check the directory's own type first, with
@@ -2020,7 +1992,7 @@ args = [[\"nginx\"]]
 }
 
 // ---------------------------------------------------------------------------
-// `policy explain` (#898): which pass and rule decided, through the same
+// `policy explain`: which pass and rule decided, through the same
 // `decide_query` call `--would-allow` makes.
 // ---------------------------------------------------------------------------
 

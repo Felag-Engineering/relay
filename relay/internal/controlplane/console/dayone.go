@@ -1,72 +1,13 @@
 package console
 
-// dayone.go is the Console with zero Nodes (spec 10).
-//
-// # Why an empty registry is a screen and not an empty table
-//
-// The fleet view's job is to compress thousands of Nodes into the few that
-// matter. Handed none, that machinery produces column headings over nothing,
-// which reads as "this works, and you have no machines" — a confident statement
-// about a fleet, made at the exact moment the operator has not started yet and
-// has no way to tell a working Relay from a broken one.
-//
-// So day one answers a different question: what do I do next, and is anything
-// trying to join? It is the only screen in the Console whose job is to be
-// replaced, and it succeeds by disappearing the moment a daemon enrolls.
-//
-// # What it deliberately does not do
-//
-// It does not mint an Enrollment Token. Minting is `admin` + audited and lives
-// on Add Nodes (spec 09, v0.7.0); a one-click token on the empty state
-// would put the fleet's join credential behind the least deliberate click in
-// the product. Day one points at the door — it is not a second door.
-//
-// It does not embed the quickstart, and it does not render a checklist of steps
-// the Console cannot verify — spec 10's "what this screen is not", in both
-// cases.
-//
-// # The live watch, and what it cannot see
-//
-// The watch is the reason this screen is worth leaving open while a playbook
-// runs, and rejected attempts are the half of it that actually debugs a stuck
-// install. It renders the retained history first (EventReader.Recent) and then
-// resumes the stream from the newest event it rendered, so nothing appears
-// twice and nothing falls between the page and the connection.
-//
-// It states the window it actually has — whatever the seam reports through
-// EventReader.RetentionWindow — because a screen claiming a wider view than its
-// buffer is the precise failure spec 10's failure-feedback section forbids.
-//
-// And it says out loud what the Relay cannot attribute at all: a daemon whose
-// configured trust root does not match this Relay aborts the TLS handshake
-// before it sends anything (the daemon verifies the chain against the CA bundle
-// it was installed with — daemon/src/tunnel.rs), so it is not a rejection this
-// screen can show. Surfacing those needs a listener hook. Until then the
-// fingerprint below is how an operator checks they handed out the right trust
-// root, and the screen must not imply it is watching for a failure it cannot
-// see.
-//
-// # The fingerprints, and what is NOT here
-//
-// The CA fingerprint is rendered first, as the value to check: it identifies
-// the trust root every Node's certificate chains to, and it survives the server
-// leaf's daily re-issue. ADR-0031 decision 3 makes it the number a daemon will
-// PIN, through the join string a mint reveals. This screen does not draw that
-// string, so it says what the value is for without claiming a mechanism it
-// does not show.
-//
-// The server leaf, the one both listeners present, is rendered beside it,
-// labelled honestly as re-issued about daily and explicitly not a thing to pin
-// — presenting a leaf as a comparison ritual is what ADR-0031 rejects, because
-// a browser exception pinned to it breaks at every rotation.
-//
-// There is NO reachable address on this screen. Contents item 4 of spec 10 asks
-// for one; acceptance criterion 5 forbids exposing "any Relay configuration
-// value", and a listen address is exactly that (invariant 11) — operator-set at
-// startup and unreachable from any API, which is a property seams.go states and
-// this screen must not be the first thing to weaken. The address a Node dials
-// is delivered by whatever installs the daemon (RELAY_ADDRESS, daemon/src/config.rs),
-// and ADR-0031's join string carries it.
+// dayone.go is the Console with zero Nodes (10-day-one.md): what to do next,
+// and is anything trying to join. It succeeds by disappearing once a daemon
+// enrolls. It mints no Enrollment Token (that is Add Nodes, admin and
+// audited) and renders no address: a listen address is Relay configuration
+// (invariant 11). The watch renders retained history, then resumes the stream
+// from the newest rendered event, and states the window it holds. A daemon
+// whose trust root does not match aborts TLS before it sends anything
+// (relay-transport's tunnel.rs), so the CA fingerprint is the check (ADR-0031).
 
 import (
 	"net/http"
@@ -83,10 +24,8 @@ const dayOneAttempts = 20
 
 // renderDayOne writes the zero-Node screen into an already-built Page.
 //
-// It takes the Page rather than building one so the shell, the navigation and
-// any control-plane banner are identical to every other screen: a Relay that is
-// frozen on day one must say so, and an operator whose first screen has a
-// different frame learns a different product than the one they will use.
+// It takes the Page so the shell, navigation and any control-plane banner
+// match every other screen: a Relay frozen on day one must say so.
 func renderDayOne(w http.ResponseWriter, p Page, d Deps) {
 	p.Title = "Day one"
 
@@ -107,7 +46,7 @@ func renderDayOne(w http.ResponseWriter, p Page, d Deps) {
 		v.RetentionMinutes = int(d.Events.RetentionWindow() / time.Minute)
 		v.Attempts, v.LastEventID = dayOneWatch(d.Events)
 		// A screen with no live seam must not load a script that would sit
-		// there failing to connect. stream.js FIRST: it defines
+		// there failing to connect. stream.js first: it defines
 		// window.RelayLive, which dayone.js reads at load time.
 		p.Scripts = []string{assetURL("stream.js"), assetURL("dayone.js")}
 	}
@@ -118,9 +57,8 @@ func renderDayOne(w http.ResponseWriter, p Page, d Deps) {
 // dayOneWatch reads the retained enrollment history, newest first, and returns
 // the ID the client must resume from.
 //
-// The ID is the NEWEST rendered event's, so the stream picks up exactly where
-// the server render stopped: no attempt is shown twice, and none is lost in the
-// window between rendering the page and the browser connecting.
+// The ID is the newest rendered event's, so the stream picks up exactly where
+// the server render stopped: no attempt shown twice, none lost in between.
 func dayOneWatch(r EventReader) ([]dayOneAttempt, string) {
 	recent := r.Recent([]events.Kind{events.KindEnrollment}, dayOneAttempts)
 	if len(recent) == 0 {
@@ -141,10 +79,9 @@ func dayOneWatch(r EventReader) ([]dayOneAttempt, string) {
 			At:       utcStamp(ev.At),
 		}
 		// Only a rejection carries a reason. See sseEnrollment.Reason: the
-		// seam delivers every ACCEPTED attempt with events.ReasonInternal,
-		// so rendering it here would label the first successful enrollment
-		// on a new fleet "internal error" — in the bootstrap rows exactly as
-		// it would on the stream.
+		// seam delivers every accepted attempt with events.ReasonInternal,
+		// so rendering it would label a first successful enrollment
+		// "internal error".
 		if !a.Accepted {
 			a.Reason = enrollmentReasonText(ev.Enrollment.Reason)
 		}

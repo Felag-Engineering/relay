@@ -16,17 +16,12 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/transport"
 )
 
-// dispatch_wiring.go is the v0.0.5 dispatch transport's composition-root
-// wiring: it is production-ready code, built by every build (no build tag).
-// newServer (main.go) calls newDispatchStack and sets tunnel.sink whenever
-// Config.ControlEnabled — the production execution flip — over the
-// real mTLS Tunnel, paired with the real staged Authorizer
-// (internal/authz.NewStaged, ADR-0010) capability.NewExecution's fail-open guard
-// requires alongside a real dispatcher (pipeline.go). The dev harness
-// (devharness.go, installDevHarness) uses this SAME assembly — the only
-// difference is its own allow-all devHarnessAuthorizer, never
-// authz.NewRoleGate — see TestTunnelSink_GatedByControlEnabled for the
-// disabled-vs-enabled assertion this file's callers must keep true.
+// The dispatch transport's composition-root wiring, in every build. newServer
+// calls newDispatchStack and sets tunnel.sink when Config.ControlEnabled, over
+// the real mTLS Tunnel and with a real Authorizer, which
+// capability.NewExecution's fail-open guard requires beside a real dispatcher.
+// The dev harness uses the same assembly with its own allow-all authorizer.
+// TestTunnelSink_GatedByControlEnabled pins the enabled/disabled split.
 
 var _ dispatch.ViolationRecorder = violationRecorder{}
 var _ dispatch.SettlementRecorder = (*auditsink.Sink)(nil)
@@ -34,31 +29,14 @@ var _ dispatch.SettlementRecorder = (*auditsink.Sink)(nil)
 var _ transport.RevokedDialObserver = (*auditsink.RevokedDialRecorder)(nil)
 var _ connectionObserver = (*auditsink.ConnectionRecorder)(nil)
 
-// violationRecorder composes the one place a protocol violation's records
-// are written: the durable audit row, the aggregate by-rule counter, and the
-// counter that says the row is missing. It lives here rather than on
-// *auditsink.Sink so the audit adapter gains no dependency on the transport
-// package, and rather than on *metrics.Metrics for the symmetric reason.
-//
-// The by-rule counter is incremented BEFORE the write and unconditionally
-// because it cannot fail and must not be skipped when the store cannot be
-// written, which is exactly the moment an operator most needs the burst to
-// be visible; the unrecorded counter is what makes the fail-open residual
-// (internal/dispatch's recordViolation, and audit.KindProtocolViolation's
-// doc) an alertable series rather than a log line.
-//
-// audit is REQUIRED: nil is a programming error, not a supported mode.
-// RecordProtocolViolation does not nil-check it (unlike metrics, which is
-// genuinely optional) because a nil *auditsink.Sink here would mean this
-// composer was built wrong, and silently dropping the row it exists to
-// write is worse than the panic s.append gives on the dispatching
-// goroutine. unsolicited is required for the same reason.
-//
-// An unsolicited TaskResult (NC-41) is counted on every event, before the
-// limiter and unconditionally, while its audit row is limited per Node by
-// unsolicited. A failed write is not counted as unrecorded: the limiter
-// carries its count into the next row, so nothing is lost while the process
-// lives.
+// violationRecorder writes a protocol violation's records: the audit row,
+// the by-rule counter, and the counter that says the row is missing. The
+// by-rule counter is incremented before the write, unconditionally, so a burst
+// is visible even when the store is not writable; the unrecorded counter makes
+// the fail-open residual (audit.KindProtocolViolation) alertable. audit and
+// unsolicited are required: nil is a construction bug, and a panic beats
+// silently dropping the row. An unsolicited TaskResult (NC-41) is counted on
+// every event; its row is limited per Node, which carries the count forward.
 type violationRecorder struct {
 	audit       *auditsink.Sink
 	metrics     *metrics.Metrics
@@ -100,11 +78,9 @@ func (v violationRecorder) RecordProtocolViolation(ctx context.Context, ev jobs.
 	return nil
 }
 
-// routerSink adapts *dispatch.Router to the unexported taskSink interface
-// (tunnel.go): tunnelServer can only be handed a taskSink, and a type
-// declared inside internal/dispatch cannot implement an unexported
-// interface's methods (register/deliver/deliverVerdict) from outside package
-// main. routerSink is a thin forwarding shim, nothing more.
+// routerSink adapts *dispatch.Router to the unexported taskSink interface,
+// which a type in internal/dispatch cannot implement from outside package
+// main. A thin forwarding shim.
 type routerSink struct {
 	r *dispatch.Router
 }
@@ -149,21 +125,14 @@ func settleHaltedJobs(reconciler *dispatch.Reconciler, halted jobs.HaltedJobRepo
 	return nil
 }
 
-// newDispatchStack builds the Router + Reconciler + taskSink triple: a Node
-// (re)connecting fires the Reconciler's re-send-for-result (ADR-0004) via
-// Router's onConnect hook, and a Node going offline resolves the Tasks in
-// flight to it via Router's offline hook.
-//
-// violations is passed straight through to NewRouter, which requires it
-// positionally; see that doc comment for why nil is a supported mode. opts
-// configure the Reconciler, whose re-sends are bounded by
+// newDispatchStack builds the Router, Reconciler and taskSink: a Node
+// (re)connecting fires the Reconciler's re-send-for-result (ADR-0004), and a
+// Node going offline resolves its Tasks in flight. violations goes straight to
+// NewRouter. opts configure the Reconciler, whose re-sends are bounded by
 // dispatch.ResendForResultLimit (EX-71).
 func newDispatchStack(tasks jobs.TaskRepository, violations dispatch.ViolationRecorder, logger *slog.Logger, opts ...dispatch.ReconcilerOption) (*dispatch.Router, *dispatch.Reconciler, taskSink) {
-	// reconciler is filled in after router exists (it needs router as its
-	// Conduit); the onConnect closure captures the *dispatch.Reconciler
-	// variable itself, not a snapshot, so it always sees the fully-built
-	// value by the time a Node actually connects (Register only invokes
-	// onConnect after Router itself has been constructed and returned).
+	// The onConnect closure captures the reconciler variable, not a snapshot, so
+	// it sees the built value by the time a Node connects.
 	var reconciler *dispatch.Reconciler
 	router := dispatch.NewRouter(func(nodeID string) {
 		if err := reconciler.ReconcileNode(context.Background(), nodeID); err != nil {

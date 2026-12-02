@@ -22,17 +22,10 @@ type revokeNodeRequest struct {
 // handleRevokeNode implements POST /api/v1/nodes/{node_id}/revoke: revoke the
 // Node, tearing down its live Tunnel (ADR-0006), and return 204. Idempotent:
 // revoking an already-revoked or unknown node_id still returns 204.
-//
-// **Requires `admin`**: revocation is the middle rung of ADR-0020's incident
-// ladder (quarantine < revoke < Freeze) and is not reversible short of
-// re-enrolling the Node. The floor is asked before the body is read, so a
-// refused caller gets 403 whatever it sent; the entry point asks again. Step-up
-// re-authentication, which ADR-0020 also asks for on this rung, is NOT
-// implemented: there is no step-up mechanism on the Control API yet.
-//
-// **A non-empty `reason` is REQUIRED**: a request without one gets 400, before
-// any act. The rule, the record-before-act ordering and the records are
-// capability.Revocations'.
+// Requires `admin` (ADR-0020's incident ladder), asked before the body is read
+// and again by the entry point. ADR-0020's step-up re-authentication is not
+// implemented on the Control API. A non-empty `reason` is required (400); the
+// record-before-act ordering and the records are capability.Revocations'.
 func handleRevokeNode(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -170,16 +163,10 @@ type nodeFirstConnect struct {
 	At            string `json:"at,omitempty"`
 }
 
-// handleGetNode implements GET /api/v1/nodes/{node_id}. The empty-nodeID 400
-// guard stays HERE, before the lane call: QRY-22's Control API sentence
-// (an empty id is refused with nothing recorded) is not retired by QRY-27 —
-// only the MCP sentence is.
-//
-// An OVERSIZED node id (over 256 bytes) is refused FIRST by the lane's own
-// bound (validateNodeID), as ErrInvalidFilter, and returns 400 "invalid node
-// id" with nothing recorded. This makes neither QRY-21 (scoped to a
-// well-formed id) nor QRY-22 (about an empty id, still guarded above)
-// untrue; it is documented in docs/api/openapi.yaml.
+// handleGetNode implements GET /api/v1/nodes/{node_id}. The empty-id 400 is
+// refused here, before the lane, with nothing recorded (QRY-22); an id over 256
+// bytes is refused by the lane's own bound as ErrInvalidFilter, also with
+// nothing recorded (docs/api/openapi.yaml).
 func handleGetNode(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -204,12 +191,8 @@ func handleGetNode(d Deps) http.HandlerFunc {
 				writeProblem(w, http.StatusNotFound, "no such node",
 					"no Node with that id is in this Relay's registry")
 			case errors.Is(err, capability.ErrInvalidFilter):
-				// The lane's own text carries a "capability: invalid query
-				// filter: " prefix (readlane_registry.go's ErrInvalidFilter) —
-				// an internal package name that must never reach a published
-				// problem detail. Map to this route's own wording instead,
-				// mirroring the ErrNodeNotFound case above (security review,
-				// cycle 2, LOW 5).
+				// The lane's ErrInvalidFilter text carries an internal package prefix that must
+				// never reach a published problem detail, so this route uses its own wording.
 				writeProblem(w, http.StatusBadRequest, "invalid node id", "must be 1-256 bytes")
 			case errors.Is(err, capability.ErrReadUnaudited):
 				writeProblem(w, http.StatusInternalServerError, "read not recorded",

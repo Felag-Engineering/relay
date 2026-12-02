@@ -47,18 +47,12 @@ type mintTokenResponse struct {
 }
 
 // handleMintToken implements POST /api/v1/enrollment-tokens: mint an
-// Enrollment Token naming initial tags via TokenMinter, and return the plaintext
-// credential exactly once (201). The mint names its use limit, a positive
-// max_uses or unlimited (EN-31); an invalid one is a 400. The token_mint record
-// is the capability layer's and is fail-closed: a mint that cannot be recorded is
-// withdrawn and answers 500, with no credential in the response.
-//
-// **Requires `admin`** (ADR-0032 §5), checked in the capability layer (Gate)
-// before the body is decoded (EN-1). Minting makes every Node that presents the
-// token join the fleet carrying its initial tags, which a Selector then targets
-// (ADR-0050), so the act is an admin's. A machine Account is refused when it
-// names any initial tag (EN-44), and any relay: label is refused naming it,
-// whoever mints (EN-35).
+// Enrollment Token naming initial tags and return the plaintext exactly once
+// (201). max_uses is positive or unlimited (EN-31). The token_mint record is
+// fail-closed: an unrecorded mint is withdrawn and answers 500 with no
+// credential. Requires `admin` (ADR-0032), checked by the capability layer
+// before the body is decoded (EN-1); a machine Account naming any initial tag
+// (EN-44) and any relay: label (EN-35) are refused.
 func handleMintToken(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -171,21 +165,12 @@ func writeMintTokenError(w http.ResponseWriter, r *http.Request, d Deps, err err
 }
 
 // handleRevokeToken implements DELETE /api/v1/enrollment-tokens/{id}: revoke
-// the token, cascade-revoke every Node it enrolled, and return 204.
-// Idempotent: revoking an unknown or already-revoked id still returns 204.
-//
-// **Requires `admin`**: it cascades to every Node the token enrolled, tearing
-// down live Tunnels, the same availability blast radius as revoking those Nodes
-// one at a time, which ADR-0020's incident ladder puts at admin. The floor is
-// asked inside capability.Revocations, before the id is rendered into the
-// cascade's reason, so this route holds no gate of its own. The act and its
-// records are the layer's too.
-//
-// Can also answer 400 (the token id cannot be rendered into a revocation
-// reason), a completed-but-unrecorded 500 (the token and its Nodes were
-// revoked, but one or more per-Node records could not be written), and a
-// token-revoked-cascade-incomplete 500 (the registry could not be read
-// completely, so some of its Nodes may still be trusted).
+// the token, cascade-revoke every Node it enrolled, and return 204. Idempotent.
+// Requires `admin` (ADR-0020's incident ladder), asked inside
+// capability.Revocations, which also owns the act and its records. It can also
+// answer 400 (an id that cannot be rendered into a reason), a
+// completed-but-unrecorded 500, and a cascade-incomplete 500 (the registry could
+// not be read completely, so some of its Nodes may still be trusted).
 func handleRevokeToken(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)

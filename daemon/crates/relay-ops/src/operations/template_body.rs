@@ -1,42 +1,22 @@
 //! The one lexer for Template bodies (ADR-0021, invariant 1).
 //!
-//! It finds every `{{slot}}` placeholder, decides whether it is a **standalone
-//! word outside any quotes**, and emits the script with each placeholder replaced
-//! by the slot's quoted positional parameter (`"$1"`, `"$2"`, …). The values
-//! themselves never enter the script: they travel as `argv[4..]` of the
-//! `/bin/sh -c` invocation, so a lexer miss can never make a value part of the
-//! text the shell parses. What a miss can do is leave a parameter in a context
-//! where it is split or globbed, so the lexer still has to read quoting,
-//! comments, here-documents and nested substitutions the way a shell does.
+//! It finds every `{{slot}}`, decides whether it is a standalone word outside any
+//! quotes, and emits the script with each replaced by its quoted positional
+//! parameter (`"$1"`, …). Values never enter the script, so a lexer miss cannot make
+//! one shell text; it can still leave a parameter split or globbed, so the lexer
+//! reads quoting, comments, here-documents and nested substitutions as a shell does.
 //!
-//! Word boundaries are exactly space, tab and newline, plus the operator
-//! characters `; & | < > ( )`. Form feed, carriage return and an escaped space
-//! are word characters, as they are to dash and bash, so they never count as a
-//! blank before or after a placeholder.
+//! Word boundaries are space, tab, newline and `; & | < > ( )`; form feed, carriage
+//! return and an escaped space are word characters, as in dash and bash.
 //!
-//! Known limits: the lexer models POSIX `sh` plus the bash forms that change
-//! where quotes end (`$'…'`, `${ }`, and `$(( ))` and `$[ ]` only in a body without
-//! a placeholder). It does not model `case`
-//! patterns, `[[ ]]`, `&>`, aliases or functions. Where it cannot tell how a
-//! shell would read a body that holds a placeholder, it refuses the body rather
-//! than guess: an unterminated construct, a backquote substitution (its own
-//! backslash removal is not modelled; use `$( )`), a `case` inside a `$( )` or
-//! `( )` (its pattern `)` would end the frame early), a `$[ ]` expansion (dash
-//! reads it as text), a backslash-newline inside a nested construct or a word
-//! (the shell joins it before reading keywords and operators), any
-//! here-document or here-string (`<<`, `<<-`, `<<<`), and any `((` that opens
-//! a command (dash reads it as two subshells, bash as arithmetic).
-//!
-//! It also refuses any `$((` and any `#` right after a `)`, anywhere in the
-//! body, with continuations joined first (the shells may read the first as
-//! `$( (`, and the second as a comment). A placeholder inside arithmetic is
-//! refused outright.
-//!
-//! A slot is accepted only as a plain word of the top-level command list (a
-//! simple command, pipeline or `;`/`&&`/`||`/newline list, including a `{ …; }`
-//! group or a function body). Every other place a shell reads text is refused:
-//! `$( )`, `( )`, quotes, `${ }`, arithmetic, here-documents, here-strings,
-//! `[[ ]]` and `case`.
+//! It models POSIX `sh` plus the bash forms that move where quotes end, and refuses
+//! rather than guesses: in a body with a placeholder, an unterminated construct, a
+//! backquote, a `case` inside `$( )` or `( )`, `$[ ]`, a backslash-newline in a
+//! nested construct or word, any here-document or here-string, and a command-opening
+//! `((`; in any body, `$((` and a `#` right after `)`. A slot is accepted only as a
+//! plain word of the top-level command list (including a `{ …; }` group or function
+//! body), never inside `$( )`, `( )`, quotes, `${ }`, arithmetic, here-documents,
+//! `[[ ]]` or `case`.
 
 use std::collections::HashSet;
 

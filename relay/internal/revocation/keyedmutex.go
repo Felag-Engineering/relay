@@ -14,28 +14,13 @@ type keyedLock struct {
 	refs int
 }
 
-// keyedMutex is a set of mutexes keyed by an arbitrary string, created on
-// first use and deleted once nobody holds or is waiting for them.
-//
-// Deleting idle entries matters because both callers in this package key it
-// on caller-supplied input straight off the wire — a token id off
-// r.PathValue, a Node id off the registry — so a keyedMutex that never shrank
-// would grow without bound for the lifetime of the process.
-//
-// INVARIANT (a): refs counts HOLDERS PLUS WAITERS, both incremented under
-// k.mu before the entry's channel is ever touched. So refs == 0, observed
-// under k.mu, means nobody holds the lock and nobody is about to — which is
-// what makes it safe to delete the map entry at that point. unlock's delete
-// additionally checks that k.keys[key] is still THIS *keyedLock by pointer
-// identity, so the reasoning above stays safe to rely on even if a future
-// code path breaks it: a stale unlock can never delete a newer entry for the
-// same key.
-//
-// INVARIANT (b): ctx is honoured ONLY WHILE WAITING for the lock. Once lock
-// returns a nil error, the caller holds the lock unconditionally until it
-// calls unlock — cancelling ctx after that does nothing. The holder may be
-// partway through irreversible work (a token cascade, a Node's
-// record-then-revoke) and must not be interrupted because a client hung up.
+// keyedMutex is a set of mutexes keyed by an arbitrary string, created on first use and deleted
+// once nobody holds or waits for them: keys come from caller-supplied input, so it must not grow
+// without bound. refs counts holders plus waiters, both incremented under k.mu before the
+// channel is touched, so refs == 0 under k.mu means the entry is safe to delete; unlock also
+// checks pointer identity so a stale unlock never deletes a newer entry. ctx is honoured only
+// while waiting: once lock returns nil the holder keeps the lock until it unlocks, because it may
+// be partway through irreversible work (a token cascade, a Node's record-then-revoke).
 type keyedMutex struct {
 	mu   sync.Mutex
 	keys map[string]*keyedLock
@@ -51,11 +36,8 @@ func newKeyedMutex() *keyedMutex {
 // unlock exactly once to release it; a non-nil error (ctx.Err()) means the
 // caller acquired nothing and nothing it guards has happened yet.
 func (k *keyedMutex) lock(ctx context.Context, key string) (unlock func(), err error) {
-	// Checked BEFORE the select below: Go picks uniformly at random when two
-	// select cases are both ready, so without this explicit pre-check an
-	// already-cancelled caller would still acquire an uncontended lock about
-	// half the time, and "a cancelled call does nothing" would hold only
-	// intermittently.
+	// Checked before the select: select picks at random among ready cases, so an already-cancelled
+	// caller could otherwise acquire an uncontended lock.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -94,24 +76,11 @@ func (k *keyedMutex) lock(ctx context.Context, key string) (unlock func(), err e
 	}, nil
 }
 
-// lockAll acquires every key in keys, in ascending order, deduplicating any
-// key that appears more than once (locking the same key twice would
-// self-deadlock). It uses context.Background(): once a caller holds any of
-// these locks it must run to completion, the same reasoning as lock's
-// invariant (b) above.
-//
-// DEADLOCK FREEDOM: Service keeps token locks and Node locks in two separate
-// keyedMutexes and acquires them in one global order, never the reverse:
-//
-//   - RevokeToken holds its one token lock and then, while still holding it,
-//     takes that token's Node locks through lockAll, in ascending key order;
-//   - RevokeNodeRecorded holds a single Node lock and acquires nothing else;
-//   - nothing ever takes a token lock while holding a Node lock, and nothing
-//     holds two token locks at once.
-//
-// Within the Node class every multi-key acquisition goes through lockAll, so
-// two goroutines with overlapping but differently-ordered key sets converge on
-// the same ascending order and cannot deadlock each other.
+// lockAll acquires every key in keys, deduplicated, in ascending order, without a context: once a
+// caller holds any of these locks it must run to completion. Deadlock freedom rests on one global
+// order in Service: a token lock, then that token's Node locks through lockAll; a single-Node
+// revoke takes one Node lock and nothing else; nothing takes a token lock while holding a Node
+// lock or holds two token locks. Every multi-key Node acquisition goes through lockAll.
 func (k *keyedMutex) lockAll(keys []string) (unlock func()) {
 	sorted := make([]string, len(keys))
 	copy(sorted, keys)

@@ -1,48 +1,23 @@
-// Action resolution (ADR-0012, ADR-0042): how every Action's risk
-// class and a Template Operation's fan-out and argument names are decided
-// before anything is dispatched.
+// Action resolution (ADR-0012, ADR-0042): how every Action's risk class, and a Template
+// Operation's fan-out and argument names, are decided before anything is dispatched.
 //
-// A Native Operation's risk class is a constant the Relay compiled in
-// (opvocab, ADR-0012) and Raw Exec is always mutate; both come from
-// fixedRiskClass (riskclass.go). A Template Operation's class is a value each
-// Node reports about itself (nodevocab, ADR-0021), so it cannot be known until
-// the Selector is resolved, and a Node is exactly the party whose compromise
-// the rest of the system is built to survive. resolveAction is the one place
-// that decides a class for any Action, and it is reached only from
-// prepareDispatch (Run and Start) and Execution.Plan — never from an adapter,
-// which builds an Action with no class at all (invariants 10 and 13). An Action
-// that arrives with a class is refused.
+// A Native Operation's class is compiled in and Raw Exec is always mutate (fixedRiskClass). A
+// Template's class is reported by each Node, the party the system is built to survive, so it
+// is known only once the Selector resolves. resolveAction is the one place that decides a
+// class for any Action, reached only from prepareDispatch and Plan; an Action that arrives
+// with a class is refused (invariants 10 and 13). The rules are ADR-0042's:
 //
-// The rules, each from ADR-0042:
+//   - A matched Node that does not report the Template, or whose report is stale or absent,
+//     is excluded: sent nothing, reported unsupported, and not counted by the cap, the gate
+//     or the plan hash. A Node whose latest Hello carried no loaded Templates holds none.
+//   - The class is read only if every remaining Node reports read; a Node can make a
+//     dispatch stricter, never looser.
+//   - Argument names must equal the slot names on every remaining Node (names only; values
+//     are the daemon's, invariant 12).
+//   - Each Task records its own Node's class, and output retention follows it, so one Node
+//     can change the retention of its own output only.
 //
-//   - A matched Node that does not report the Template — or that the Relay
-//     holds no vocabulary report for — is EXCLUDED: never sent a Task,
-//     reported unsupported, and not counted by the blast cap, the approval
-//     gate or the plan hash.
-//   - The class is read only if every remaining Node reports read; any other
-//     report makes the whole dispatch mutate. A Node can make a dispatch
-//     stricter, never looser than its peers.
-//   - The call's argument names must be exactly the Template's slot names on
-//     every remaining Node; Nodes that disagree about the slot set refuse the
-//     call rather than receive it piecemeal. Names only — values are the
-//     daemon's (invariant 12).
-//   - Each Task records ITS OWN Node's reported class, and output retention
-//     (ADR-0025) follows that per-Task class — not the dispatch's. Most-
-//     restrictive is the safe direction for the cap and the approval gate but
-//     the unsafe one for retention: one Node reporting mutate must not cause
-//     every other Node's read output to be kept. A Node can only change the
-//     retention of its own output.
-//   - A cached report whose fingerprint differs from the template-set
-//     fingerprint the Node's latest Hello carried is stale — the daemon has
-//     restarted with a different set and its new report has not landed yet —
-//     and counts as no report at all.
-//   - A Node whose latest Hello carried no loaded Templates — no template-set
-//     fingerprint, or the unloadable marker — holds none: it is excluded even
-//     when a cached report carries some.
-//
-// resolveAction COMPUTES and never refuses: the caller authorizes first and
-// only then acts on resolvedAction.refusal, so a caller who may not ask
-// learns nothing about which Nodes carry which Templates.
+// resolveAction computes and never refuses: the caller acts on its refusal after authorizing.
 package capability
 
 import (
@@ -81,16 +56,10 @@ type excludedNode struct {
 	reason string
 }
 
-// resolvedAction is resolveAction's result: the Action with its class
-// decided, the Nodes that will actually be dispatched, the Nodes excluded
-// from it, and — if the dispatch must be refused — why. For a Native
-// Operation or Raw Exec it is the input with its fixed class and every matched
-// Node dispatched.
-//
-// nodeClass is each dispatched Node's OWN reported class for a Template
-// (nil for a Native Operation or Raw Exec, whose class is the Action's): the
-// class its Task is recorded under, which decides whether its output is
-// retained.
+// resolvedAction is resolveAction's result: the Action with its class decided, the Nodes to
+// dispatch, those excluded, and why the dispatch must be refused, if it must. nodeClass is
+// each dispatched Node's own reported class for a Template (nil otherwise), which decides
+// whether its output is retained.
 type resolvedAction struct {
 	act         jobs.Action
 	nodes       []registry.Node

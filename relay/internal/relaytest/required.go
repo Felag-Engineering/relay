@@ -3,7 +3,7 @@ package relaytest
 import "os"
 
 // E2ERequiredEnv names the switch `make test-integration` and `make test-crossbinary` set to
-// "1". Under it a real-binary e2e test whose binary is not configured FAILS instead of
+// "1". Under it a real-binary e2e test whose binary is not configured fails instead of
 // skipping: those targets exist to run these tests, so a suite that skipped all of them (a
 // wrong path, an unset variable) would otherwise be a passed gate that ran nothing. A bare
 // `go test` leaves it unset, and the tests skip as they always have.

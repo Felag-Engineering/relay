@@ -13,38 +13,17 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/logctx"
 )
 
-// elicit.go renders an askable park as an MRTR input-required
-// CallToolResult — one elicitation/create form question — instead of the
-// opaque `pending_approval` result (ADR-0029 decision 6).
-//
-// It is an EXEC file (listed in no_dispatch_test.go's execFiles,
-// tools_execution.go's header): it spells capability.Principal and capability.ParkedError, needed
-// to read what the capability layer already decided, and nothing more.
-//
-// # What this file is not
-//
-// It NEVER records or accepts a decision. Acceptance is tools_approval.go's,
-// through the capability layer's single in-band entry point; no file in this
-// package names a decision identifier (no_decision_test.go). This file must
-// therefore never name any of no_decision_test.go's forbiddenDecisionIdents
-// (DecideApproval, ApprovalDecision, RecordDecision, ChannelInBand,
-// ChannelOutOfBand) nor the literals "tasks/update", "tasks/get" or
-// "tasks/cancel": doing either would fail the build, by design.
-//
-// It also never sends elicitation/create itself. The question below travels
-// as an ORDINARY tool result (InputRequests on a CallToolResult); the SDK's
-// own client-side multi-round-trip middleware is what turns that into an
-// elicitation/create round trip when the CLIENT supports it. A
-// server-initiated elicitation/create — the SDK's fallback for a client that
-// does NOT — is exactly what ADR-0029 rejected, and clientCanBeAsked below
-// exists to keep that path from ever being reached (see its doc comment on
-// why condition 2 must never be skipped).
+// elicit.go renders an askable park as an MRTR input-required CallToolResult,
+// one elicitation/create form question, instead of the opaque
+// `pending_approval` result (ADR-0029). It is an exec file in
+// no_dispatch_test.go's sense. It never records or accepts a decision
+// (acceptance is tools_approval.go's; no_decision_test.go forbids the decision
+// identifiers here), and never sends elicitation/create itself: the question is
+// an ordinary tool result that the client's MRTR middleware turns into a round
+// trip. A server-initiated elicitation is what ADR-0029 rejected; see clientCanBeAsked.
 const (
-	// mrtrProtocolVersion mirrors the SDK's own unexported
-	// protocolVersion20260728 — the version clientSupportsMultiRoundTrip
-	// (go-sdk mcp/mrtr.go) compares against. The SDK does not export its
-	// constant, so this package declares its own rather than importing an
-	// internal one that does not exist.
+	// mrtrProtocolVersion mirrors the SDK's unexported protocol version that
+	// clientSupportsMultiRoundTrip compares against; the SDK does not export it.
 	mrtrProtocolVersion = "2026-07-28"
 
 	// metaKeyRequestID and metaKeyPlanHash are the question result's `_meta`
@@ -56,29 +35,18 @@ const (
 )
 
 // WithApprovalElicitation turns on the in-band MRTR question path for an
-// askable park (ADR-0029 decision 6).
-//
-// Off by default, and effective only together with WithApprovalAnswerer: Relay
-// never asks a question it cannot accept an answer to. The answer leg is
-// tools_execution.go's answered retry (ADR-0029 decision 6), and the
-// composition root (cmd/relay/control_surfaces.go) passes both options.
-//
-// The seal key this enables is minted inside mcp.New itself, from
-// crypto/rand, never from an Option, a config key, a flag, an environment
-// variable or a file (invariant 11 by construction).
+// askable park (ADR-0029). Off by default, and effective only together with
+// WithApprovalAnswerer: Relay never asks a question it cannot accept an answer
+// to. The seal key it enables is minted inside New from crypto/rand, never from
+// an Option, config, flag, environment variable or file (invariant 11).
 func WithApprovalElicitation() Option {
 	return func(o *serverOptions) { o.elicitApprovals = true }
 }
 
 // questioner renders an askable park as a question. It is process-lifetime:
-// the Sealer it holds lives inside newQuestioner's one call to
-// requeststate.Mint. A nil *questioner means "never ask" — the emission path
-// is absent, not a disabled branch — and every method on it is nil-receiver
-// safe for exactly that reason.
-//
-// The key itself lives only inside the Sealer's own closure (requeststate's
-// own redaction, see that package's Sealer doc); nothing here ever holds it
-// as a byte-shaped value.
+// the Sealer it holds comes from newQuestioner's one call to requeststate.Mint,
+// and the key lives only inside the Sealer's closure. A nil *questioner means
+// "never ask", so every method on it is nil-receiver safe.
 type questioner struct {
 	sealer *requeststate.Sealer
 	log    *slog.Logger // nil means slog.Default() (logger)
@@ -88,7 +56,7 @@ func (q *questioner) logger() *slog.Logger { return logctx.Or(q.log) }
 
 // newQuestioner mints a process-lifetime Sealer via requeststate.Mint —
 // crypto/rand, never configuration. A Mint failure disables asking (fail
-// closed: every park then renders today's pending_approval) rather than
+// closed: every park then renders pending_approval) rather than
 // panicking or refusing to start over an operationally recoverable
 // condition; only the fact that minting failed is logged, never key
 // material.
@@ -101,13 +69,10 @@ func newQuestioner(log *slog.Logger) *questioner {
 	return &questioner{sealer: sealer, log: log}
 }
 
-// stateOpener is the ONLY way a sealed request state is opened outside this
-// file: a narrow, binding-checked capability over the questioner's Sealer.
-// It runs requeststate's OpenFor — the seal check AND the binding to the
-// caller, request, tool and argument digest, in one call — and nothing else.
-// The unbound Open, Seal, and the Sealer itself are unreachable through it:
-// the Sealer lives only in this closure, so tools_approval.go can verify an
-// answer without ever holding or passing the key's custodian
+// stateOpener is the only way a sealed request state is opened outside this
+// file: it runs requeststate's OpenFor (the seal check and the binding to the
+// caller, request, tool and argument digest) and nothing else, so
+// tools_approval.go verifies an answer without holding the key's custodian
 // (TestElicit_SealKeyIsPerProcessAndNotConfiguration).
 type stateOpener func(state string, now time.Time, call requeststate.Call) (requeststate.State, error)
 
@@ -125,37 +90,24 @@ func (q *questioner) opener() stateOpener {
 	}
 }
 
-// clientCanBeAsked implements the emission predicate's conditions 2 (the
-// SDK's own MRTR judgment) and 3 (the per-request `_meta` agrees, and the
-// client advertises form-capable elicitation) -- conditions 1 (a questioner is
-// wired) and 4 (the park is Askable) are the caller's, question below. It also
-// gates the answered retry (isAnsweredRetry, tools_execution.go): a client
-// that cannot be asked never has its retry fields -- requestState,
-// inputResponses -- read at all (AP-85).
-//
-// Whether Relay asks turns on the client advertising elicitation, on any
-// session, never on its declared name (AP-86): the name is self-reported, and
-// how an answer is accepted turns on the session (tools_approval.go,
-// acceptElicitedAnswer).
-//
-// A nil req or a nil req.Session/req.Params fails closed.
+// clientCanBeAsked implements the emission predicate's conditions 2 (the SDK's
+// own MRTR judgment) and 3 (the per-request `_meta` agrees, and the client
+// advertises form-capable elicitation); conditions 1 and 4 are the caller's. It
+// also gates the answered retry: a client that cannot be asked never has its
+// retry fields read (AP-85). Asking turns on advertised elicitation, never on
+// the self-reported client name (AP-86). A nil req, Session or Params fails
+// closed.
 func clientCanBeAsked(req *sdkmcp.CallToolRequest) bool {
 	if req == nil || req.Session == nil || req.Params == nil {
 		return false
 	}
 
-	// Condition 2 — the SDK's own judgment of MRTR capability, read EXACTLY
-	// as clientSupportsMultiRoundTrip reads it: the SESSION's initialize
-	// params, never the per-request `_meta`. This must never be skipped or
-	// merged with condition 3: a client can negotiate a legacy protocol
-	// version at the session level (an old MCP-Protocol-Version header, or
-	// none at all) while sending a modern-looking `_meta` on a single call —
-	// that combination still yields a legacy SESSION, and the SDK's
-	// unconditionally-installed serverMultiRoundTripMiddleware treats any
-	// non-MRTR session by fulfilling an input-required result itself with a
-	// SERVER-INITIATED elicitation/create, straight to the client — exactly
-	// the pattern ADR-0029 rejected, on a stateless handler that cannot serve
-	// it anyway. Trusting condition 3 alone would ask on precisely that path.
+	// Condition 2: the SDK's MRTR judgment, read exactly as
+	// clientSupportsMultiRoundTrip reads it, from the session's initialize params.
+	// Never skip it or merge it with condition 3: a legacy session can send a
+	// modern-looking `_meta`, and the SDK answers an input-required result on a
+	// legacy session with a server-initiated elicitation/create, the pattern
+	// ADR-0029 rejected.
 	pv := mrtrProtocolVersion
 	if ip := req.Session.InitializeParams(); ip != nil {
 		pv = ip.ProtocolVersion
@@ -164,16 +116,10 @@ func clientCanBeAsked(req *sdkmcp.CallToolRequest) bool {
 		return false
 	}
 
-	// Condition 3 — the per-request `_meta` must agree, and must do so on
-	// its OWN say-so: ServerRequest.ProtocolVersion()/ClientCapabilities()
-	// fall back to the session's InitializeParams when `_meta` omits the
-	// protocol-version or clientCapabilities key, which would let an absent
-	// `_meta` silently inherit a modern session's version or capabilities
-	// rather than stating its own. That fallback is exactly right for the
-	// SDK's own general-purpose accessors, but "the per-request _meta
-	// agrees" is a narrower claim than "the accessor returns a modern
-	// value" — so this checks the raw `_meta` map for BOTH keys' presence
-	// before trusting either accessor's answer.
+	// Condition 3: the per-request `_meta` must agree on its own say-so. The SDK's
+	// ProtocolVersion()/ClientCapabilities() accessors fall back to the session's
+	// InitializeParams when a key is absent, so both keys' presence is checked in
+	// the raw `_meta` map before either accessor is trusted.
 	meta := req.Params.GetMeta()
 	if _, present := meta[sdkmcp.MetaKeyProtocolVersion]; !present {
 		return false
@@ -226,14 +172,11 @@ func elicitRequestedSchema() map[string]any {
 }
 
 // question renders parked as an input-required CallToolResult if and only if
-// ALL of: q (and its sealer) is wired, parked is Askable, and req's client can
-// be asked (clientCanBeAsked — MRTR-capable and elicitation-capable, AP-86).
-// Any other outcome — including a sealing failure — returns (nil, false),
-// telling the caller to fall back to rendering today's pending_approval.
-//
-// tool is the literal registered tool name (toolRunOperation/toolRawExec) and
-// in is the handler's own typed input value, so the sealed tool/args-digest
-// pair can never drift from what was actually called.
+// q and its sealer are wired, parked is Askable, and req's client can be asked
+// (AP-86). Any other outcome, a sealing failure included, returns (nil, false)
+// and the caller renders pending_approval. tool and in are the registered tool
+// name and the handler's typed input, so the sealed tool and args digest
+// cannot drift from what was called.
 func (q *questioner) question(req *sdkmcp.CallToolRequest, p capability.Principal, parked *capability.ParkedError, tool string, in any) (*sdkmcp.CallToolResult, bool) {
 	if q == nil || q.sealer == nil {
 		return nil, false
@@ -270,10 +213,9 @@ func (q *questioner) question(req *sdkmcp.CallToolRequest, p capability.Principa
 		return nil, false
 	}
 
-	// NO Content, NO StructuredContent, NO ElicitParams.Meta (no vendor
-	// elicitation-kind hint): the SDK's typed handler wrapper suppresses
-	// structured content whenever InputRequests is set and rejects a result
-	// that carries both — see server.go's typed-handler result assembly.
+	// No Content, StructuredContent or ElicitParams.Meta: the SDK's typed handler
+	// suppresses structured content whenever InputRequests is set and rejects a
+	// result that carries both.
 	return &sdkmcp.CallToolResult{
 		Meta: sdkmcp.Meta{
 			metaKeyRequestID: parked.RequestID,

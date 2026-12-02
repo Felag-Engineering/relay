@@ -6,7 +6,7 @@
 //! `TaskRequest` flows through.
 //!
 //! Ordering (matches the issue requirement):
-//! 1. `dedup.run_once` — check and record the task_id marker BEFORE running
+//! 1. `dedup.run_once` — check and record the task_id marker before running
 //!    the pipeline. A denied Task also consumes a dedup marker, so a retry
 //!    with the same task_id always returns the benign already-processed result
 //!    even if the first run was denied by Policy.
@@ -45,7 +45,7 @@ use crate::templates::TemplateSet;
 use relay_ops::policy_wire::policy_rule_ref;
 
 // ---------------------------------------------------------------------------
-// Daemon-level v0.0.3 constants
+// Daemon-level constants
 // ---------------------------------------------------------------------------
 
 /// Default per-Task timeout applied when `TaskRequest.timeout_seconds` is ≤ 0.
@@ -53,24 +53,14 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Hard upper bound on per-Task wall-clock time (ADR-0004).
 ///
-/// Any request for more is silently clamped to this value. ADR-0004's
-/// Policy-configurable cap is not built, so this constant is the only cap on
-/// the budget. The budget runs from receipt and covers the whole Task — queue
-/// wait, execution, and the drain of the command's output. The executor
-/// overruns it only by its fixed kill and drain graces (`executor::execute`),
-/// unless the kernel holds a process in uninterruptible sleep, which no signal
-/// can end; a process that left the Task's process group is not killed at all.
+/// Any request for more is clamped to this value. The budget runs from receipt and
+/// covers queue wait, execution and the output drain; the executor overruns it only
+/// by its fixed kill and drain graces (`executor::execute`).
 const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 
-// MAX_OUTPUT_BYTES (per-Task output byte cap for stdout/stderr independently,
-// ADR-0004) is defined in `config.rs` — the daemon's single home for
-// compile-time hard limits — and imported above.
-
-// v1 arg-key contract (`OP_ARG_PATH`/`OP_ARG_UNIT`/`OP_ARG_NAME`/`OP_ARG_VERSION`):
-// defined in `operations::schema` (ADR-0015) and consumed by this pipeline
-// through each Operation's registered arg-shape (`operations::registry`,
-// issue #289) — dispatch no longer names individual keys; the `#[cfg(test)]`
-// re-import above exists only for the test fixtures below.
+// The arg keys (`OP_ARG_*`) are defined in `operations::schema` (ADR-0015) and
+// reach this pipeline only through each Operation's registered arg-shape; the
+// `#[cfg(test)]` import above is for the test fixtures.
 
 // ---------------------------------------------------------------------------
 // Public dispatch entry
@@ -78,22 +68,11 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Ordered dispatch pipeline: dedup → class check → schedule → Policy → execute.
 ///
-/// Wraps [`dispatch_scheduled_with_runner`] with the real [`execute`] runner.
-/// The scheduler acquires a concurrency slot keyed off the Task's ADR-0012 risk
-/// class before Policy is evaluated. If the Task's deadline expires while queued
-/// or an explicit cancel signal arrives, the Task reports `OUTCOME_TIMEOUT` or
-/// `OUTCOME_CANCELLED` without ever executing.
-///
-/// `received_at` is the `tokio::time::Instant` captured at true receipt in the
-/// tunnel loop — it is the single clock origin for both the queue-wait budget and
-/// the in-executor remaining budget (ADR-0004).
-///
-/// `cancel` is forwarded through scheduling into the executor so the in-flight
-/// cancel path (ADR-0013 honest-race) is intact for Tasks that make it past the
-/// queue.
-///
-/// `services` is the process-lifetime [`Services`] bundle (Policy, templates,
-/// dedup, scheduler), shared across every reconnect (ADR-0004).
+/// Wraps [`dispatch_scheduled_with_runner`] with the real [`execute`] runner. A
+/// Task whose deadline expires or is cancelled while queued reports
+/// `OUTCOME_TIMEOUT` or `OUTCOME_CANCELLED` without executing. `received_at`,
+/// captured at receipt, is the single clock origin for the whole budget; `cancel`
+/// is forwarded into the executor (ADR-0013).
 pub async fn dispatch(
     task: &TaskRequest,
     services: &Services,
@@ -109,24 +88,10 @@ pub async fn dispatch(
 
 /// Dedup → Policy → execute with an injected runner for hermeticity.
 ///
-/// The `run` closure is the sole process-spawning seam: [`execute`] in
-/// production; a fake that records argv in tests. `service.restart`,
-/// `pkg.install`, Templates and Raw Exec all run through the runner;
-/// `system.facts` and `file.read` are data-only.
-///
-/// **Dedup ordering** (ADR-0004, invariant 4): `dedup.run_once` records the
-/// task_id marker BEFORE invoking the pipeline (deny-or-execute). A denied
-/// Task also consumes a marker: a retry with the same task_id returns the
-/// benign already-processed result, even if the first run was denied by Policy.
-/// A cancelled Task's id is equally recorded before execution; a re-send is
-/// deduplicated (at-most-once holds across cancel, ADR-0004).
-///
-/// `cancel` is moved into the `run_once` closure (FnOnce); a dedup hit drops
-/// it without sending — no accidental cancel effect.
-///
-/// Production Tasks flow through [`dispatch_scheduled_with_runner`] instead;
-/// this function is kept for the existing test suite that exercises the
-/// dedup → Policy → execute pipeline directly without a scheduler.
+/// Test-only: the pipeline without a scheduler; production uses
+/// [`dispatch_scheduled_with_runner`]. The marker is recorded before the pipeline
+/// runs (invariant 4), so a denied or cancelled Task's id is deduplicated too, and
+/// a dedup hit drops `cancel` without sending.
 #[cfg(test)]
 async fn dispatch_with_runner<R, Fut>(
     task: &TaskRequest,
@@ -154,21 +119,10 @@ where
 
 /// Dedup → schedule → Policy → execute with an injected runner and scheduler.
 ///
-/// This is the production-path core. All invariants hold in a single nested
-/// structure:
-///
-/// - `dedup.run_once` is the **outermost** wrapper (ADR-0004 dedup-before-enqueue):
-///   the `task_id` marker is recorded before the closure enters the queue. A
-///   Task whose deadline expires or is cancelled while queued still has its id
-///   recorded — a re-send is deduplicated (at-most-once holds for queued exits).
-/// - `scheduler.acquire` blocks inside the closure until a slot is available,
-///   the deadline fires, or cancel fires. The permit is held across execution
-///   (mutate serial invariant).
-/// - A single timeout clock runs from `received_at`: `deadline = received_at +
-///   effective_timeout`. The executor receives only the REMAINING budget so the
-///   clock never restarts at dispatch time.
-/// - The still-owned `cancel` receiver is forwarded to the executor so the
-///   in-flight cancel path and honest-race (ADR-0013) remain intact.
+/// The production-path core. `dedup.run_once` is outermost, so a Task that expires
+/// or is cancelled while queued is still recorded (invariant 4); the scheduler
+/// permit is held across execution; one clock runs from `received_at` and the
+/// executor gets only the remaining budget; `cancel` is forwarded (ADR-0013).
 async fn dispatch_scheduled_with_runner<R, Fut>(
     task: &TaskRequest,
     services: &Services,
@@ -234,13 +188,10 @@ where
 
 /// Evaluate a hypothetical `Operation` or `RawExec` against the loaded Policy.
 ///
-/// This function takes **no** `DedupStore` and never reaches the executor — it
-/// is structurally incapable of recording a marker or spawning a process
-/// (ADR-0011). It resolves the name through the same [`resolve`] vocabulary
-/// lookup and makes the one `Policy::decide` call ([`decide_query`]) over the
-/// same [`Request`] the execution path builds, so the verdict can never diverge
-/// from what a real Task dispatch would decide (ADR-0011 invariant 12) —
-/// including the `unsupported` answer.
+/// Takes no `DedupStore` and never reaches the executor, so it cannot record a
+/// marker or spawn a process. It resolves and decides through the same
+/// [`resolve`] and [`decide_query`] as execution, so the verdict, `unsupported`
+/// included, never diverges from a real dispatch (invariant 12, ADR-0011).
 pub fn evaluate_policy_query(
     query: &PolicyQuery,
     policy: &Policy,
@@ -279,13 +230,10 @@ pub(crate) enum QueryDecision {
 /// The plan side's one `Policy::decide` call, shared by the `PolicyQuery`
 /// verdict and `policy check --would-allow` / `policy explain`.
 ///
-/// Vocabulary before Policy, exactly as on the execution path
-/// (`gate_and_invoke`) — otherwise a Plan would report deny-by-default for a
-/// name a real dispatch reports `unsupported`, which is precisely the plan/apply
-/// divergence ADR-0011 forbids. The Request is built by [`operation_inputs`],
-/// the same mapping the execution path uses, so the ADR-0018 canonical-path
-/// precondition holds here too (issue #339). A Raw Exec permit in the result
-/// is dropped with it: a hypothetical never runs anything.
+/// Vocabulary before Policy, as in `gate_and_invoke`, so a plan never reports
+/// deny-by-default where a dispatch reports `unsupported` (ADR-0011). The Request
+/// comes from [`operation_inputs`], so the ADR-0018 canonical-path precondition
+/// holds here too. A Raw Exec permit is dropped: a hypothetical never runs.
 pub(crate) fn decide_query(
     action: Option<&policy_query::Action>,
     policy: &Policy,
@@ -319,17 +267,9 @@ fn operation_inputs(entry: &dyn ResolvedOp, op: &Operation) -> (Vec<String>, Vec
 
 /// Convert an engine `Explained` into a `PolicyVerdict`.
 ///
-/// `deciding_rule` is the engine's own `reason` string verbatim, for every
-/// deny sub-case (explicit operation deny, explicit raw_exec deny, or
-/// deny-by-default with or without an args-mismatch). This is the same
-/// `reason` `denied_by_policy_result` writes to stderr on the execution
-/// path, so the plan-verdict text and the apply-path stderr text are
-/// identical for the same input — one shared source, no re-decision, no
-/// parallel evaluator (ADR-0011).
-///
-/// The pass, rule reference and matched-on are copied from the same
-/// `Explained` that `policy explain` prints, on allow and deny alike. The
-/// Raw Exec permit is dropped: a hypothetical never runs anything.
+/// `deciding_rule` is the engine's deny `reason` verbatim, the same text the
+/// execution path writes to stderr (ADR-0011). The pass, rule reference and
+/// matched-on come from the same `Explained` `policy explain` prints.
 fn decision_to_verdict(query_id: String, explained: Explained) -> PolicyVerdict {
     let rule = policy_rule_ref(&explained);
     let (allowed, deciding_rule) = match explained.decision {
@@ -349,13 +289,8 @@ fn decision_to_verdict(query_id: String, explained: Explained) -> PolicyVerdict 
     }
 }
 
-// The named-args → positional mapping lives on the resolved entry itself
-// (`ResolvedOp::positional_args` — the single mapping definition, ADR-0011), so
-// the execution path (`gate_and_invoke`) and the query path
-// (`evaluate_policy_query`) derive args through the very same call
-// ([`operation_inputs`]) and can never drift between "would allow" and
-// "actually allows". Both reach it through [`resolve`], so both see the same
-// per-Node vocabulary too (issue #291).
+// Execution and query both resolve through [`resolve`] and derive args through
+// [`operation_inputs`], so they see the same vocabulary and cannot drift (ADR-0011).
 
 // ---------------------------------------------------------------------------
 // Policy gate and handler dispatch
@@ -445,15 +380,9 @@ where
 }
 
 /// Resolve an Operation name against this Node's **effective vocabulary**:
-/// Native Operations first (frozen at four, ADR-0021), then the Template
-/// Operations loaded from local root-owned files (issue #291).
-///
-/// Natives win by construction, and the loader refuses a template that would
-/// shadow one ([`TemplateSet::load`]), so the two halves can never disagree
-/// about which entry a name resolves to.
-///
-/// `None` means the name is not in this Node's vocabulary at all — the
-/// `unsupported` case, not a Policy question.
+/// Native Operations first (frozen at four, ADR-0021), then the loaded Template
+/// Operations; the loader refuses a template that would shadow a Native, so the
+/// two never disagree. `None` is `unsupported`, not a Policy question.
 fn resolve<'a>(
     entries: &'a [OpRegistration],
     templates: &'a TemplateSet,
@@ -465,9 +394,8 @@ fn resolve<'a>(
 }
 
 /// Policy gate + registry-resolved handler invocation, over an explicit entry
-/// slice (issue #289: the structural test proves a new Operation needs only a
-/// registration by pointing this exact function at an extended slice — there
-/// is no per-name match arm left to edit).
+/// slice, so the structural test can prove a new Operation needs only a
+/// registration.
 async fn handle_operation_in<R, Fut>(
     ctx: DispatchContext<'_>,
     task_id: String,
@@ -480,10 +408,7 @@ where
     R: Fn(ExecRequest) -> Fut + Sync,
     Fut: Future<Output = TaskResult> + Send + 'static,
 {
-    // Resolve the registration and gate + invoke it through the uniform
-    // `&dyn ResolvedOp` seam. Native Operations resolve from `entries`,
-    // Template Operations from the Node's loaded set (issue #291) — the same
-    // `gate_and_invoke` core serves both with no per-name arm.
+    // Native and Template Operations go through the same `gate_and_invoke` core.
     gate_and_invoke(
         resolve(ctx.entries, ctx.templates, &op.name),
         task_id,
@@ -496,27 +421,13 @@ where
     .await
 }
 
-/// The single Policy gate + handler-invocation core, over a resolved entry
-/// (`&dyn ResolvedOp`) or `None` (not in this Node's vocabulary).
+/// The single Policy gate + handler-invocation core, over a resolved entry or
+/// `None`. Template and Native Operations get exact Policy parity: one
+/// `policy.decide(..)` over `positional_args` (ADR-0011) before any handler runs.
 ///
-/// This is where a Template Operation attains **exact Policy parity** with a
-/// Native Operation: the positional vector comes from the entry's
-/// `positional_args` (ADR-0011 single mapping) and is gated by the one
-/// `policy.decide(..)` call — deny-by-default, deny-beats-allow,
-/// argument-level constraints — before any handler runs. A denied action never
-/// reaches `invoke`.
-///
-/// **Vocabulary before Policy** (ADR-0021, issue #291): a name this Node does
-/// not implement short-circuits to `OUTCOME_UNSUPPORTED` *without consulting
-/// Policy*, because there is nothing to decide — the Node was never asked. This
-/// replaces the pre-template behavior, where an unknown name fell through to
-/// deny-by-default (and, if some Policy allowed the name anyway, to a FAILURE
-/// "unknown operation"). Both old answers were true but misleading once the
-/// vocabulary is per-Node: `denied_by_policy` reads as "this Node refuses to do
-/// it", when the truth is "this Node has never heard of it — ask a Node that
-/// has, or install the template pack here". Nothing executes either way, so the
-/// deny-by-default guarantee (ADR-0002, invariant 3) is untouched: an entry
-/// must exist AND Policy must allow before any handler runs.
+/// Vocabulary before Policy (ADR-0021): a name this Node does not implement is
+/// `OUTCOME_UNSUPPORTED` without consulting Policy. Nothing executes either way:
+/// an entry must exist and Policy must allow before any handler runs.
 async fn gate_and_invoke<R, Fut>(
     entry: Option<&dyn ResolvedOp>,
     task_id: String,
@@ -561,9 +472,8 @@ where
     };
 
     // Policy gate: deny-before-execute, deny-by-default (ADR-0002, invariant 3).
-    // The ADR-0018 canonical-form precondition for path arguments (issue #293)
-    // is `decide`'s first step, over the path positions the entry reports — the
-    // very request the plan path builds (issue #339).
+    // The ADR-0018 canonical-form precondition for path arguments is `decide`'s
+    // first step, over the same request the plan path builds.
     let request = Request::Operation {
         name: &op.name,
         positional: &positional,
@@ -732,17 +642,15 @@ fn cancelled_result(task_id: String, received_at: Instant) -> TaskResult {
 /// (`evaluate_policy_query`'s `deciding_rule`) so a Plan and a real dispatch
 /// explain the same input with the same bytes (ADR-0011 parity).
 ///
-/// A fixed string: it deliberately does **not** echo the requested name, which
-/// is caller-controlled and unbounded. The Relay already knows which Operation
-/// it dispatched, and per-Node vocabulary is discoverable through
-/// `describe_node`/`list_operations`.
+/// A fixed string: it never echoes the requested name, which is caller-controlled
+/// and unbounded.
 pub(crate) const UNSUPPORTED_REASON: &str =
     "operation is not in this Node's vocabulary (no Native Operation and no loaded Template \
      Operation of that name); nothing executed and Policy was not consulted";
 
 /// Synthesizes an `OUTCOME_UNSUPPORTED` result: the Operation name is not in
 /// this Node's vocabulary, so nothing ran and Policy was never consulted
-/// (ADR-0021, issue #291).
+/// (ADR-0021).
 fn unsupported_result(task_id: String) -> TaskResult {
     not_executed(task_id, Outcome::Unsupported, UNSUPPORTED_REASON)
 }
@@ -759,15 +667,10 @@ pub(crate) const CLASS_MISMATCH_REASON: &str =
 /// Whether `task` was dispatched as `read` while this Node classifies its
 /// action as `mutate` (ADR-0042, invariant 13).
 ///
-/// The Relay resolves a Template's class from the Nodes' own reports; this is
-/// the Node holding the Relay to the class it is about to run under. Templates
-/// load once per process, so the window this closes is a daemon restart with a
-/// changed catalog between the report the Relay resolved against and the
-/// Task's arrival (a Task parked for approval can wait a long time). Only a declared `read` is checked: a declared
-/// `mutate` is stricter than anything, and an unspecified class (an older
-/// Relay) makes no claim. A name outside this Node's vocabulary is not a
-/// mismatch — it is `unsupported`, answered later by the normal path. Raw Exec
-/// is always `mutate` (ADR-0012).
+/// Closes the window where a daemon restart changed the Template catalog after
+/// the report the Relay resolved the class from. Only a declared `read` is
+/// checked: `mutate` is strictest and unspecified makes no claim. An unknown name
+/// is not a mismatch; it is `unsupported` later. Raw Exec is always `mutate`.
 fn class_mismatch(task: &TaskRequest, templates: &TemplateSet) -> bool {
     if task.risk_class() != RiskClass::Read {
         return false;
@@ -798,33 +701,19 @@ fn failure_result(task_id: String, stderr: &[u8]) -> TaskResult {
     not_executed(task_id, Outcome::Failure, stderr)
 }
 
-/// The stderr reason on an admission-rejected Task (issue #338).
-///
-/// A fixed string, like [`UNSUPPORTED_REASON`]: it carries no attacker- or
-/// operator-controlled bytes. It says plainly that nothing ran and the Task is
-/// safe to retry once the daemon has capacity — the daemon's local in-flight
-/// backstop tripped, not Policy.
+/// The stderr reason on a Task refused at the daemon's in-flight backstop. A fixed
+/// string, like [`UNSUPPORTED_REASON`], carrying no caller-controlled bytes.
 pub(crate) const OVERLOADED_REASON: &str =
     "daemon at its concurrent-Task backstop; nothing executed, Policy was not consulted, \
      and this Task was neither deduplicated nor cancel-registered — safe to retry";
 
 /// Synthesizes the `OUTCOME_FAILURE` result for a Task refused at admission
-/// because the daemon is already at its in-flight backstop (issue #338).
-///
-/// Reuses `OUTCOME_FAILURE` (there is no "overloaded" wire outcome and adding
-/// one is a `/proto` change out of scope here) with the never-executed exit
-/// code `-1`, mirroring `failure_result`/`unsupported_result`. The Task is
-/// deliberately *not* recorded in the DedupStore or the CancelRegistry: it
-/// never ran, so a later re-send must be free to execute (ADR-0004 at-most-once
-/// is about not running twice, not about refusing a retry of something that
-/// never ran once).
+/// because the daemon is already at its in-flight backstop. `OUTCOME_FAILURE`, as
+/// the proto has no overloaded outcome. Deliberately not recorded in the dedup
+/// store or cancel registry: it never ran, so a re-send must be free to execute.
 pub(crate) fn overloaded_result(task_id: String) -> TaskResult {
     failure_result(task_id, OVERLOADED_REASON.as_bytes())
 }
-
-// format_facts_as_kv (the `system.facts` stdout encoding) moved to
-// `operations::system_facts` with the issue #289 registry refactor — it is
-// consumed by the `system.facts` handler in `operations::registry`.
 
 // ---------------------------------------------------------------------------
 // Tests — pipeline acceptance criteria (a)–(e) Rust-half
@@ -832,7 +721,7 @@ pub(crate) fn overloaded_result(task_id: String) -> TaskResult {
 
 /// Test-only: the per-process [`Services`] bundle for a test that dispatches a
 /// Task — the given Policy and dedup store, no Template Operations, and a
-/// fresh scheduler, exactly what each such test used to build separately.
+/// fresh scheduler.
 #[cfg(test)]
 fn test_services(policy: Policy, dedup: DedupStore) -> Services {
     Services {
@@ -3973,26 +3862,13 @@ allowed_args = [["*"]]
 }
 
 // ---------------------------------------------------------------------------
-// Property tests (issue #218) — bounded proptest fuzzing of the dispatch
-// pipeline, the risk-class/timeout helpers, and the Operation validators.
+// Property tests — bounded proptest fuzzing of the dispatch pipeline, the
+// risk-class/timeout helpers, and the Operation validators.
 // ---------------------------------------------------------------------------
 //
-// Red-team posture: this suite ATTACKS the dedup -> schedule -> Policy ->
-// execute pipeline for panics and invariant violations. It asserts only
-// invariants the pipeline already implements — a Deny never reaches the
-// runner, the gate-allowed argv is byte-identical to the runner-received
-// argv (ADR-0001), at-most-once dedup (ADR-0004), the strict risk-class lane
-// (ADR-0012), and the bounded timeout — and never changes dispatch, the
-// scheduler, or the validators. A drift between an assertion and the real
-// behavior is a TEST bug — fix the test, never the production code.
-//
-// Regression seeds are tracked, not ignored (#259): commit
-// `daemon/proptest-regressions/` files with the fix; the full rule is in
-// `policy.rs`'s `mod proptests` header.
-//
-// This module is a sibling of `mod tests` above; it never edits it and
-// builds its own fixtures and its own self-cleaning temp-dir helper rather
-// than sharing the `crate::test_support::TempDir` that sibling uses.
+// Asserts only what the pipeline implements (Deny never reaches the runner, the
+// allowed argv is the argv run, at-most-once, the strict lane, the bounded
+// timeout); a drift is a test bug. Seed rules: `relay-policy/src/proptests.rs`.
 #[cfg(test)]
 mod proptests {
     use std::fs;
@@ -4405,7 +4281,7 @@ mod proptests {
 }
 
 // ---------------------------------------------------------------------------
-// The Node's own record of Policy decisions (#888): one `relay_daemon::allow`
+// The Node's own record of Policy decisions: one `relay_daemon::allow`
 // event per Allow, a `relay_daemon::deny` event per Deny, never argv.
 // ---------------------------------------------------------------------------
 
@@ -4936,12 +4812,9 @@ allow = ["^/bin/echo .+$"]
 }
 
 // ---------------------------------------------------------------------------
-// The Raw Exec gate (#898): Policy decides in `gate_and_invoke_raw_exec`, not in
-// `run_raw_exec`. These tests moved here from the relay-ops runner's own test
-// module, with their assertions unchanged, because the gate they exercise moved.
-// Only their setup and invoke lines changed: they build a Task and go through
-// `dispatch_with_runner` with the real `execute`, instead of calling
-// `run_raw_exec` with a Policy.
+// The Raw Exec gate: Policy decides in `gate_and_invoke_raw_exec`, not in
+// `run_raw_exec`, so these tests go through `dispatch_with_runner` with the real
+// `execute`.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -5209,23 +5082,12 @@ allow = ["^/bin/echo hello$"]
 }
 
 // ---------------------------------------------------------------------------
-// Plan and apply agree (#898, ADR-0011): for every generated request, the
-// `PolicyQuery` verdict equals what the real apply path decides, and the argv a
-// Raw Exec runs is the argv Policy allowed.
+// Plan and apply agree (ADR-0011): for every generated request, the `PolicyQuery`
+// verdict equals what the apply path decides, and the argv a Raw Exec runs is the
+// argv Policy allowed.
 //
-// Hermetic by fixture. No generated case reaches `execute` or spawns anything:
-// Raw Exec, service.restart, pkg.install and the Template all go through the
-// recording runner. The only host contact is (i) `file.read`'s one read-only
-// `open(2)` of `/nonexistent/relay-plan-apply`, the single path the fixture
-// allows, which fails with ENOENT -> `Outcome::Failure` (the layer-2 recheck is
-// never reached), (ii) `pkg.install`'s `detect_package_manager()`, three
-// read-only `Path::exists` probes; with no package manager it returns Failure
-// without calling the runner, and (iii) a `disk.usage` case's layer-2 read-only
-// open of its generated path. Plan and apply still agree there: `disk.usage`
-// has no deny, so the re-check of a resolved target cannot deny it, and a
-// failed open is a Failure, not a denial. No assertion depends on file
-// contents, on which package manager the host has, or on whether the runner
-// was called for an allowed case.
+// Hermetic: nothing spawns, host contact is read-only, and no assertion depends
+// on file contents or the host's package manager.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

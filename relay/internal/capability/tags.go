@@ -160,10 +160,9 @@ func newTagWriter(control *Control, nodes TagNodeReader, rec TagWriteRecorder) *
 // nothing. A Node already in the requested state is reported in Unchanged and
 // records nothing; when every Node is, nothing is recorded at all.
 //
-// Authorization runs first, so a refused caller learns nothing about the label
-// rules. Every refusal (role, human-only, a label that is not a well-formed
-// tag, no Node, more than MaxTagWriteNodes Nodes, an unknown Node, the 64-tag
-// cap) is audited as a refusal through refuseControl. A store conflict (ErrTagChanged) changed nothing and
+// Authorization runs first, so a refused caller learns nothing about the label rules. Every
+// refusal (role, human-only, malformed tag, no Node, too many or unknown Nodes, the 64-tag
+// cap) is audited through refuseControl; a store conflict (ErrTagChanged) changed nothing and
 // is returned unaudited. No step-up evidence is consulted.
 func (w *TagWriter) WriteTag(ctx context.Context, p Principal, req TagWrite) (TagWriteResult, error) {
 	if w.nodes == nil || w.rec == nil {

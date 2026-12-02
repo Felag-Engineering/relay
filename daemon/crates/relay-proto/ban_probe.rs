@@ -2,7 +2,7 @@
 //!
 //! Compiled only with `--features ban-probe`, so never part of a normal build.
 //! `scripts/clippy-ban-probe.sh` lints the workspace with that feature and
-//! requires clippy to report `disallowed_methods` on EXACTLY the lines ending in
+//! requires clippy to report `disallowed_methods` on exactly the lines ending in
 //! the marker below. The `libc::` and `tokio::` entries of the shared clippy.toml
 //! name crates this one does not depend on: `libc::` entries are proven in
 //! `relay-policy` and `relay-ops`, `tokio::` entries in `relay-exec` and `relay-ops`.

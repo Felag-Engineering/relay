@@ -29,16 +29,12 @@ use crate::log_field;
 const RENEW_FRACTION_MIN: f64 = 0.5;
 const RENEW_FRACTION_MAX: f64 = 0.75;
 
-// FIX B (FIND-2): When the cert is already past its renewal window (overdue), spread
-// the first renewal over this wider window rather than ~60 s to prevent a fleet
-// that all went overdue during a single Relay outage from stampeding the Relay
-// simultaneously on recovery.
+// An overdue cert spreads its first renewal over this wider window, so a fleet that
+// went overdue during one Relay outage does not stampede the Relay on recovery.
 const OVERDUE_JITTER_MAX_SECS: u64 = 600; // 10 minutes
 
-// Hard ceiling for the compute_retry_backoff formula. The effective maximum produced
-// by that formula is ~36 min (base 1800 s × 1.2 jitter scale), not 1 hour — this
-// ceiling is never reached in practice but guards against future formula changes.
-// FIX C (FIND-3): comment now agrees with the actual ~36 min effective cap.
+// Hard ceiling for compute_retry_backoff. The formula's effective maximum is ~36 min
+// (base 1800 s × 1.2 jitter scale); this only guards against a formula change.
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(3600);
 
 /// Parses the first certificate in `cert_pem` and returns `(not_before, not_after)`
@@ -100,12 +96,8 @@ pub(crate) fn compute_renew_delay(
 /// Reconciles the `node_id` echoed in a `RenewResponse` against the identity the
 /// Node presented.
 ///
-/// - Empty `received` → the Relay declined to echo the id; keep the `presented`
-///   one. (Propagating `""` would trip the `node_id != current.node_id` guard in
-///   [`perform_renewal_with`] and turn every renewal into a permanent failure
-///   loop until the cert expires — a fleet-wide outage from an omitted field.)
-/// - Non-empty and equal → accept it.
-/// - Non-empty and different → a genuine mismatch; refuse (fail closed).
+/// An empty `received` keeps the `presented` id: propagating `""` would fail
+/// every renewal until the cert expired. A different non-empty id is refused.
 fn confirm_node_id(presented: String, received: String) -> Result<String, EnrollError> {
     if received.is_empty() || received == presented {
         Ok(presented)
@@ -118,12 +110,11 @@ fn confirm_node_id(presented: String, received: String) -> Result<String, Enroll
 }
 
 /// Performs a single renewal using the provided `renewer` closure (dependency-injection
-/// seam for testing). Mirrors the shape of `ensure_enrolled_with` in enroll.rs.
+/// seam for testing).
 ///
 /// `renewer` receives the new CSR PEM and returns `(node_id, cert_pem, ca_bundle_pem)`.
-/// If `node_id` from the response does not match `current.node_id`, this function
-/// logs the mismatch and returns `Err` WITHOUT writing anything to disk — the more
-/// restrictive option (ADR-0006: identity = verified client cert CN, never self-reported).
+/// A `node_id` mismatch returns `Err` without writing anything to disk (ADR-0006:
+/// identity is the verified client cert, never self-reported).
 pub(crate) async fn perform_renewal_with<F, Fut>(
     state_dir: &Path,
     current: &Identity,
@@ -151,10 +142,8 @@ where
         });
     }
 
-    // FIX A (FIND-1 + FIND-3): Verify the returned cert's SubjectPublicKeyInfo
-    // corresponds to the freshly generated keypair. A mismatch would mean the Relay
-    // returned a cert for a different key — which would lock this Node out of mTLS.
-    // Fail closed: keep the current working identity rather than persisting a broken one.
+    // A returned cert for a different key would lock this Node out of mTLS: keep the
+    // current working identity rather than persisting a broken one.
     if let Err(e) = cert_pubkey_matches_key(&cert_pem, &key_pem) {
         error!(
             error = log_field::untrusted(&e.to_string()),
@@ -185,15 +174,10 @@ where
 /// the cert is 50–75% through its lifetime, then calling `Enrollment.Renew` over
 /// the existing mTLS channel.
 ///
-/// On RPC failure, retries with bounded jittered backoff (~24–36 min; see
-/// `compute_retry_backoff`). Never gives up while the cert still has time remaining:
-/// the large renewal margin (3.5–7 days before expiry for a 14-day cert) provides
-/// room for extended outages.
-///
-/// The renewed identity is written atomically to `state_dir` and is authoritative
-/// for the next `connect_mtls` call (process restart or reconnect). The live mTLS
-/// session continues with the old cert until then — TLS does not re-validate certs
-/// mid-session and the renewal margin ensures no gap (ADR-0006 Amendment 3).
+/// On RPC failure, retries with bounded jittered backoff (`compute_retry_backoff`)
+/// while the cert has time remaining. The renewed identity is written atomically
+/// and used from the next `connect_mtls`;
+/// the live session keeps the old cert until then (ADR-0006, certificate renewal).
 pub async fn run(channel: Channel, state_dir: PathBuf, mut identity: Identity) {
     loop {
         // Parse the current cert validity to compute the renewal delay.

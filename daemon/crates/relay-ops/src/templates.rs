@@ -1,52 +1,20 @@
-//! Local Template Operation loading — the distribution-less half of the
-//! template tier (ADR-0021, ADR-0002 trust root).
+//! Local Template Operation loading (ADR-0021; invariant 2 applies verbatim).
 //!
-//! Templates load from **root-owned local files beside `policy.toml`**, never
-//! over the wire: the Relay may *read* a Node's template set (that is what the
-//! fingerprint and the reported descriptors are for) but can never author or
-//! modify it. ADR-0002's model applies to templates verbatim — widening a
-//! Node's vocabulary requires local or out-of-band access (config management,
-//! SSH), exactly like widening its Policy.
+//! Templates load from root-owned local files beside `policy.toml`, never over
+//! the wire: the Relay may read a Node's template set (its fingerprint and
+//! descriptors) but never author or modify it. Layout and the template-pack
+//! convention (one level of pack directories under `RELAY_TEMPLATE_DIR`; deeper
+//! directories skipped with a warning) are in `docs/operations/template-packs.md`.
 //!
-//! # Layout and the template-pack convention
+//! Fail-closed, whole-set: an insecure file, a parse error, a template shadowing
+//! a Native Operation or a duplicate name fails the whole set, because a partial
+//! vocabulary silently changes what a Node answers. An unloadable set leaves no
+//! Template Operations and reports [`UNLOADABLE_FINGERPRINT`], visible fleet-wide.
 //!
-//! ```text
-//! /etc/relay-daemon/
-//!   policy.toml                     # the Node's Policy (ADR-0002)
-//!   templates.d/                    # the template root (RELAY_TEMPLATE_DIR)
-//!     local.toml                    # loose operator-authored file
-//!     relay-read/                   # a PACK: installed and versioned as a unit
-//!       catalog.toml
-//! ```
-//!
-//! A **template pack** is one immediate subdirectory of the template root,
-//! installed and versioned as a unit (the shipped read catalog, ADR-0021, is
-//! the first one). Loose `*.toml` files directly in the root are equally valid for
-//! an operator's own templates. Nesting stops there: a directory inside a pack
-//! is skipped with a warning rather than silently traversed, so what loads is
-//! always exactly what an operator can see in two levels of `ls`.
-//!
-//! # Fail-closed, whole-set
-//!
-//! Every failure mode — an insecure file, a parse error, a template that would
-//! shadow a Native Operation, a duplicate name — fails the **whole set**, not
-//! just the offending file. A partial vocabulary is the dangerous outcome: it
-//! silently changes which Operations a Node answers while looking healthy. An
-//! unloadable set leaves the Node with **no** Template Operations (every
-//! template dispatch reports `unsupported`) and reports the
-//! [`UNLOADABLE_FINGERPRINT`] sentinel, so the failure is visible fleet-wide in
-//! the registry instead of hiding as a plausible-looking hash.
-//!
-//! # File hardening
-//!
-//! Each template file is opened and validated exactly like the Policy file
-//! (`policy::load_policy`), through the one shared open both
-//! loaders use (`hardened_open`): a single descriptor, `O_NOFOLLOW`
-//! (symlinks refused), `O_NONBLOCK` (a FIFO cannot stall the daemon at boot),
-//! `fstat` on that descriptor for regular-file/mode/owner checks, and the bytes
-//! read from the same descriptor — so the bytes validated are the bytes loaded.
-//! Directory entries are typed with `DirEntry::file_type` (an `lstat`, no
-//! follow), so a symlinked file or pack is refused before it is ever opened.
+//! Each file goes through the same `hardened_open` as the Policy file: one
+//! descriptor, `O_NOFOLLOW`, `O_NONBLOCK`, `fstat` checks, and the bytes read from
+//! that descriptor. Directory entries are typed by `lstat`, so a symlinked file or
+//! pack is refused before it is opened.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -193,7 +161,7 @@ impl TemplateSet {
         }
     }
 
-    /// The fail-closed set: loading failed, so this Node has NO Template
+    /// The fail-closed set: loading failed, so this Node has no Template
     /// Operations and says so loudly via [`UNLOADABLE_FINGERPRINT`].
     pub fn unloadable() -> TemplateSet {
         TemplateSet {
@@ -244,7 +212,7 @@ impl TemplateSet {
                     source,
                 })?;
                 // The native vocabulary is frozen (ADR-0021) and is resolved
-                // FIRST at dispatch: a template that shares a native name could
+                // first at dispatch: a template that shares a native name could
                 // never run, so accepting it would only mislead. Refuse it.
                 if REGISTRY.iter().any(|e| e.name == op.name()) {
                     return Err(TemplateLoadError::ShadowsNativeOperation {
@@ -395,21 +363,12 @@ pub struct TemplateLintReport {
     pub path_slot_names: Vec<String>,
 }
 
-/// Lints every template file under `root`, collecting **all** findings rather
-/// than failing closed on the first bad file.
+/// Lints every template file under `root`, collecting all findings in one pass,
+/// unlike the fail-closed [`TemplateSet::load`].
 ///
-/// Contrast [`TemplateSet::load`], which is fail-closed for runtime loading
-/// (one bad file ⇒ no vocabulary at all): a pipeline linter needs to report
-/// every problem in one pass. This mirrors exactly the `lint` vs
-/// `from_toml_str` split on the Policy side.
-///
-/// Like `policy check`'s Policy read, the linter **does not apply the runtime
-/// ownership/mode gate**: it runs pre-deployment on a non-root IaC checkout,
-/// where those checks (a runtime-load concern, re-applied by the daemon on the
-/// Node) would spuriously reject a perfectly good file. Symlinks are still
-/// refused — a symlinked template in the repo is a finding wherever it is read.
-///
-/// A missing root is not a finding: "no templates" is a valid configuration.
+/// Like `policy check`, it skips the runtime ownership/mode gate (it runs on a
+/// non-root IaC checkout; the daemon re-applies the gate on load) but still
+/// refuses symlinks. A missing root is not a finding: no templates is valid.
 pub fn lint_dir(root: &Path) -> TemplateLintReport {
     let mut report = TemplateLintReport::default();
 
@@ -691,7 +650,7 @@ fn read_hardened(path: &Path) -> Result<Vec<u8>, TemplateLoadError> {
         });
     }
 
-    // Read from the SAME descriptor that was validated above (closes the
+    // Read from the same descriptor that was validated above (closes the
     // metadata/read TOCTOU race), bounded by the cap regardless of what fstat
     // reported — a file that grows between fstat and read is truncated at the
     // cap and then fails the size check below rather than being read whole.
@@ -724,10 +683,7 @@ fn read_hardened(path: &Path) -> Result<Vec<u8>, TemplateLoadError> {
 ///   <relative path> "\0" <byte length in decimal> "\n" <raw bytes>
 /// ```
 ///
-/// Length-prefixing the bytes and NUL-terminating the path make the encoding
-/// injective: no rename or content edit can produce another set's stream.
-/// Like the Policy fingerprint, this is over raw bytes — a cosmetic edit
-/// changes it, which is exactly the drift signal policy-as-code needs.
+/// Length-prefixed and NUL-terminated, so injective; over raw bytes, so drift-exact.
 fn fingerprint_files(files: &[(String, PathBuf, Vec<u8>)]) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(FINGERPRINT_DOMAIN);
@@ -1305,7 +1261,7 @@ body = "df -PT"
     /// *accepted* modes, so it cannot be silently tightened into refusing files
     /// the daemon must load (`0o022` widened to `0o023` or `0o222` fails closed
     /// — loud in operation, but invisible in a suite that only tests refusal).
-    /// Shaped after `policy.rs`'s `loader_accepts_secure_modes`, and like it,
+    /// Shaped after relay-policy's `loader_accepts_secure_modes`, and like it,
     /// the fixture is owned by the test runner rather than root, so it also
     /// exercises the loader's `uid == geteuid()` ownership branch.
     ///

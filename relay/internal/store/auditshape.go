@@ -10,15 +10,9 @@ import (
 
 // auditTSCanonicalGlob matches exactly the fixed-width ts migration 0024
 // produces and formatAuditTime writes: 30 characters, UTC "Z", nine
-// fractional digits. One spelling of "already converted", shared by the
-// migration's skip gate, this detector, and
-// TestAudit_StoredTimestampIsFixedWidth, so the writer and the migration
-// cannot disagree about it.
-//
-// GLOB is a whole-string match in SQLite and "." is a literal in GLOB syntax,
-// so this is the exact canonical form and not an approximation of it —
-// unlike length(ts) = 30, which "2026-01-01T00:00:01.1234+05:30" also
-// satisfies.
+// fractional digits. GLOB is a whole-string match with "." literal, so this is
+// exact where length(ts) = 30 is not. The migration, this detector and
+// TestAudit_StoredTimestampIsFixedWidth share it.
 const auditTSCanonicalGlob = `[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]Z`
 
 // auditTSShapeGlob matches every shape the writer could ever have produced:
@@ -56,62 +50,14 @@ type auditShapeAlert struct {
 	sampleTS   string
 }
 
-// warnOnLegacyAuditTimestamps logs, at Warn, if the audit table holds
-// pre-0024 timestamps — the binary-rollback case.
-//
-// WHY IT EXISTS: migrate deliberately tolerates a database newer than the
-// binary, so an operator can roll a Relay back onto a converted table,
-// and that older Relay writes trimmed ts values into it. Those rows sort to
-// the end of their second instead of their right place, a pagination cursor
-// landing on one mis-seeks, and a paged read over the mixed table silently
-// DROPS rows (TestAuditQuery_MixedFormatRowsAreSkipped pins that).
-//
-// ROLL-FORWARD DOES NOT SELF-HEAL. Version 24 is already recorded in
-// schema_migrations and migrate selects by PRESENCE, so upgrading again
-// re-runs nothing. Without this the symptom is entirely silent: no error, no
-// failed query, just an audit trail that is quietly in two formats. This
-// function is what turns it into a log line. The line carries no repair
-// statement: the table refuses UPDATE.
-//
-// THREE STEPS, AND THE MIDDLE ONE IS WHY THERE IS A TABLE FOR IT (0025):
-//
-//  1. If no alert is recorded, read the most recently INSERTED rows —
-//     auditShapeCheckRows of them — and check their stored shape. Rows a
-//     rolled-back binary wrote are by construction the ones most recently
-//     inserted, so this window sees them without any assumption about clocks:
-//     it is ORDER BY rowid DESC, not ORDER BY ts DESC, because a backwards
-//     clock step around the rollback would push those rows below a hundred
-//     canonical ones in ts order and out of a ts-ordered window. Measured at
-//     0.2 ms on a 10-million-row table (the LIMIT bounds it, not the table).
-//     If it sees any, warn and RECORD the alert.
-//
-//  2. If an alert IS recorded, the window is no longer trustworthy — it
-//     scrolls, and ordinary traffic buries the offending rows within a
-//     hundred appends, which is how the windowed-only version of this
-//     detector went permanently silent while the damage stayed. So ask the
-//     exact question instead: does ANY row fail the canonical GLOB.
-//
-//  3. If the exact question says no, the operator has run the repair: clear
-//     the alert and say so at Info. A detector that kept warning after the
-//     remedy is one an operator learns to ignore.
-//
-// The exact question is only asked at step 2 because it cannot use an index —
-// nonconforming values are interleaved with canonical ones rather than
-// forming a range — so on a clean table it scans the whole index to conclude
-// "none": measured 0.62 s at 1 million rows and 6.4 s at 10 million, against
-// 0.2 ms for the window. A flagged database pays that once per boot until it
-// is repaired, which is the right place for it; a healthy one never pays it.
-//
-// NEVER A STARTUP GATE. It returns nothing. Every failure — the read, the
-// scan, the alert write, the alert clear — is logged at Warn and Open carries
-// on. Refusing to start over a DIAGNOSTIC would invert migrate's
-// tolerate-a-newer-database posture, and is the same reasoning that rejected
-// a CHECK constraint or an aborting trigger on INSERT here: a Relay that cannot
-// write an audit record cannot dispatch, so bricking the control plane on
-// rollback would be worse than the ordering defect. (The append-only triggers block
-// only UPDATE and DELETE, never INSERT, for the same reason.) This
-// repairs no audit row and asserts nothing; the only thing it writes is its
-// own alert.
+// warnOnLegacyAuditTimestamps logs at Warn if the audit table holds pre-0024
+// timestamps, written by a rolled-back binary; they mis-sort and make a paged
+// read drop rows (TestAuditQuery_MixedFormatRowsAreSkipped), and a roll
+// forward re-runs nothing. With no alert recorded it checks the newest
+// auditShapeCheckRows rows and records an alert on a hit; with one recorded it
+// asks the whole table, and clears the alert when no row remains. It is never
+// a startup gate: every failure is logged and Open carries on, and the only
+// thing it writes is its own alert.
 func warnOnLegacyAuditTimestamps(ctx context.Context, db *sql.DB, logger *slog.Logger) {
 	alert, err := readAuditShapeAlert(ctx, db)
 	if err != nil {
@@ -129,9 +75,7 @@ func warnOnLegacyAuditTimestamps(ctx context.Context, db *sql.DB, logger *slog.L
 			return
 		}
 		if err := raiseAuditShapeAlert(ctx, db, observed); err != nil {
-			// Worth its own line: the warning below still fires on this
-			// boot, but without the alert row it would not fire on the next
-			// one once these rows leave the window.
+			// Without the alert row the warning stops once these rows leave the window.
 			logger.Warn("could not record the audit timestamp alert, so this warning may not survive the next hundred appends", "error", err)
 		}
 		logger.Warn(legacyTSWarnMsg,
@@ -171,35 +115,12 @@ func warnOnLegacyAuditTimestamps(ctx context.Context, db *sql.DB, logger *slog.L
 func windowHoldsLegacyTimestamps(ctx context.Context, db *sql.DB) (legacyTSObservation, error) {
 	var obs legacyTSObservation
 
-	// THE SHAPE IS DECIDED IN SQL, NOT IN GO, and that is not a style choice.
-	// ts is declared TIMESTAMP, so modernc.org/sqlite parses the column's
-	// text into a time.Time on scan and database/sql re-renders it into a Go
-	// string as TRIMMED RFC3339Nano: a canonical 30-character stored value
-	// arrives here as the 20-character "2026-01-01T00:00:01Z". A detector
-	// that measured THAT would report every row of a perfectly converted
-	// table as nonconforming. The GLOB runs inside SQLite against the stored
-	// bytes, and CAST(ts AS TEXT) is an expression rather than a column
-	// reference, so it carries no decltype for the driver to act on — which
-	// is how the sample in the log line is the operator's actual bytes. Same
-	// driver behaviour that broke the pagination cursor.
-	//
-	// ORDER BY rowid DESC is INSERTION order, which is exactly "what was
-	// written most recently" — the rows a rolled-back binary just wrote — and
-	// unlike ts DESC it assumes nothing about the clock. It reads
-	// auditShapeCheckRows table rows in reverse and decodes two columns of
-	// each, never the retained output blobs.
-	//
-	// THE PREMISE, stated because it is not a property of rowid in general:
-	// this holds because `audit` is append-only, and that is
-	// enforced by trigger (UPDATE and DELETE are refused) rather than by
-	// convention. Nothing in this repo VACUUMs it or names a rowid on insert,
-	// so rowids are assigned in ascending order and never reused. SQLite reuses
-	// the highest rowid after the highest row is deleted, which would put a
-	// NEWER row below older ones and hide it from this window. Retention
-	// is the obvious future violator, and must seal and archive whole prefixes
-	// of the chain: deleting oldest-first stays safe, deleting newest or
-	// emptying the table does not. Anything that starts removing audit rows
-	// must replace the triggers and re-check this window.
+	// The shape is decided in SQL against the stored bytes: the driver re-renders
+	// a scanned TIMESTAMP as trimmed RFC3339Nano, so a Go-side check would flag
+	// every canonical row. ORDER BY rowid DESC is insertion order, independent of
+	// the clock. That holds only while `audit` is append-only (its triggers refuse
+	// UPDATE and DELETE) and rowids are never reused: anything that removes audit
+	// rows, such as retention, must delete oldest-first and re-check this window.
 	rows, err := db.QueryContext(ctx,
 		`SELECT audit_id, CAST(ts AS TEXT), ts GLOB ? FROM audit ORDER BY rowid DESC LIMIT ?`,
 		auditTSCanonicalGlob, auditShapeCheckRows)
@@ -225,10 +146,9 @@ func windowHoldsLegacyTimestamps(ctx context.Context, db *sql.DB) (legacyTSObser
 	return obs, rows.Err()
 }
 
-// anyLegacyAuditTimestamp is the exact question, asked of the whole table:
-// does any row fail the canonical GLOB. See warnOnLegacyAuditTimestamps for
-// what it costs and why only a database already known to have been mixed
-// pays it.
+// anyLegacyAuditTimestamp asks the whole table whether any row fails the
+// canonical GLOB. It cannot use an index, so only a database with a recorded
+// alert pays for it.
 func anyLegacyAuditTimestamp(ctx context.Context, db *sql.DB) (bool, error) {
 	var exists int
 	if err := db.QueryRowContext(ctx,
@@ -242,9 +162,7 @@ func anyLegacyAuditTimestamp(ctx context.Context, db *sql.DB) (bool, error) {
 // recorded — the state every healthy database is in.
 func readAuditShapeAlert(ctx context.Context, db *sql.DB) (*auditShapeAlert, error) {
 	var a auditShapeAlert
-	// observed_at is read through CAST for the same reason the ts sample is:
-	// the column is declared TIMESTAMP, and a plain scan would hand back the
-	// driver's re-rendering rather than what was written.
+	// CAST, so the scan returns the written text, not the driver's re-rendering.
 	err := db.QueryRowContext(ctx,
 		`SELECT CAST(observed_at AS TEXT), sample_audit_id, sample_ts FROM audit_shape_alert WHERE id = 1`).
 		Scan(&a.observedAt, &a.sampleID, &a.sampleTS)

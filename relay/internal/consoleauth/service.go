@@ -34,21 +34,17 @@ const (
 	MethodPassword = "console_password"
 
 	// MethodOIDC is the human browser flow against a configured provider.
-	// Reserved here so the audit vocabulary is settled; the flow itself is
-	// spec 12's optional half and is not built in this change.
+	// Reserved so the audit vocabulary is settled; the flow (spec 12's
+	// optional half) is not built.
 	MethodOIDC = "console_oidc"
 )
 
 var (
-	// ErrBadCredentials is THE login failure. Every way a sign-in can fail
-	// that is not a throttle returns exactly this: an unknown name, a
-	// disabled Account, a machine Account, an Account with no local password,
-	// a corrupt stored hash, and a wrong password.
-	//
-	// One error, one message, one code path — because spec 12 requires a
-	// wrong username and a wrong password to be indistinguishable, and the
-	// most reliable way to guarantee that is to make it impossible to write a
-	// caller that tells them apart.
+	// ErrBadCredentials is the login failure. Every way a sign-in can fail that is not a throttle
+	// returns exactly this: an unknown name, a disabled Account, a machine Account, an Account with
+	// no local password, a corrupt stored hash, and a wrong password. Spec 12 requires a wrong
+	// username and a wrong password to be indistinguishable; one error makes it impossible to write
+	// a caller that tells them apart.
 	ErrBadCredentials = errors.New("consoleauth: invalid credentials")
 
 	// ErrNotConfigured means no local password credential exists anywhere yet.
@@ -103,9 +99,9 @@ type Attempt struct {
 	Source string
 
 	// Existing is the session identifier the browser already presented, if
-	// any. It is RETIRED on a successful sign-in — the session-fixation
-	// control (spec 12), because an identifier that survives the
-	// authentication boundary may have been planted before it.
+	// any. It is retired on a successful sign-in, the session-fixation
+	// control (spec 12): an identifier that survives the authentication
+	// boundary may have been planted before it.
 	Existing SessionID
 }
 
@@ -116,14 +112,12 @@ type LoginEvent struct {
 	// KindStepUpThrottled.
 	Kind string
 
-	// Account and AccountID identify the acting Account. Both are empty on a
-	// failed or throttled SIGN-IN, ALWAYS — including a failure against an
-	// Account that exists: nobody proved anything, so the verified lane names
-	// nobody. SubmittedName below carries the claim, in the asserted lane, and
-	// on a sign-in failure only when it is a real Account's name (D19).
-	// On every step-up kind they name the session's own Account, which the
-	// session already authenticated: a refused step-up reveals nothing the
-	// session holder does not know, and says nothing about typed text.
+	// Account and AccountID identify the acting Account. Both are always empty on a
+	// failed or throttled sign-in, including a failure against an Account that
+	// exists: nobody proved anything, so the verified lane names nobody.
+	// SubmittedName below carries the claim, in the asserted lane, and on a sign-in
+	// failure only when it is a real Account's name (D19). On every step-up kind
+	// they name the session's own Account, which the session already authenticated.
 	Account   string
 	AccountID string
 	Role      string
@@ -175,24 +169,14 @@ type Service struct {
 	log          *slog.Logger
 }
 
-// ThrottledFloor is the least time a throttled sign-in refusal takes,
-// measured from the start of Login.
-//
-// It exists for D19: Login looks the typed name up before the throttle check
-// (the audit record must carry an existing Account's name), and on the
-// throttled branch that lookup is the only Account-dependent work before the
-// refusal. A found row costs a little more than no row, so without a floor
-// repeated 429 timings could reveal whether a name is an Account. The floor
-// sits well above a registry lookup's normal cost, so the refusal's duration
-// does not depend on what the lookup found.
-//
-// It is deliberately NOT KDF work: the throttle exists partly to cap KDF
-// cost, and burning a derivation on a refusal would make throttling a CPU
-// amplifier. It covers only the throttled branch. It does not cover the failed
-// branch, which the KDF dominates, nor a lookup slower than the floor itself.
+// ThrottledFloor is the least time a throttled sign-in refusal takes, measured from the start of
+// Login. Login looks the typed name up before the throttle check (D19), and a found row costs a
+// little more than none, so without a floor repeated 429 timings could reveal whether a name is
+// an Account. It is deliberately not KDF work, which would make throttling a CPU amplifier. It
+// covers only the throttled branch; the failed branch is dominated by the KDF.
 const ThrottledFloor = 50 * time.Millisecond
 
-// now reads the SESSION STORE's clock, never one of its own. See Store.Now:
+// now reads the session store's clock, never one of its own. See Store.Now:
 // two clocks that can disagree about a session's age is how a step-up check
 // silently passes when it should not.
 func (s *Service) now() time.Time { return s.sessions.Now() }
@@ -231,15 +215,11 @@ func sleepFor(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// WithStepUpWindow overrides how recently a human must have proved presence
-// for a step-up-gated action. Non-positive keeps the default; a value above
-// MaxStepUpWindow is clamped to it, as defence in depth for any caller that
-// skips the composition root's own clamp.
-//
-// This is file-only Relay configuration (spec 11, invariant 11): the
-// composition root reads it at startup and there is no code path from any
-// request to this option. An admin who could widen their own step-up window
-// has removed the control.
+// WithStepUpWindow overrides how recently a human must have proved presence for a
+// step-up-gated action. Non-positive keeps the default; a value above MaxStepUpWindow is clamped
+// to it, as defence in depth. It is file-only Relay configuration (spec 11, invariant 11): no
+// request reaches this option, since an admin who could widen their own window has removed the
+// control.
 func WithStepUpWindow(d time.Duration) ServiceOption {
 	return func(s *Service) {
 		if d > 0 {
@@ -250,10 +230,9 @@ func WithStepUpWindow(d time.Duration) ServiceOption {
 
 // NewService constructs the Console's authentication service.
 //
-// It warms the password timing verifier at construction. That is not an
-// optimisation: it is what keeps the FIRST unknown-username sign-in from
-// being measurably slower than every later one, which would leak exactly the
-// fact the no-enumeration rule exists to hide.
+// It warms the password timing verifier at construction, so the first
+// unknown-username sign-in is not measurably slower than every later one,
+// which would leak exactly what the no-enumeration rule hides.
 func NewService(
 	accts accounts.Repository,
 	passwords accounts.PasswordRepository,
@@ -284,26 +263,13 @@ func NewService(
 // itself.
 func (s *Service) StepUpWindow() time.Duration { return s.stepUpWindow }
 
-// Login authenticates a, issues a session, and returns its identifier.
-//
-// # The shape of this function is the security property
-//
-// Every failure path below does the same three things in the same order —
-// burn a KDF run, record the failure, audit, return ErrBadCredentials — so
-// that an unknown username, a disabled Account, a machine Account, an Account
-// with no password, a corrupt hash, and a wrong password are indistinguishable
-// in message and in timing. The temptation to short-circuit any of them (an
-// early return for "no such account" is the obvious one) is the bug this
-// arrangement exists to prevent.
-//
-// The audit trail is the one place that tells them apart, and only as D19
-// says: a failure records the typed name when it is an existing Account's and
-// no typed text otherwise. That existence lookup runs first, on every attempt
-// and before anything branches on its result. What that does and does not
-// buy: the lookup is unconditional; the throttled branch is padded to
-// ThrottledFloor so a found row cannot be told from no row by how fast the
-// refusal returns; the failed branch is dominated by the KDF, and still has
-// a GetPassword asymmetry for an enabled human Account.
+// Login authenticates a, issues a session, and returns its identifier. Every failure path burns a
+// KDF run, records the failure, audits and returns ErrBadCredentials, so every cause it names is
+// indistinguishable in message and timing; an early return for "no such account" is the bug this
+// shape prevents. Only the audit trail tells them apart (D19): the typed name is recorded when it
+// is an existing Account's. That lookup runs first, unconditionally, and the throttled branch is
+// padded to ThrottledFloor. Residual: the failed branch still has a GetPassword asymmetry for an
+// enabled human Account.
 func (s *Service) Login(ctx context.Context, a Attempt) (SessionID, Session, error) {
 	start := s.now()
 	name := accounts.NormalizeName(a.Name)
@@ -434,15 +400,9 @@ func (s *Service) Logout(ctx context.Context, id SessionID, source string) error
 	})
 }
 
-// Resolve turns a presented session identifier into the CURRENT Account.
-//
-// It re-reads the Account on every call rather than trusting the snapshot in
-// the session. That is what makes a role change or a disablement take effect
-// on the very next click: a session issued to an admin who has since been
-// demoted resolves as an operator, and one issued to an Account since disabled
-// resolves as nothing at all.
-//
-// This is the seam controlplane.Authenticator reads on the browser lane.
+// Resolve turns a presented session identifier into the current Account: it re-reads the
+// Account on every call, so a role change or a disablement takes effect on the very next click.
+// It is the seam controlplane.Authenticator reads on the browser lane.
 func (s *Service) Resolve(ctx context.Context, id SessionID) (Session, accounts.Account, error) {
 	sess, err := s.sessions.Lookup(id)
 	if err != nil {
@@ -464,61 +424,21 @@ func (s *Service) Resolve(ctx context.Context, id SessionID) (Session, accounts.
 	return sess, acct, nil
 }
 
-// CSRFToken derives id's Console CSRF token, delegating to the session
-// store's Store.CSRFToken — see that method for the derivation and the
-// threat model it buys.
-//
-// This is the seam controlplane.ConsoleSessionResolver reads: the resolver
-// interface needs the derivation (not the raw pepper) because Secure is
-// middleware with no Deps of its own and cannot reach a *Service to compute
-// one itself, so the boundary computes it once, here, at the moment it
-// already has the resolved SessionID, and carries the result — not the
-// pepper, not the identifier's source material — onto the request context.
+// CSRFToken derives id's Console CSRF token, delegating to Store.CSRFToken, which holds the
+// derivation and its threat model. controlplane.ConsoleSessionResolver reads it so the boundary
+// carries the derived token, never the pepper, onto the request context.
 func (s *Service) CSRFToken(id SessionID) CSRFToken {
 	return s.sessions.CSRFToken(id)
 }
 
-// StepUp re-verifies a password against the session's own Account and, on
-// success, stamps the proof of human presence and returns the session's
-// ROTATED identifier. The old identifier is dead on return: the caller MUST
-// reissue the cookie and re-derive the CSRF token from the returned id.
-//
-// It takes the same Attempt shape and runs the same throttle as Login, because
-// it IS a login — the strongest one in the system. What it must never be is a
-// cheaper check than the one that established the session.
-//
-// Every step-up record, whether succeeded, failed or throttled, carries the
-// session's own Account in the verified lane.
-//
-// Every exit that CHECKED A CREDENTIAL is audited, deliberately under its OWN
-// kinds (KindStepUp/Failed/Throttled) rather than the sign-in ones: the step-up
-// door is reached only from an already-authenticated session, so "someone is
-// guessing at the front door" and "something inside this session is trying
-// to escalate" are different questions, and ADR-0026's threat model is the
-// second one (see audit.go's doc). audit.AuthFailureKinds is how a consumer
-// asks both refusal questions at once when it needs to.
-//
-// ONE EXIT WRITES NO RECORD, and the distinction is "was a credential
-// compared", not "did this attempt matter": the Resolve failure below (an
-// expired, unknown or disabled session) returns before the comparison, never
-// because of it. It is the gap worth knowing about — a caller probing this
-// endpoint with a stale or invented session identifier leaves nothing in the
-// trail, and audit.AuthFailureKinds cannot recover what was never written. That
-// behaviour is shared with every other route that resolves a session, and
-// closing it belongs with the session lane rather than with this function; it
-// is recorded here rather than left for a reader to discover that "audited"
-// quietly meant "mostly".
-//
-// The record is written BEFORE the stamp, and an unrecorded step-up stamps and
-// rotates nothing: once the window is consulted, a stamp left behind by a
-// failed audit would be an unaudited window (recordLogin's fail-closed rule).
-// A session that ends between the credential check and the stamp therefore
-// leaves a recorded step_up with no stamp, which fails toward a re-prompt,
-// never toward an unaudited window.
-//
-// No ThrottledFloor padding here: padding is Login-only, because its reason (a
-// typed name looked up before the throttle) does not exist on StepUp, whose
-// name comes from the session.
+// StepUp re-verifies a password against the session's own Account and, on success, stamps the
+// proof of human presence and returns the session's rotated identifier: the old one is dead, and
+// the caller must reissue the cookie and re-derive the CSRF token. It runs Login's throttle and
+// must never be a cheaper check than the one that established the session. Every exit that
+// compared a credential is audited under the step-up kinds (ADR-0026); the record is written
+// before the stamp, and an unrecorded step-up stamps and rotates nothing. Known gap: a Resolve
+// failure (stale or invented session) returns before any compare and writes no record. No
+// ThrottledFloor padding: the name comes from the session, not the request.
 func (s *Service) StepUp(ctx context.Context, id SessionID, password accounts.Password, source string) (SessionID, error) {
 	sess, acct, err := s.Resolve(ctx, id)
 	if err != nil {
@@ -585,7 +505,7 @@ func (s *Service) StepUp(ctx context.Context, id SessionID, password accounts.Pa
 // RequireStepUp reports whether the session's proof of human presence is still
 // fresh, returning ErrStepUpRequired when it is not.
 //
-// This is the ONE window check: the Console never compares timestamps itself.
+// This is the one window check: the Console never compares timestamps itself.
 func (s *Service) RequireStepUp(id SessionID) error {
 	sess, err := s.sessions.Lookup(id)
 	if err != nil {
@@ -600,7 +520,7 @@ func (s *Service) RequireStepUp(id SessionID) error {
 // resolve looks up the Account and its password hash, collapsing every reason
 // a sign-in cannot proceed into a single false.
 //
-// The collapse happens HERE, below the caller, on purpose: the caller cannot
+// The collapse happens here, below the caller, on purpose: the caller cannot
 // accidentally branch on a distinction it never receives.
 func (s *Service) resolve(ctx context.Context, name string) (accounts.Account, accounts.StoredPassword, bool) {
 	acct, found := s.lookup(ctx, name)
@@ -641,7 +561,7 @@ func (s *Service) credential(ctx context.Context, acct accounts.Account, found b
 	if !acct.Enabled {
 		return accounts.Account{}, accounts.StoredPassword{}, false
 	}
-	// The Console establishes a per-HUMAN identity (ADR-0009: reusing a shared
+	// The Console establishes a per-human identity (ADR-0009: reusing a shared
 	// machine credential for humans yields no per-human identity, no RBAC and
 	// no per-human audit). A machine Account has no business holding a browser
 	// session even if someone sets a password on it.
@@ -664,11 +584,9 @@ func (s *Service) credential(ctx context.Context, acct accounts.Account, found b
 // recordLogin writes one authentication event, tolerating a nil Auditor so
 // this package is usable in tests without a store.
 //
-// A recording FAILURE is returned to the caller and fails the sign-in. That is
-// the deliberate choice: the login trail is the first link in the chain
-// `ui-advisory.md` requires end-to-end, and a Console session nobody can
-// account for is not an acceptable degradation on a surface that reaches
-// fleet execution.
+// A recording failure is returned to the caller and fails the sign-in: a
+// Console session nobody can account for is not an acceptable degradation on
+// a surface that reaches fleet execution (`ui-advisory.md`).
 func (s *Service) recordLogin(ctx context.Context, e LoginEvent) error {
 	if s.audit == nil {
 		return nil

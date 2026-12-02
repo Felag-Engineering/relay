@@ -51,19 +51,12 @@ type SelfReport struct {
 }
 
 // DeclineMalformedSelfReport returns r with every field that fails its bound
-// omitted, and the names of the omitted fields from the Field* set, in a fixed
-// order. A text field that fails becomes "", which is an outcome the Node could
-// choose by reporting nothing; an address that is not a plain IP is dropped
-// from the list. Nothing is rewritten (ADR-0017).
-//
-// The IP list keeps the nil-versus-empty distinction: it is returned unchanged
-// when every entry passes, and rebuilt from nil when one is dropped, so an
-// all-dropped list is nil. A list longer than MaxReportedIPAddresses is omitted
-// whole.
-//
-// For template_set_fingerprint "" means "no templates loaded", not "not
-// reported", so a malformed value reads as the Node claiming no templates: a
-// claim it could make for itself, and one that gains it no Template reach.
+// omitted, and the omitted field names from the Field* set in a fixed order.
+// A failing text field becomes "", an outcome the Node could choose itself;
+// a non-IP address is dropped, and a list over MaxReportedIPAddresses is
+// omitted whole. The IP list keeps nil versus empty. A malformed
+// template_set_fingerprint reads as "no templates", which gains no Template
+// reach. Nothing is rewritten (ADR-0017).
 func DeclineMalformedSelfReport(r SelfReport) (SelfReport, []string) {
 	var omitted []string
 	text := func(field string, v *string) {

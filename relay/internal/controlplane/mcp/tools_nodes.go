@@ -85,7 +85,7 @@ func denyRuleOutputsFromSnapshot(rules []policyview.DenyRule) []DenyRuleOutput {
 // templateVocabularyOutput renders a Node's reported Template Operation
 // vocabulary for describe_node (nodevocab.Snapshot; ADR-0021). Display-only:
 // it never validates a slot or decides anything (invariant 12). Templates and
-// every Slots/EnumValues are ALWAYS arrays, never null —
+// every Slots/EnumValues are always arrays, never null —
 // `reported` is the sole "no data captured yet" signal.
 func templateVocabularyOutput(snap nodevocab.Snapshot, reported bool) TemplateVocabularyOutput {
 	templates := make([]TemplateOperationOutput, 0, len(snap.Templates))
@@ -200,10 +200,8 @@ func registerNodeTools(srv *sdkmcp.Server, lane ReadLane) {
 				// instead.
 				return nil, DescribeNodeOutput{}, fmt.Errorf("node %q not found", in.NodeID)
 			case errors.Is(err, capability.ErrInvalidFilter):
-				// The lane's before-any-record bound on a missing/oversized
-				// id (QRY-27) renders "capability: invalid query filter: …",
-				// the same internal-prefix leak — mapped the same way
-				// (security review, cycle 2, LOW 5).
+				// The lane's bound on a missing or oversized id (QRY-27) carries an internal
+				// package prefix that must not reach the caller, so it is mapped here.
 				return nil, DescribeNodeOutput{}, errors.New("invalid node_id: must be 1-256 bytes")
 			}
 			return nil, DescribeNodeOutput{}, err

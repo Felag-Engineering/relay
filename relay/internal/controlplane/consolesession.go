@@ -1,28 +1,12 @@
 package controlplane
 
-// consolesession.go adds the BROWSER credential lane to the one authentication
-// boundary.
-//
-// # Why here and not in package console
-//
-// Invariant 10: one capability layer, three thin surfaces. There is likewise
-// one authentication boundary, and every surface reads the Principal it
-// injects. A Console that authenticated its own requests would be a second
-// auth path — the first one to be forgotten when a control is added, and
-// exactly the "parallel control path" the invariant exists to forbid. So the
-// Console gets a lane here, beside API Tokens and OAuth, rather than a
-// mechanism of its own.
-//
-// # Why the lanes are chosen structurally and never tried in turn
-//
-// ADR-0023 set the rule for the retired shared credential, and it still holds:
-// a presented credential is routed to exactly one verifier, never offered to
-// each until one accepts. Trying both makes a failure's cost depend on which
-// check rejected it and lets a near-miss on one kind be scored against the
-// other. Here the discriminator is structural and unambiguous — an
-// Authorization header is a machine caller, a cookie is a browser — so a
-// request that carries a bearer header is NEVER checked against a session, and
-// a request with no bearer header is never checked against a token.
+// consolesession.go adds the browser credential lane to the one authentication
+// boundary. It lives here, not in package console, because a Console that
+// authenticated its own requests would be a second auth path (invariant 10).
+// As ADR-0023 requires, a credential is routed to exactly one verifier, never
+// offered to each in turn; the discriminator is structural: a request with a
+// bearer header is never checked against a session, and one without is never
+// checked against a token.
 
 import (
 	"context"
@@ -59,32 +43,18 @@ type ConsoleSessionResolver interface {
 type consoleLane struct {
 	resolver ConsoleSessionResolver
 
-	// public reports whether a request targets the Console's UNAUTHENTICATED
-	// surface — the sign-in page and the stylesheet it needs, and nothing
-	// else.
-	//
-	// A predicate rather than a config-file list, deliberately. This punches
-	// the only hole in the control plane's auth wrapper; RFC 9728 metadata, the
-	// health bit and the fixed root redirect answer before it, outside the
-	// wrapper. A hole an operator could widen from a file is a hole an
-	// operator will widen. The predicate is supplied in code by the package
-	// that owns those routes, and that package asserts its exact extent in a
-	// test.
+	// public reports whether a request targets the Console's unauthenticated
+	// surface: the sign-in page and its stylesheet, nothing else. It is the only
+	// hole in the control plane's auth wrapper, so it is a predicate supplied in
+	// code by the package that owns those routes, which asserts its exact extent in
+	// a test, never a list an operator could widen from a file.
 	public func(*http.Request) bool
 
-	// scope reports whether a request targets the Console at all — the
-	// surface this credential is FOR.
-	//
-	// Without it the lane is chosen by request shape alone, and the shape of
-	// a Console request ("no Authorization header, and a Console is
-	// mounted") is also the shape of a cross-origin form POST to
-	// /api/v1/raw-exec. The `__Host-` prefix forces the cookie to Path=/, so
-	// the browser attaches it to every path on this listener; this is what
-	// makes it authenticate only the surface that issued it.
-	//
-	// Supplied by the package that owns the routes, exactly like public
-	// above, and for the same reason: their extent is one fact, asserted
-	// there against the route table, not two descriptions that agree today.
+	// scope reports whether a request targets the Console at all, the surface this
+	// credential is for. Without it, "no Authorization header, Console mounted" is
+	// also the shape of a cross-origin form POST to /api/v1/raw-exec, and the
+	// `__Host-` cookie rides every path on this listener. Supplied, like public, by
+	// the package that owns the routes and asserted there against the route table.
 	scope func(*http.Request) bool
 
 	// unauthorized renders the refusal for a browser: a redirect to the
@@ -179,52 +149,14 @@ func consoleSessionFromRequest(r *http.Request) (consoleauth.SessionID, bool) {
 // collide with or forge this context key (standard Go context-key idiom).
 type consoleSessionContextKey struct{}
 
-// ConsoleSession is what the browser lane resolved: the identifier the
-// browser presented and the Session it resolved to. Injected ONLY on that
-// lane — a bearer-token or OAuth request carries none, so a consumer can tell
-// "a human's browser" from "a script" structurally instead of by a zero
-// value.
-//
-// Carrying the ID here grants a handler no reach it did not already have: the
-// cookie is on the request regardless, so every handler could read it anyway.
-// What this removes is the REASON to. A handler that wants its session would
-// otherwise parse the cookie itself — a shape no handler, the step-up POST
-// included, may grow — and a second place
-// that parses the same credential is a second authentication path waiting to
-// disagree with the first.
-//
-// One raw-cookie read deliberately remains, and it is not an exception to
-// that argument so much as a different job: handleLoginSubmit needs the
-// identifier the browser PRESENTED, including a planted one that resolves to
-// nothing, because retiring it is the session-fixation control. This value is
-// unset for exactly that case, which is why it cannot serve there.
-//
-// This is NOT a second auth path itself: the Principal on the context is what
-// authenticated the request, and this value is that same resolution's
-// by-product — a handler consumes it, it never re-verifies it.
-//
-// # WHY THE IDENTITY SNAPSHOT DELIBERATELY DOES NOT CROSS
-//
-// consoleauth.Session carries Account, Role and Kind, and its own doc calls
-// them "the snapshot taken at sign-in" — AccountID is "the only field here
-// that authorization depends on". Service.Resolve returns that stale Session
-// beside a FRESHLY read accounts.Account, and the Principal on this context
-// is built from the fresh one, so a role change takes effect on the very next
-// click.
-//
-// Carrying the whole Session here would put a stale Role and Kind on the
-// context right next to the authoritative fresh ones, with nothing in the
-// type saying which is which. The trap is specific and the step-up POST
-// walks straight into it: it gates privilege-granting Account acts
-// (console/stepup.go), and it needs the ID from here — so
-// `cs.Session.Role` would be the nearest field to hand and would read
-// `admin` for a demoted admin until their session lapsed on its own.
-//
-// So only the ID and the refreshed step-up stamp cross. AUTHORIZATION COMES
-// FROM THE PRINCIPAL AND ONLY THE PRINCIPAL. A handler needing any other
-// session fact should take it from a fresh Resolve rather than have this
-// type grow a snapshot field; TestConsoleSession_CarriesNoIdentitySnapshot
-// fails if one is added.
+// ConsoleSession is what the browser lane resolved: the identifier the browser
+// presented and its refreshed step-up stamp. Injected only on that lane, so a
+// consumer tells a human's browser from a script structurally. It is a
+// by-product of the resolution that authenticated the request, so no handler
+// re-parses the cookie (handleLoginSubmit's session-fixation retirement is the
+// one deliberate raw read). It carries no identity snapshot: authorization comes
+// from the Principal only, built from a freshly read Account, never a stale
+// sign-in Role (TestConsoleSession_CarriesNoIdentitySnapshot).
 type ConsoleSession struct {
 	// ID is the session identifier, which redacts under every stringifying
 	// interface (consoleauth.SessionID).
@@ -237,23 +169,12 @@ type ConsoleSession struct {
 	// is current as of this request, unlike the identity snapshot below.
 	AuthenticatedAt time.Time
 
-	// CSRFToken is this request's derived Console CSRF token — NOT a
-	// stored secret. It is recomputed by ConsoleSessionResolver.CSRFToken on
-	// every resolution from an identifier the boundary just resolved, so
-	// there is no table of these anywhere and its lifetime is this request's,
-	// same as the ID it was derived from.
-	//
-	// This is a second NARROW, non-identity field under the type's own rule
-	// (see the doc above: "add a narrow, refreshed field and extend the
-	// allowlist"). It names no identity and grants no reach on its own —
-	// knowing it authorizes nothing; it is one half of an equality check
-	// package console's Secure performs. Unlike SessionID it is a plain
-	// string with no redacting methods, deliberately: there is no table of
-	// these anywhere to protect from a heap dump (that is the whole point of
-	// deriving rather than storing — see consoleauth.Store.CSRFToken), so
-	// there is nothing here for redaction to buy. It still must never be
-	// logged deliberately, for the ordinary reason any credential-shaped
-	// value must not be.
+	// CSRFToken is this request's derived Console CSRF token, not a stored
+	// secret: recomputed on every resolution from the identifier the boundary just
+	// resolved (consoleauth.Store.CSRFToken). It names no identity and authorizes
+	// nothing alone; it is one half of package console's Secure equality check.
+	// With no stored table to protect it needs no redaction, but like any
+	// credential-shaped value it is never logged.
 	CSRFToken consoleauth.CSRFToken
 
 	// Restricted is true for a session opened with a temporary password: it

@@ -1,14 +1,12 @@
 package console
 
-// addnodes.go is Add Nodes (design spec 09), the Console's sixth write seam:
-// the form that mints an Enrollment Token. It decides nothing. The admin floor,
-// the bounds (capability.EnrollmentTokens' mint-form entry), the record and the
-// withdrawal of an unrecorded token are the capability layer's (invariant 10,
-// ADR-0026 decision 4). Step-up is per act, a password on every mint (owner
-// decision 2026-10-29), because a window would let one password mint a burst of
-// fleet-admitting join credentials. The reveal answers the POST itself: no post-redirect-get and no
-// GET that renders it, because the join string is returned once and the Relay
-// keeps only its hash (EN-4). It imports authz only for ErrUnauthorized.
+// addnodes.go is Add Nodes (09-add-nodes.md): the form that mints an
+// Enrollment Token. It decides nothing: the admin floor, the bounds, the record
+// and the withdrawal of an unrecorded token are the capability layer's
+// (invariant 10, ADR-0026). Step-up is a password on every mint, never a
+// window. The reveal answers the POST itself, with no post-redirect-get,
+// because the join string is returned once and the Relay keeps only its hash.
+// It imports authz only for ErrUnauthorized.
 
 import (
 	"context"
@@ -50,7 +48,7 @@ var addNodesTooManyNodes = "A token from this form is for at most " + strconv.It
 // does not offer.
 const addNodesTamperedRequest = "This request is not one the form offers." + addNodesNothingMintedSuffix
 
-// enrollmentTTLChoices is the expiry select's CLOSED vocabulary. The submitted
+// enrollmentTTLChoices is the expiry select's closed vocabulary. The submitted
 // value is looked up by exact string and never parsed as a duration. The default
 // resolves to the capability layer's, so the form and the layer cannot drift.
 var enrollmentTTLChoices = []struct {
@@ -201,7 +199,7 @@ func handleMintEnrollmentToken(d Deps) http.HandlerFunc {
 				"This form did not carry a recognisable expiry."+addNodesNothingMintedSuffix, "", "")
 			return
 		}
-		// One entry per line. Only the CRLF delimiter's "\r" is removed and a
+		// One entry per line. Only the crlf delimiter's "\r" is removed and a
 		// line holding no entry is skipped; every other line reaches enroll
 		// byte-for-byte, so a padded or malformed entry is refused there,
 		// named, and never rewritten (EN-40).

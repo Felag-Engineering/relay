@@ -76,7 +76,7 @@ func RunRepositoryConformance(t *testing.T, newRepo func(t *testing.T) accounts.
 		create(t, repo, "disabled-admin", accounts.RoleAdmin, false)
 
 		// The disabled admin does not count, so enabledAdmin is still the
-		// only ENABLED admin — demoting or disabling it must be refused.
+		// only enabled admin: demoting or disabling it must be refused.
 		if err := repo.SetRole(ctx, enabledAdmin.ID, accounts.RoleAdmin, accounts.RoleViewer); !errors.Is(err, accounts.ErrLastAdmin) {
 			t.Fatalf("SetRole(last enabled admin, viewer), with a disabled admin also present, = %v, want ErrLastAdmin", err)
 		}

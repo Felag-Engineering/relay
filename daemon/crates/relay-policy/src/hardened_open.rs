@@ -1,47 +1,23 @@
-//! The one hardened, read-only open for the daemon's locally-rooted trust
-//! files — the Policy file (`policy::load_policy`, ADR-0002) and each Template
-//! Operation file (`templates::read_hardened`, ADR-0021 on ADR-0002).
+//! The one hardened, read-only open for the daemon's locally-rooted trust files:
+//! the Policy file (`load_policy`, invariant 2) and each Template Operation file
+//! (`templates::read_hardened`, ADR-0021). Each caller maps a
+//! [`HardenedRejection`] to its own error and logging; this module logs nothing.
 //!
-//! Both loaders share this one sequence, and each maps a [`HardenedRejection`] to its own error type and
-//! keeps its own logging. This module decides nothing beyond the checks below
-//! and logs nothing: what a rejection means to its caller is the caller's.
+//! The file is opened once and every check is an `fstat` on that descriptor; the
+//! caller reads from the same [`File`], so the bytes validated are the bytes
+//! loaded. Re-checking the path after open would reopen a TOCTOU race; do not add
+//! one. The open is read-only, pinned by `tests/policy_never_opened_for_write.rs`.
 //!
-//! **Single-descriptor validate-then-read**: the file is opened exactly once
-//! and every check is performed via `fstat` on that *open descriptor*, never
-//! on the path. The caller reads the bytes from the returned [`File`] — the
-//! same descriptor — so the bytes validated are always the bytes loaded, and
-//! there is no metadata/read TOCTOU race. Re-checking the path after open
-//! would reopen that race; do not add one.
+//! Fail-closed checks, in contract order (the first failing one is reported):
+//! 1. Final component a symlink: `O_NOFOLLOW` fails with `ELOOP` (`fstat` can never
+//!    see one) → [`HardenedRejection::Symlink`].
+//! 2. Not a regular file → [`HardenedRejection::NotRegularFile`]; `O_NONBLOCK`
+//!    keeps a writerless FIFO from stalling the open.
+//! 3. Group- or world-writable → [`HardenedRejection::InsecurePermissions`].
+//! 4. Owner neither root nor the daemon's euid → [`HardenedRejection::InsecureOwner`].
 //!
-//! **Read-only**: the open carries `.read(true)` and no write, append, create
-//! or truncate flag. `tests/policy_never_opened_for_write.rs` scans this
-//! module and pins that it is the only opener in `policy.rs` and
-//! `templates.rs` (invariant 2).
-//!
-//! Fail-closed checks, in this order (the order is part of the contract — a
-//! file failing several checks reports the first):
-//! 1. The final path component is a symlink: `O_NOFOLLOW` makes `open()` fail
-//!    with `ELOOP` → [`HardenedRejection::Symlink`]. This is the only
-//!    race-free way to reject a symlink, since `fstat` on the opened fd can
-//!    never see one (open already resolved it).
-//! 2. The opened file is not a regular file (FIFO, device, socket, directory)
-//!    → [`HardenedRejection::NotRegularFile`]. `O_NONBLOCK` guarantees this
-//!    check cannot be starved by a FIFO with no writer (a blocking `O_RDONLY`
-//!    open of a FIFO waits for a writer); regular-file reads are unaffected.
-//! 3. Group- or world-write bits are set (`mode & 0o022 != 0`)
-//!    → [`HardenedRejection::InsecurePermissions`], carrying `mode & 0o777`.
-//! 4. The owner is neither root (uid 0) nor the daemon's effective uid
-//!    → [`HardenedRejection::InsecureOwner`]. The euid branch lets a non-root
-//!    deployment or CI runner pass while still refusing files owned by
-//!    arbitrary third parties.
-//!
-//! Any other `open()` error, and an `fstat` error, is
-//! [`HardenedRejection::Io`].
-//!
-//! **Residual (documented, not closed here):** `O_NOFOLLOW` guards only the
-//! final path component, so a rename-swap within an attacker-writable parent
-//! directory remains possible; mitigated operationally by keeping these files
-//! in a root-owned directory (e.g. `/etc/relay-daemon/`).
+//! Residual: `O_NOFOLLOW` guards only the final component; a rename-swap in an
+//! attacker-writable parent is mitigated by a root-owned directory (threat-model R6).
 
 use std::fs::{self, File, Metadata};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -82,7 +58,7 @@ pub fn open_hardened(path: &Path) -> Result<(File, Metadata), HardenedRejection>
             _ => HardenedRejection::Io(e),
         })?;
 
-    // fstat the open descriptor (NOT the path) for every check below.
+    // fstat the open descriptor (not the path) for every check below.
     let meta = file.metadata().map_err(HardenedRejection::Io)?;
 
     if !meta.is_file() {

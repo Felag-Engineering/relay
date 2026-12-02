@@ -1,21 +1,13 @@
-// Package auditquery is the read-lane adapter: it maps
-// capability.AuditFilter/AuditRow/... onto internal/audit.QueryRepository and
-// capability.JobFilter/JobSummary/... onto internal/jobs.QueryRepository.
+// Package auditquery is the read-lane adapter: it maps capability's audit and
+// Job query types onto internal/audit.QueryRepository and
+// internal/jobs.QueryRepository. It is its own package for auditsink's reason:
+// capability's import allowlist bars internal/audit, so a caller-controlled
+// value never gets a path to the store through capability. internal/jobs is
+// allowed there, but its query types are mirrored anyway and mapped here too.
 //
-// It lives in its own package, not package capability or package audit/jobs,
-// for auditsink's stated reason (auditsink.go:1-10, restated on
-// capability/query.go's package doc comment): it must reference both
-// capability and audit/jobs, and capability's import allowlist bars
-// internal/audit specifically so a caller-controlled value never gets a path
-// to the store through that package. internal/jobs IS allowed in capability,
-// but its query types are mirrored there anyway (capability/query.go's doc
-// comment explains why), so this package owns that mapping too, on the same
-// terms as the audit half.
-//
-// Pure, total mapping in both directions. No filtering, no defaulting, no
-// policy: every decision (validation, pagination clamping, output stripping)
-// is made in capability/readlane.go, and every row shape is owned by
-// internal/audit and internal/jobs.
+// The mapping is pure and total in both directions: validation, pagination
+// clamping and output stripping are decided in capability/readlane.go, and
+// row shapes are owned by internal/audit and internal/jobs.
 package auditquery
 
 import (
@@ -94,12 +86,9 @@ func (q *Queries) QueryTasks(ctx context.Context, f capability.TaskFilter, page 
 	return fromTaskPage(p), nil
 }
 
-// mapCursorErr translates the store-layer cursor sentinels
-// (audit.ErrInvalidCursor, jobs.ErrInvalidCursor) onto capability's own
-// (capability.ErrInvalidCursor), so a caller of the capability layer never
-// has to know which store-layer package produced the error — mirroring how
-// this whole package hides internal/audit and internal/jobs behind
-// capability's vocabulary.
+// mapCursorErr translates the store-layer cursor sentinels onto
+// capability.ErrInvalidCursor, so a capability-layer caller never needs to
+// know which store package produced the error.
 func mapCursorErr(err error) error {
 	switch {
 	case err == nil:
@@ -236,18 +225,11 @@ func fromJobSummary(s jobs.JobSummary) capability.JobSummary {
 	}
 }
 
-// copyStringMap, copyStringSlice and copyOutcomeCounts are what make this
-// package's mapping TOTAL in the sense that matters at a seam boundary: the
-// capability-layer value shares no backing store with the internal one it was
-// built from. Handing the same map across the boundary is an alias, and an
-// alias is a caller one layer up quietly mutating the layer below's value —
-// which is exactly the kind of coupling mirroring these types was meant to
-// prevent. Applied to every reference-typed field this package maps EXCEPT
-// TaskRow's Stdout/Stderr, which are deliberately handed over as they are:
-// they are up to a megabyte per Task and the page above may hold a hundred of
-// them, so copying them would double the largest allocation on the read lane
-// to guard a value nothing else retains. That exception is stated here rather
-// than left to be inferred from the code.
+// copyStringMap, copyStringSlice and copyOutcomeCounts keep the mapped value
+// from sharing backing store with the internal one, so a caller one layer up
+// cannot mutate the layer below. Every reference-typed field is copied except
+// TaskRow's Stdout/Stderr: up to a megabyte each on a page of a hundred, and
+// nothing else retains them.
 func copyStringMap(m map[string]string) map[string]string {
 	if m == nil {
 		return nil

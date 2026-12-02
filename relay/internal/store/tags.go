@@ -71,16 +71,12 @@ func prepareTagWrite(rs []audit.Record, changes []registry.TagChange) ([]prepare
 	return prepared, nil
 }
 
-// writeTagChanges applies changes to tag_labels and chains prepared onto the trail
-// inside tx: the one function that mutates tag_labels. Its callers are
-// AppendWithTagWrite and the migration that copies a legacy scope to tags, so
-// every tag, however it arrives, is checked and recorded the same way.
-//
-// Each change's Before is re-checked against the RAW stored row
-// (registry.ErrTagChanged), which is also how a row declined on read-back is
-// kept from ever being rewritten or deleted through the filtered view. A Node
-// that gains a tag is counted afterwards against registry.MaxTagsPerNode
-// (registry.ErrTooManyTags).
+// writeTagChanges applies changes to tag_labels and chains prepared onto the
+// trail inside tx: the one function that mutates tag_labels. Each change's
+// Before is re-checked against the raw stored row (registry.ErrTagChanged),
+// so a row declined on read-back is never rewritten or deleted through the
+// filtered view. A Node that gains a tag is then held to
+// registry.MaxTagsPerNode (registry.ErrTooManyTags).
 func writeTagChanges(ctx context.Context, tx *sql.Tx, changes []registry.TagChange, prepared []preparedAudit) error {
 	grew := map[string]struct{}{}
 	for _, c := range changes {

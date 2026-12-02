@@ -86,20 +86,12 @@ func (r *Revocations) RevokeNodeWithReason(ctx context.Context, p Principal, nod
 	return r.revoker.RevokeNodeRecorded(ctx, nodeID, record)
 }
 
-// RevokeEnrollmentToken revokes a token and cascades to every Node it
-// enrolled (EN-19), recording one node_revoke per cascaded Node and one
-// token_revoke. The floor is asked before the token id is rendered into the
-// cascade's reason, so a refused caller is refused whatever the id.
-//
-// The cascade performs irreversible acts, so its records are written on a
-// context detached from the request, under cascadeAuditBudget. The budget
-// starts before the act, so a second revoke of the same token waiting on the
-// first spends it too; expiry is reported as a shortfall, never a silent
-// success.
-//
-// token_revoke is written after the act and is best-effort: the act can fail,
-// so recording first could leave a record of a revoke that never happened, and
-// a failed record never undoes a revoke that took effect.
+// RevokeEnrollmentToken revokes a token and cascades to every Node it enrolled (EN-19),
+// recording one node_revoke per cascaded Node and one token_revoke. The floor is asked before
+// the token id reaches the cascade's reason. The cascade's records are written detached from
+// the request under cascadeAuditBudget, whose expiry is reported as a shortfall, never a
+// silent success. token_revoke follows the act, best-effort: a failed record never undoes a
+// revoke that took effect.
 func (r *Revocations) RevokeEnrollmentToken(ctx context.Context, p Principal, tokenID string) error {
 	if err := r.control.authorizeAct(ctx, p, ControlRevokeEnrollmentToken); err != nil {
 		return err

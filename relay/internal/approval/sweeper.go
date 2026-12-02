@@ -7,13 +7,10 @@ import (
 
 // DefaultSweepInterval is how often the Sweeper retires lapsed Requests.
 //
-// The interval is a cleanup cadence, NOT the expiry guarantee. Expiry is
-// enforced by the clock at read time — Request.PastDeadline — so a Request is
-// undecidable and unredeemable the moment its deadline passes, whether or not
-// the Sweeper has run. If the guarantee depended on the Sweeper, an outage
-// would leave stale approvals redeemable, which is precisely the failure a TTL
-// exists to prevent. What the Sweeper adds is a truthful stored state and an
-// audit record, so a lapsed request does not sit in the queue looking live.
+// It is a cleanup cadence, not the expiry guarantee: Request.PastDeadline
+// makes a Request unredeemable the moment its deadline passes, whether or not
+// the Sweeper has run. The Sweeper adds a truthful stored state and an audit
+// record.
 const DefaultSweepInterval = time.Minute
 
 // Sweeper retires pending Requests whose deadline has passed (ADR-0027's "no
@@ -24,9 +21,8 @@ type Sweeper struct {
 	now      func() time.Time
 
 	// onExpired is called once per retired Request, for the audit record. It is
-	// a callback rather than an audit dependency because package approval must
-	// stay import-narrow (.golangci.yml's approval-imports rule) — the composition root supplies
-	// the sink.
+	// a callback because package approval stays import-narrow (.golangci.yml's
+	// approval-imports rule).
 	onExpired func(ctx context.Context, r Request)
 }
 
@@ -60,10 +56,8 @@ func (s *Sweeper) Sweep(ctx context.Context) (int, error) {
 
 // Run sweeps until ctx is cancelled.
 //
-// A sweep error is reported through onError and the loop CONTINUES rather than
-// exiting. A store blip must not silently stop expiry for the lifetime of the
-// process — and it cannot make anything unsafe either, since the clock, not the
-// Sweeper, is what makes a lapsed approval unredeemable.
+// A sweep error is reported through onError and the loop continues, so a store
+// blip cannot stop expiry for the life of the process.
 func (s *Sweeper) Run(ctx context.Context, onError func(error)) {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()

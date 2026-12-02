@@ -59,33 +59,15 @@ func loadMigrations() ([]migration, error) {
 }
 
 // migrationSlowThreshold is the duration past which a single migration is
-// logged at Info rather than Debug. One second: below it an operator would not
-// notice the pause anyway, and above it they are entitled to know which
-// migration they are waiting on.
+// logged at Info rather than Debug.
 const migrationSlowThreshold = time.Second
 
-// migrate applies every embedded migration whose version is ABSENT from
-// schema_migrations, each in its own transaction, recording the applied
-// version as it goes. This is selection by per-version presence, not by
-// comparison against the highest version recorded: a version that is
-// missing gets applied regardless of how many higher versions already are.
-// schema_migrations itself is created by 0001_init.sql, so before
-// that has run the applied set is simply empty.
-//
-// One consequence of presence-based selection: repairing a database that
-// already skipped a lower-numbered migration runs that migration AFTER the
-// higher-numbered ones that are already applied. That is inherent to
-// repairing an existing database, not a bug — the alternative is the
-// permanent silent skip this change replaces.
-//
-// Another: schema_migrations can hold a version with no corresponding
-// embedded file — a database that is newer than this binary (for example
-// after a binary rollback, since migrations here are forward-only). That is
-// logged once, at Warn, to logger — the caller's seam so a test can assert
-// it actually fired — and tolerated rather than treated as fatal: refusing
-// to start would leave an operator who just rolled back a bad deploy with no
-// in-band remedy, and there is no down-migration mechanism to undo a
-// refusal. See pendingMigrations' unknown return value.
+// migrate applies every embedded migration whose version is absent from
+// schema_migrations, each in its own transaction, by presence rather than
+// against the highest version, so a skipped lower version is still applied
+// (after the higher ones). A recorded version with no embedded file, a
+// database newer than this binary after a rollback, is logged once at Warn
+// and tolerated: there is no down-migration to recover from refusing.
 func migrate(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 	applied, err := appliedVersions(ctx, db)
 	if err != nil {
@@ -105,22 +87,9 @@ func migrate(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 		)
 	}
 
-	// Timed because 0024 is the first migration whose cost is proportional to
-	// the size of a table rather than to the schema — it rewrites every audit
-	// row, at roughly 16 seconds per GB — so a boot can take minutes, and the
-	// operator is owed the reason. 0028 is the
-	// second: it chains every existing audit row.
-	//
-	// Info only past migrationSlowThreshold, Debug otherwise. A fresh database
-	// applies two dozen migrations in microseconds each; logging all of them at
-	// Info buries the one line that matters under the ones that never do. The
-	// threshold is what makes a slow migration self-announcing rather than
-	// something to go looking for.
-	//
-	// Said plainly because the line cannot do more than this: it reports a
-	// migration's cost AFTER that migration returns. It is not a progress
-	// signal — an operator watching a boot still inside a 14-minute 0024 sees
-	// nothing from here until it finishes.
+	// Timed because some migrations (0024, 0028) scale with the audit table and
+	// can take minutes; only those past migrationSlowThreshold log at Info. It
+	// reports cost after a migration returns and is not a progress signal.
 	for _, m := range pending {
 		start := time.Now()
 		if err := applyMigration(ctx, db, m, logger); err != nil {
@@ -131,12 +100,9 @@ func migrate(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 	return nil
 }
 
-// logMigrationApplied records that one migration finished: at Info if it took
-// at least migrationSlowThreshold, at Debug otherwise.
-//
-// A function rather than two lines inline so the choice of level is directly
-// testable — TestLogMigrationApplied_InfoOnlyPastTheSlowThreshold pins both
-// branches without spending a second of test time to reach the slow one.
+// logMigrationApplied logs a finished migration at Info past
+// migrationSlowThreshold and at Debug otherwise
+// (TestLogMigrationApplied_InfoOnlyPastTheSlowThreshold).
 func logMigrationApplied(logger *slog.Logger, name string, elapsed time.Duration) {
 	if elapsed >= migrationSlowThreshold {
 		logger.Info("applied schema migration", "name", name, "duration", elapsed)
@@ -162,20 +128,10 @@ func schemaMigrationsExists(ctx context.Context, db *sql.DB) (bool, error) {
 	return true, nil
 }
 
-// appliedVersions returns every version recorded in schema_migrations. On a
-// brand-new database (schema_migrations not yet created) it returns a
-// non-nil empty map and a nil error, rather than an error — the fresh-database
-// case is not a failure, and pendingMigrations relies on this being a total
-// function with no special case for "no table yet".
-//
-// CRITICAL: this must fully scan and close its *sql.Rows before returning.
-// Open (store.go) sets db.SetMaxOpenConns(1), so a single connection serves
-// the whole Store; a Rows left open here would still be holding that one
-// connection when applyMigration's BeginTx tries to acquire it. migrate is
-// called with context.Background() (store.go), which has no deadline, and
-// PRAGMA busy_timeout only bounds SQLite's own lock contention — it does not
-// bound database/sql's pool wait. Getting the ordering wrong here hangs
-// Relay startup FOREVER, not for a few seconds.
+// appliedVersions returns every version recorded in schema_migrations, or a
+// non-nil empty map on a brand-new database. It must fully scan and close its
+// rows before returning: the Store has one connection, and a Rows left open
+// would make applyMigration's BeginTx wait forever.
 func appliedVersions(ctx context.Context, db *sql.DB) (map[int]struct{}, error) {
 	exists, err := schemaMigrationsExists(ctx, db)
 	if err != nil {
@@ -205,14 +161,10 @@ func appliedVersions(ctx context.Context, db *sql.DB) (map[int]struct{}, error) 
 	return applied, nil
 }
 
-// pendingMigrations splits migrations (already in ascending version order,
-// per loadMigrations) against applied: pending is every migration whose
-// version is absent from applied, in that same ascending order; unknown is
-// every applied version with no corresponding embedded migration, sorted
-// ascending. A pure function — no ctx, no db — so the skipped-migration
-// scenario (embedded 1, 2, 22, 23 with applied {1, 2, 23}, expecting pending
-// [22]) is testable without a real database or an embedded file that does
-// not exist in this repo.
+// pendingMigrations splits migrations (ascending) against applied: pending is
+// every migration whose version is absent, in order; unknown is every applied
+// version with no embedded file, ascending. Pure, so the skipped-migration
+// case is testable without a database.
 func pendingMigrations(migrations []migration, applied map[int]struct{}) (pending []migration, unknown []int) {
 	embedded := make(map[int]struct{}, len(migrations))
 	for _, m := range migrations {
@@ -273,20 +225,10 @@ func applyMigration(ctx context.Context, db *sql.DB, m migration, logger *slog.L
 	return tx.Commit()
 }
 
-// splitStatements splits a migration file's SQL text into individual
-// statements on ";" so each can be executed separately.
-//
-// Whole-line "--" comments are stripped BEFORE the split. Without that, a
-// semicolon inside a comment splits the file mid-sentence and the remaining
-// prose is handed to SQLite as a statement — which fails the migration with a
-// syntax error pointing at an English word, and takes a while to recognise for
-// what it is. Migration comments are where the reasoning for a schema change
-// lives, so they are exactly the place ordinary punctuation appears.
-//
-// Remaining constraint, unchanged: a ";" inside a string literal, or inside a
-// trailing comment on the same line as SQL, still splits. Stripping those would
-// need a real tokenizer to tell a literal from a comment, and hand-written
-// schema migrations have no need of either.
+// splitStatements splits a migration's SQL text into statements on ";".
+// Whole-line "--" comments are stripped first, so a semicolon in a comment
+// cannot split the file. A ";" inside a string literal or a trailing comment
+// still splits; migrations must not use one.
 func splitStatements(sqlText string) []string {
 	parts := strings.Split(stripLineComments(sqlText), ";")
 	stmts := make([]string, 0, len(parts))
@@ -301,12 +243,8 @@ func splitStatements(sqlText string) []string {
 }
 
 // stripLineComments removes lines whose first non-whitespace characters are
-// "--", leaving every other line byte-for-byte intact.
-//
-// Deliberately only whole-line comments: a trailing "-- note" after SQL on the
-// same line is left alone, because distinguishing it from a "--" inside a
-// string literal needs a tokenizer, and guessing wrong would silently corrupt a
-// statement. Dropping a line that is unambiguously a comment cannot.
+// "--", leaving every other line intact. A trailing "--" after SQL is left
+// alone: telling it from one inside a literal needs a tokenizer.
 func stripLineComments(sqlText string) string {
 	lines := strings.Split(sqlText, "\n")
 	kept := lines[:0]

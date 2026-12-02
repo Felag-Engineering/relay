@@ -19,15 +19,11 @@ var (
 	// ErrTokenNotFound is returned when a token does not exist.
 	ErrTokenNotFound = errors.New("accounts: api token not found")
 
-	// ErrTokenInvalid is the single error returned for every failed
-	// verification — malformed, unknown, revoked, expired, or belonging to a
-	// disabled Account.
-	//
-	// Deliberately indistinguishable: a caller learning *why* their token
-	// failed learns whether it was ever real, which turns the auth endpoint
-	// into an oracle for token-guessing. The operator's view (via the API)
-	// reports the real state; the presenter of a bad token learns
-	// nothing.
+	// ErrTokenInvalid is the single error returned for every failed verification:
+	// malformed, unknown, revoked, expired, or belonging to a disabled Account.
+	// A presenter who learned why their token failed would learn whether it was
+	// ever real, an oracle for token-guessing; the operator's view through the API
+	// reports the real state.
 	ErrTokenInvalid = errors.New("accounts: api token invalid")
 
 	// ErrInvalidTTL is returned when minting with a negative TTL. Zero means
@@ -35,18 +31,10 @@ var (
 	ErrInvalidTTL = errors.New("accounts: token TTL must not be negative")
 )
 
-// Plaintext is a minted token's secret, in the one moment it exists in
-// memory. It exists as a distinct type so that the compiler, not reviewer
-// discipline, keeps it out of logs and error strings — the Go counterpart of
-// the Rust no-`Debug` guarantee pinned in docs/security/secret-handling-audit.md.
-//
-// String, GoString, LogValue, and MarshalJSON all redact, so every accidental
-// path — `fmt.Sprintf("%s"/"%v"/"%#v")`, `slog.Any`, `json.Marshal`, a struct
-// embedding it — emits the redaction rather than the secret. Reading the real
-// value requires calling [Plaintext.Reveal], which is greppable in review and
-// whose permitted call sites are enumerated — not assumed singular — on
-// Reveal's own doc comment below, and checked by
-// TestPlaintext_RevealCallSitesAreEnumerated.
+// Plaintext is a minted token's secret, in the one moment it exists in memory. A distinct type
+// lets the compiler keep it out of logs and error strings (docs/security/secret-handling-audit.md).
+// String, GoString, LogValue and MarshalJSON all redact; the real value comes out only through
+// [Plaintext.Reveal], whose call sites TestPlaintext_RevealCallSitesAreEnumerated checks.
 type Plaintext struct {
 	secret string
 }
@@ -54,23 +42,9 @@ type Plaintext struct {
 // NewPlaintext wraps a freshly minted secret.
 func NewPlaintext(secret string) Plaintext { return Plaintext{secret: secret} }
 
-// Reveal returns the secret. Every call site is a place the plaintext
-// escapes, so the permitted ones are enumerated rather than assumed to be
-// singular:
-//
-//   - relay/internal/controlplane/api/accounts.go — the Control API's mint
-//     response.
-//   - relay/cmd/relay/init.go — `relay init`'s stdout.
-//   - relay/internal/controlplane/console/accounts_write.go — the Console's
-//     mint response. It is the one write route on that surface that
-//     does not post-redirect-get, precisely so the plaintext never enters a
-//     URL.
-//
-// TestPlaintext_RevealCallSitesAreEnumerated (tokens_test.go) makes this list
-// a checked fact rather than a comment a fourth call site could silently
-// outdate: a new caller of Reveal() must be added there deliberately, and a
-// removed one must be deleted from there, because the check is an EQUALITY in
-// both directions.
+// Reveal returns the secret. Every call site is a place the plaintext escapes, so the permitted
+// ones are an exact list in TestPlaintext_RevealCallSitesAreEnumerated: a new caller must be
+// added there deliberately.
 func (p Plaintext) Reveal() string { return p.secret }
 
 // redacted is what every incidental rendering of a Plaintext produces.

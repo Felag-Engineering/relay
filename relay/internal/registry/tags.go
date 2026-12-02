@@ -100,15 +100,13 @@ func (e *InitialTagError) Error() string {
 
 func (e *InitialTagError) Unwrap() error { return e.Err }
 
-// ParseInitialTags checks the initial tags an Enrollment Token names, each in
-// written form "tag:key=value", and returns them as bare key to value. It is
-// the one parse of initial tags: the mint, the check at enrollment and the write
-// all call it. A relay: label is refused naming it, so the refusal is the same
-// whoever mints; any other entry without the exact-case "tag:" prefix, a key or
-// value that fails WellFormedLabel or the tag length bounds, a key named twice,
-// and more than MaxTagsPerNode keys are refused too. Nothing is sanitised or
-// truncated; nil or empty tags are an empty set. Who may mint tags is not
-// decided here.
+// ParseInitialTags checks the initial tags an Enrollment Token names, each
+// "tag:key=value", and returns them as bare key to value. It is the one parse
+// of initial tags, for the mint, the check at enrollment and the write. It
+// refuses a relay: label by name, an entry without the exact-case "tag:"
+// prefix, a pair failing WellFormedLabel or the tag length bounds, a repeated
+// key, and more than MaxTagsPerNode keys; nothing is sanitised. Nil or empty
+// tags are an empty set. Who may mint tags is not decided here.
 func ParseInitialTags(tags []string) (map[string]string, error) {
 	parsed := make(map[string]string, len(tags))
 	for _, entry := range tags {

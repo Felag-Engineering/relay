@@ -16,32 +16,14 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
-// This is an EXEC file (listed in no_dispatch_test.go's execFiles): unlike
-// mcp.go/tools_nodes.go/tools_operations.go/attribution.go, it is allowed to
-// spell capability.Principal/Selector/NodeResult/FrozenError/CapExceededError
-// — needed for Executor's signature and renderRunError's error rendering. It
-// must never spell capability.Execution, capability.NewExecution, or
-// newDispatch — those remain forbidden in every mcp file, exec or not, by
-// .golangci.yml's "adapter boundary" patterns and no_dispatch_test.go; this
-// file's only path to a real dispatch is the
-// Executor interface below, injected by the composition root
-// (cmd/relay/main.go), never constructed here.
-//
-// These tools are wired against the capability layer's execution service
-// but do NOT flip production dispatch on: whether an Execution is built at
-// all is Config.ControlEnabled's call. Their acceptance is proven in-package
-// against a test-wired execution capability (mcp_test.go/mcp_exec_test.go).
-//
-// ADR-0029 decision 6: run_operation and raw_exec are the answered
-// retry's only callers. This file reaches acceptElicitedAnswer in
-// tools_approval.go and renders whatever it returns through that same
-// file's methods (decisionOutput, refusalOutput, dispatchError,
-// reattachError, answerStateRefusedOutput); like every file in the package
-// it names no decision identifier (no_decision_test.go). The Job-bound branch
-// (elicitedApprovedJobBound) is an AUDITED read (ADR-0025) through auditRead,
-// where get_job's read goes through the capability read lane: a bound Job's
-// captured output may belong to another Account's dispatch, so it is read only
-// after auditRead succeeds, and fails closed otherwise.
+// This is an exec file in no_dispatch_test.go's sense: it may spell the
+// capability types Executor's signature and error rendering need, and never
+// capability.Execution, capability.NewExecution or newDispatch (.golangci.yml
+// "adapter boundary"). Its only path to a dispatch is the injected Executor.
+// run_operation and raw_exec are the answered retry's only callers (ADR-0029),
+// rendering through tools_approval.go's methods; the file names no decision
+// identifier (no_decision_test.go). A Job-bound re-attach reads another
+// Account's output only after auditRead succeeds, failing closed (ADR-0025).
 
 // Executor is the narrow capability-layer entry point the execution tools
 // dispatch through — Execution.Start and Execution.CancelJob's exact shape,
@@ -63,20 +45,11 @@ type Executor interface {
 	Plan(ctx context.Context, p capability.Principal, sel capability.Selector, act jobs.Action) (capability.PlanResult, error)
 }
 
-// execAdapter narrows an arbitrary Executor down to a value whose dynamic
-// type is execAdapter itself, exposing only Run/CancelJob — the execution-
-// tool sibling of nodeReaderAdapter/policyReaderAdapter/operationListerAdapter
-// (mcp.go): it is what makes a `.(*capability.Execution)` type assertion on
-// the value New() was given fail at runtime, not just at the static-
-// interface boundary, so an exec tool can never reach back through it to a
-// wider method set (*capability.Execution exposes Plan, Start and more than
-// Executor does). The Freeze is not one of them: it lives on
-// *capability.Control, which Execution does not expose.
-//
-// RB1 (plan review): defined HERE, an exec file, rather than mcp.go, so
-// mcp.go's source never spells capability.Principal and stays a strict
-// file under no_dispatch_test.go's guard — mcp.go wires this with an
-// unqualified `execAdapter{r: exec}` composite literal.
+// execAdapter narrows an arbitrary Executor to a value whose dynamic type is
+// execAdapter itself, so a type assertion back to *capability.Execution fails
+// at runtime and an exec tool can never reach its wider method set. It is
+// defined in this exec file, not mcp.go, so mcp.go never spells
+// capability.Principal and stays strict under no_dispatch_test.go.
 type execAdapter struct {
 	r Executor
 }
@@ -94,14 +67,10 @@ func (a execAdapter) Plan(ctx context.Context, p capability.Principal, sel capab
 }
 
 // requirePrincipal returns the Principal controlplane.Authenticator.Middleware
-// injected into ctx, or a legible tool error if none is present (RB4, plan
-// review): run_operation/raw_exec/cancel_job must never dispatch or cancel
-// with an unattributed (zero-value) capability.Principal. This is the
-// execution tools' stricter sibling of attribution.go's logPrincipal, which
-// silently no-ops on !ok — fine for a read tool, not for an RCE surface.
-// Middleware always injects a Principal in production, so !ok is
-// unreachable there; "prefer the more restrictive option" (AGENTS.md)
-// requires the explicit guard anyway.
+// injected into ctx, or a legible tool error if none is present: the execution
+// tools must never dispatch or cancel with an unattributed Principal. Unlike
+// attribution.go's logPrincipal, which no-ops for a read tool, it guards
+// explicitly even though Middleware always injects one.
 func requirePrincipal(ctx context.Context) (capability.Principal, error) {
 	p, ok := controlplane.PrincipalFromContext(ctx)
 	if !ok {
@@ -199,16 +168,10 @@ func outcomeAuditFailureOutput(f *controlplane.RenderedOutcomeAuditFailure) *Out
 }
 
 // renderRunError translates an error returned by Executor.Start into the tool
-// error the SDK renders (IsError=true, message = err.Error()): a Freeze
-// refusal becomes a distinct, legible "the Relay is frozen" message; a
-// blast-radius cap rejection is returned verbatim (CapExceededError.Error()
-// already states matched/cap/class); a zero-match refusal is returned
-// verbatim too (NoNodesMatchedError.Error() already carries the token and
-// the canonical Selector) — err itself, not just the unwrapped
-// NoNodesMatchedError, so a joined audit-write failure stays visible to the
-// caller (errors.As still finds the type on the joined err); an empty-Selector
-// refusal is returned verbatim too, since it already names how to proceed;
-// anything else is wrapped generically.
+// error the SDK renders. A Freeze refusal becomes a legible "the Relay is
+// frozen" message; a blast-cap, zero-match or empty-Selector refusal is
+// returned verbatim, as err itself so a joined audit-write failure stays
+// visible; anything else is wrapped generically.
 func renderRunError(err error) error {
 	var frozenErr *capability.FrozenError
 	if errors.As(err, &frozenErr) {
@@ -322,24 +285,13 @@ func tightenExecInputSchema[In any]() *schema.Schema {
 	return s
 }
 
-// dispatch runs act against sel through exec, then renders the full per-Node
-// result set — the shared body of run_operation and raw_exec once each has
-// built its own jobs.Action. A zero-match dispatch is refused by the
-// capability layer as no_nodes_matched and comes back as a tool error via
-// renderRunError.
-//
-// A PARKED dispatch (ADR-0027) is the one non-nil error from Run that is not a
-// refusal, and it is rendered as a successful result carrying
-// pending_approval — see PendingApprovalOutput for why reporting it as a tool
-// error would actively mislead the AI-agent that receives it. The parked value
-// is ALSO returned directly (nil otherwise), so a caller can decide whether
-// to render a question instead (elicit.go) without re-deriving it from the
-// rendered output.
-//
-// It returns the whole RunOrPlanOutput rather than an ExecutionOutput so both
-// execution tools share one construction of the result shape; having each call
-// site assemble its own is how the park branch would get added to one tool and
-// forgotten in the other.
+// dispatch runs act against sel through exec and renders the full per-Node
+// result set, the shared body of run_operation and raw_exec, so the park
+// branch cannot be added to one tool and forgotten in the other. A zero match
+// comes back as a tool error via renderRunError. A parked dispatch (ADR-0027)
+// is rendered as a successful pending_approval result (see
+// PendingApprovalOutput) and also returned directly, so a caller can render a
+// question instead (elicit.go).
 func dispatch(ctx context.Context, exec Executor, results JobResultReader, p capability.Principal, sel capability.Selector, act jobs.Action, o dispatchOpts) (RunOrPlanOutput, *capability.ParkedError, error) {
 	sj, err := exec.Start(ctx, p, sel, act, capability.StartOptions{IdempotencyKey: o.key})
 	if err != nil {
@@ -435,41 +387,22 @@ const resultShapeClause = "Result shape: per-Node exit_code is present only when
 	"the Job an earlier call created."
 
 // toolRunOperation and toolRawExec are the two execution tools' registered
-// Names, for elicit.go's question() call (and its own tests) to pass the
-// same value sealed into a question's requestState as what is actually
-// registered below.
-//
-// The sdkmcp.Tool{Name: ...} literals below MUST stay literal STRINGS,
-// duplicating these constants' values, rather than referencing them:
-// preflight_surface_test.go's PF-1 guard (security review cycle 2, SR1)
-// AST-walks every &sdkmcp.Tool{Name: "..."} registration and fails closed —
-// a t.Errorf naming the file and line, never a silent skip — on a Name that
-// does not resolve to a string literal, specifically so a tool registered
-// under a package-level name constant cannot evade the preflight-detector
-// scan. Keep the two in sync; TestNoPreflightToolOrMethodIsRegistered's
-// exact-set assertion catches a drift immediately.
+// names, sealed into a question's requestState. The sdkmcp.Tool{Name: ...}
+// registrations below stay string literals duplicating them:
+// preflight_surface_test.go's PF-1 guard fails on a Name that is not a string
+// literal, so no tool can evade the preflight-detector scan.
+// TestNoPreflightToolOrMethodIsRegistered catches a drift between the two.
 const (
 	toolRunOperation = "run_operation"
 	toolRawExec      = "raw_exec"
 )
 
 // isAnsweredRetry reports whether req is a retried tool call carrying an
-// answer to a parked approval — the one condition under which
-// run_operation/raw_exec call answerThenDispatch instead of dispatching
-// directly. True only when ALL of:
-//
-//   - ask is non-nil (nil exactly when the option is off, mcp.go:280 — a
-//     server that never asks a question also never accepts an answer);
-//   - clientCanBeAsked(req) is true (elicit.go): a client that could never
-//     have been asked could never have received a question, so any
-//     requestState/inputResponses it sends are stray, and the call is
-//     treated exactly as today's call (AP-85) — its fields
-//     are ignored rather than fed to the decision path;
-//   - the call actually carries a requestState, or at least one answered
-//     input request.
-//
-// This only NARROWS which calls are treated as an answered retry (invariant
-// 10): it can never turn an ordinary call into one, only the reverse.
+// answer to a parked approval. True only when ask is non-nil (a server that
+// never asks never accepts an answer), clientCanBeAsked(req) holds (otherwise
+// any requestState or inputResponses are stray and ignored, AP-85), and the
+// call carries a requestState or an answered input request. It only narrows
+// which calls are answered retries (invariant 10).
 func isAnsweredRetry(ask *questioner, req *sdkmcp.CallToolRequest) bool {
 	if ask == nil || !clientCanBeAsked(req) {
 		return false
@@ -477,25 +410,13 @@ func isAnsweredRetry(ask *questioner, req *sdkmcp.CallToolRequest) bool {
 	return req.Params.RequestState != "" || len(req.Params.InputResponses) > 0
 }
 
-// answerThenDispatch is the ONE function run_operation and raw_exec both call
-// for an answered retry, so the branch cannot drift between them: it
-// decides the answer FIRST, then re-enters the whole dispatch pipeline at
-// most once. See the issue's decision table for the outcome-by-outcome
-// contract; every branch here returns a tool RESULT carrying a decision or a
-// refusal block, never a tool error, EXCEPT a dispatch error after the
-// answer was taken (an ordinary dispatch failure, the accepted judgement
-// call) and the Job-bound branch's unauditable-read failure.
-//
-// tool is the calling tool's registered name (toolRunOperation/toolRawExec)
-// and in is its own typed input value — the SAME value passed to
-// dispatch/ask.question, so the digest acceptElicitedAnswer checks can never
-// drift from what emission sealed (there is no second digest function).
-//
-// From the answer side this names ONLY acceptElicitedAnswer, its result
-// type, the elicitedOutcome constants, answerStateRefusedOutput and the
-// result's own rendering methods (decisionOutput, refusalOutput,
-// dispatchError, reattachError) and, like every file in the package, no
-// decision identifier (no_decision_test.go).
+// answerThenDispatch is the one function run_operation and raw_exec both call
+// for an answered retry, so the branch cannot drift between them: it decides
+// the answer first, then re-enters the dispatch pipeline at most once. Every
+// branch returns a tool result with a decision or refusal block, never a tool
+// error, except a dispatch error after the answer was taken and the Job-bound
+// branch's unauditable read. tool and in are the same values passed to
+// dispatch and ask.question, so the checked digest cannot drift from the seal.
 func answerThenDispatch(
 	ctx context.Context, req *sdkmcp.CallToolRequest, p capability.Principal,
 	exec Executor, results JobResultReader, reads ReadAuditor, answerer ApprovalAnswerer,
@@ -517,20 +438,12 @@ func answerThenDispatch(
 
 	switch r.Outcome {
 	case elicitedApproved, elicitedLapsed:
-		// A concurrent approving retry, or a plain re-drive carrying no
-		// request state at all, is now resolved in the capability layer
-		// (AP-77): Execution.Run claims a single-Plan approval's release
-		// exactly once, inside a store transaction, before it dispatches, and
-		// a loser re-attaches to the winner's Job instead of dispatching a
-		// second one. This branch therefore cannot mint a second Job.
-		//
-		// The elicitedApprovedJobBound branch below remains AP-67's narrower
-		// answered-retry re-attach, and the two differ in one respect worth
-		// keeping straight: that branch trusts the sealed request state and
-		// re-attaches without re-checking the approval's deadline, while this
-		// capability-layer claim is bounded by Satisfied(now) — a re-drive
-		// past the deadline parks afresh rather than re-attaching forever
-		// (AP-25).
+		// A concurrent approving retry, or a re-drive with no request state, is
+		// resolved in the capability layer (AP-77): Run claims a single-Plan
+		// approval's release once, in a store transaction, and a loser re-attaches to
+		// the winner's Job, so this branch cannot mint a second Job. Unlike the
+		// elicitedApprovedJobBound re-attach (AP-67), which trusts the sealed state,
+		// this claim is bounded by the deadline; past it a re-drive parks afresh (AP-25).
 		out, parked, err := dispatch(ctx, exec, results, p, sel, act, o)
 		if err != nil {
 			return nil, RunOrPlanOutput{}, r.dispatchError(err)
@@ -572,30 +485,13 @@ func answerThenDispatch(
 	}
 }
 
-// registerExecutionTools registers run_operation and raw_exec on srv — the
-// two ADR-0003 execution meta-tools. Both are thin: ParseSelector -> build
-// the Action -> requirePrincipal -> branch on plan -> render. Neither
-// evaluates Policy or the blast-radius cap itself (invariant 10/12); both
-// dispatch (or, when plan=true, query) through the SAME injected Executor,
-// so every acceptance the capability layer already proves (Freeze/authz/cap/
-// audit, at-most-once, plan mode) carries through unchanged.
-//
-// Their Descriptions are the ADR-0001 typed-path-by-default safety
-// assumption engineered into words: run_operation presents itself as
-// the DEFAULT and raw_exec as the ESCAPE HATCH, both cross-reference plan
-// mode via the identical planModeClause, and run_operation's steers a
-// denied_by_policy result toward describe_node rather than blind retries.
-//
-// ask (elicit.go, S2b) is nil-receiver safe: a nil *questioner never asks, so
-// a park always renders pending_approval exactly as before it existed.
-// isAnsweredRetry gates the same nil-receiver-safe path: an answered
-// retry can only exist where a question could have been asked in the first
-// place.
-//
-// reads is used only by the Job-bound re-attach branch (auditRead, ADR-0025:
-// the re-attached Job's captured output may belong to another Account's
-// dispatch, exactly get_job's case); answerer and now are acceptElicitedAnswer's
-// own parameters, threaded straight through from mcp.New's cfg.
+// registerExecutionTools registers run_operation and raw_exec, the ADR-0003
+// execution meta-tools. Both are thin and dispatch, or with plan=true query,
+// through the injected Executor; neither evaluates Policy or the blast cap
+// (invariants 10, 12). Their Descriptions carry ADR-0001's typed-path default:
+// run_operation is the default, raw_exec the escape hatch. A nil ask never asks,
+// so a park renders pending_approval; reads serves only the Job-bound re-attach
+// (auditRead, ADR-0025).
 func registerExecutionTools(srv *sdkmcp.Server, exec Executor, results JobResultReader, ask *questioner, reads ReadAuditor, answerer ApprovalAnswerer, now func() time.Time) {
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "run_operation", // keep in sync with toolRunOperation (PF-1, see the const doc above)
@@ -648,7 +544,7 @@ func registerExecutionTools(srv *sdkmcp.Server, exec Executor, results JobResult
 		// re-enters the pipeline below at most once itself — it never falls
 		// through to the plain dispatch() call that follows. A plan=true
 		// call never reaches here (it returned above), so a retry carrying
-		// plan=true is handled exactly like today's call regardless of this
+		// plan=true is handled as an ordinary call regardless of this
 		// check (a plan is not a park).
 		if isAnsweredRetry(ask, req) {
 			return answerThenDispatch(ctx, req, p, exec, results, reads, answerer, ask, now, toolRunOperation, in, sel, act, o)

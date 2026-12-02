@@ -1,42 +1,13 @@
 package console
 
-// access.go is the Access screen (spec 20): who signed in, who failed to,
-// who changed an Account, and who minted or revoked it a credential.
-//
-// # Admin only, in the Console only (D17 ruling 4)
-//
-// The route's MinRole is admin (console.go), which narrows what this Console
-// mounts and nothing else. The records this screen lists stay on the audit
-// read lane under its existing role rules, so the Control API returns them
-// to any Account those rules already allow — making the records themselves
-// admin-only would be a capability-layer decision, and it has not been
-// taken. This file interprets no role: it sends every request to
-// capability.ReadLane.QueryAudit with the caller unchanged, exactly as every
-// other screen on Deps.Queries does (invariant 10, ADR-0025).
-//
-// # Why a failed sign-in reconstructs nothing
-//
-// A failed or throttled sign-in records the typed name only when it is a
-// real Account's (D19): a name box can hold a password. This screen draws
-// what the record carries and never resolves it against the registry, so a
-// record with no typed name is drawn as "a name that is not an Account".
-// accessAttempt still has exactly three answers (succeeded, failed,
-// throttled) and no fourth that says which half was wrong.
-//
-// A step-up row differs: its actor is the session's verified Account, as the
-// record carries it, and it is still never resolved against the registry.
-//
-// # Why there is no subject filter
-//
-// The Account a change was made to — the subject of an account or
-// api-token row — is written into the record's free-text Reason, which the
-// audit query seam cannot filter on. The Actor filter (accessFilter.Account)
-// matches the VERIFIED actor instead, the same AccountID Activity's own
-// Principal filter matches. The subject comes from the record's Reason alone,
-// with its leading Account ID drawn as an identifier (spec 20, D33), and is
-// never resolved through Deps.Accounts — accessRowFrom does
-// not touch that seam at all (04-activity.md's "Kind is never read from the
-// registry" reasoning applies the same way here).
+// access.go is the Access screen (20-access.md): sign-ins, step-ups, Account
+// changes and API Token mints and revokes. The admin MinRole narrows only what
+// this Console mounts; the records stay on the audit read lane under its own
+// role rules, and every read goes to capability.ReadLane.QueryAudit with the
+// caller unchanged (invariant 10, ADR-0025). A row draws what its record
+// carries and never resolves a name or subject against the registry: a failed
+// sign-in records the typed name only when it is a real Account's, because a
+// name box can hold a password.
 
 import (
 	"net/http"
@@ -70,22 +41,11 @@ const (
 var accessKindOrder = []accessKind{accessSignIn, accessStepUp, accessAccount, accessAPIToken}
 
 // accessKindOf reports which Access family k belongs to, ok=false for every
-// other audit kind — Activity's home, or (for a kind neither package names)
-// its `other` family.
-//
-// This is the explicit switch over the 17 kinds spec 20's Row kinds table
-// names (4 sign-in + 3 step-up + 8 account + 2 api-token; audit.go's
-// declaration order), and it is the ONE place this package names them: every
-// derived list below comes from walking audit.Kinds() through this function,
-// so Access and Activity (kindOf's own first case) partition the audit
-// vocabulary by construction rather than by two lists that have to agree.
-//
-// Forward risk, not closed by anything here: a future auth kind added to
-// internal/audit without a case here falls to
-// Activity's `other` family instead of failing loudly. A name-based rule
-// (a "_failed" suffix, say) was tried for a neighbouring question and
-// rejected — see internal/audit's authFailureKinds doc for why it missed the
-// exact case it was written for.
+// other audit kind. It is the one place this package names the 17 kinds of
+// 20-access.md's Row kinds table: every derived list walks audit.Kinds()
+// through it, so Access and Activity partition the audit vocabulary by
+// construction. A new auth kind with no case here falls to Activity's `other`
+// family rather than failing loudly.
 func accessKindOf(k string) (accessKind, bool) {
 	switch k {
 	case audit.KindLoginSucceeded, audit.KindLoginFailed, audit.KindLoginThrottled, audit.KindLogout:
@@ -103,15 +63,9 @@ func accessKindOf(k string) (accessKind, bool) {
 }
 
 // accessKindsByFamily is accessKindOf's inverse, computed once from
-// audit.Kinds() rather than hand-written beside it — the same
-// derived-not-enumerated posture activity.go's buildKindsByFamily takes.
-//
-// It panics at init if any family in accessKindOrder came back empty: an
-// empty family would make accessLaneKinds hand capability.AuditFilter an
-// empty Kinds slice for that chip, which matches EVERY row on the trail
-// rather than none (AuditFilter's zero-value contract) — the one direction a
-// filter must never fail. accounts.go's buildAgentCallKinds takes the same
-// posture over its own lane.
+// audit.Kinds(). It panics at init on an empty family: an empty Kinds slice
+// matches every row on capability.AuditFilter's contract, so an empty family
+// would widen its chip to the whole trail.
 var accessKindsByFamily = buildAccessKindsByFamily()
 
 func buildAccessKindsByFamily() map[accessKind][]string {
@@ -147,19 +101,13 @@ func buildAccessAllKinds() []string {
 }
 
 // accessFailureKinds is failures-only's narrower vocabulary: a submitted
-// credential that was compared and refused, at either door.
-//
-// Deliberately NOT audit.AuthFailureKinds(), which also holds the two
-// throttled kinds. Spec 20 says a throttled attempt was refused before any
-// credential was even compared, so it is never counted as a failure here —
-// even though internal/audit's own "is someone grinding a password" question
-// answers yes to a throttle too. The two questions are different, and this
-// screen asks only the first.
+// credential that was compared and refused, at either door. Not
+// audit.AuthFailureKinds(): a throttled attempt was refused before any
+// credential was compared, so this screen never counts it as a failure.
 var accessFailureKinds = []string{audit.KindLoginFailed, audit.KindStepUpFailed}
 
 // accessSummary renders the per-kind sentence for one of the 17 Access
-// kinds. MOVED, unchanged, from activity.go's summarize — this is the one
-// place either screen spells these sentences.
+// kinds; it is the one place either screen spells these sentences.
 //
 // forced= is read only on a password_change record: its Reason has forced=
 // right after the Relay-minted account_id and before anything free-text, and a
@@ -229,7 +177,7 @@ func accessAttempt(kind string) string {
 	}
 }
 
-// accessRow is one rendered record. There is NO Password, Hash, Secret,
+// accessRow is one rendered record. There is no Password, Hash, Secret,
 // Plaintext or Token-value field, and TestAccess_ARowHasNoFieldASecretCouldOccupy
 // pins it structurally.
 type accessRow struct {
@@ -241,20 +189,18 @@ type accessRow struct {
 	at   time.Time
 	When string
 
-	// Actor is set ONLY when f.VerifiedAccountID != "" — principalText(f),
+	// Actor is set only when f.VerifiedAccountID != "": principalText(f),
 	// drawn as a verified chip. A record with no verified Account (every
-	// failed or throttled sign-in, by design, and any step-up record that
-	// carries no verified Account) leaves this empty
-	// and the template draws a dim "no verified Account" instead: a bare
-	// Principal string is never promoted to a verified chip. There is no
-	// separate Verified flag — Actor != "" already means verified.
+	// failed or throttled sign-in) leaves it empty and the template draws a
+	// dim "no verified Account": a bare Principal string is never promoted
+	// to a verified chip. Actor != "" is what verified means.
 	Actor string
 
 	// ActorHref is set exactly when Actor is set: it filters this screen by
-	// the VERIFIED Account ID (D18), never by name.
+	// the verified Account ID, never by name.
 	ActorHref string
 
-	// HostLever is set only when the record names no verified Account AND its
+	// HostLever is set only when the record names no verified Account and its
 	// Principal is audit.PrincipalLocalHost: an act by root on the Relay host,
 	// neither a verified Account nor an asserted claim, so it gets neither
 	// chip.
@@ -365,9 +311,9 @@ type accessFilter struct {
 	// Kind selects one family; empty runs every family accessKindOf admits.
 	Kind string
 
-	// Account is the VERIFIED actor — the same AccountID Activity's own
-	// Principal filter matches, never the changed Account (this file's
-	// header comment).
+	// Account is the verified actor, never the changed Account: the subject
+	// lives only in the record's free-text Reason, which the audit query
+	// cannot filter on.
 	Account string
 
 	// Failures narrows to a submitted credential that was compared and
@@ -381,7 +327,7 @@ type accessFilter struct {
 
 // parseAccessFilter reads the filter out of the URL, returning a note for
 // anything it could not read — the same drop-and-name rule
-// parseActivityFilter follows, through the SAME time-range parser
+// parseActivityFilter follows, through the same time-range parser
 // (parseTimeRange, activity.go) so the two screens cannot come to disagree
 // about what a range that quietly became "everything" looks like.
 func parseAccessFilter(r *http.Request, now time.Time) (accessFilter, string) {
@@ -441,7 +387,7 @@ func (f accessFilter) narrowing() bool {
 }
 
 // withKind returns the filter with a different kind and no cursor — what a
-// family chip links to. Selecting the current kind CLEARS it, so a chip is a
+// family chip links to. Selecting the current kind clears it, so a chip is a
 // toggle.
 func (f accessFilter) withKind(k accessKind) accessFilter {
 	if f.Kind == string(k) {
@@ -499,16 +445,12 @@ type accessFailuresChip struct {
 	Href    string
 }
 
-// accessLaneKinds decides which audit kinds a filter selects.
-//
-// known=false means ?kind= named no family this screen has: NOTHING is
-// queried in that case, never falling back to every family — the same rule
-// Activity's own activityLanes follows. A failures-only toggle over a family
-// with no failure kind (account, api-token) intersects to nothing and is
-// spelled with noSuchAuditKind (activity.go's sentinel) rather than an empty
-// slice, because an empty Kinds slice matches EVERY row on
-// capability.AuditFilter's contract — the one direction a filter must never
-// widen.
+// accessLaneKinds decides which audit kinds a filter selects. known=false
+// means ?kind= named no family this screen has, and nothing is queried. A
+// failures-only toggle over a family with no failure kind intersects to
+// nothing and is spelled with noSuchAuditKind rather than an empty slice,
+// because an empty Kinds slice matches every row on capability.AuditFilter's
+// contract.
 func accessLaneKinds(f accessFilter) (kinds []string, known bool) {
 	if f.Kind == "" {
 		kinds, known = accessAllKinds, true

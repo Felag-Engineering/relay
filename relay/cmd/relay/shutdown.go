@@ -43,21 +43,13 @@ func notifyStop() (<-chan os.Signal, func()) {
 }
 
 // shutdownRelay stops the Relay accepting dispatches and waits, for at most
-// bound, for the Jobs it already started to write their outcome (EX-11).
-//
-// The control-plane listener is the only one that can dispatch; it is closed
-// while Execution.Drain makes Start refuse any request already inside a
-// handler. The node-plane gRPC server is deliberately left alone: stopping it
-// would end every Tunnel, and the Router's offline hook would then resolve each
-// still-running Task as node-offline, an outcome the Node never reported for a
-// Task it may still be running. Left to the process exit, the Task stays in
-// flight in the store, and the next start re-sends it under its own ID for its
-// result if its Node connects within ten minutes of its dispatch (EX-71,
-// invariant 4). The shutdown sends, cancels and resolves
-// nothing.
-//
-// Once the grace or the bound expires, main returns and the store closes, so a
-// handler or a Job's accounting still running fails its write and logs it.
+// bound, for the Jobs it started to write their outcome (EX-11). Only the
+// control-plane listener can dispatch, so it is closed while Execution.Drain
+// refuses new work. The node-plane server is left alone: stopping it would
+// resolve still-running Tasks as node-offline, which the Node never reported.
+// A Task left in flight is re-sent for its result by the next start (EX-71,
+// invariant 4). Once the grace or the bound expires, the store closes and a
+// still-running write fails and logs.
 func shutdownRelay(deps *appDeps, bound time.Duration, log *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()

@@ -23,7 +23,7 @@ const toolGetJob = "get_job"
 
 // JobResult is one Job and every one of its Tasks, as stored.
 //
-// Output is NOT stripped here, unlike QueryTasks: this is the result-retrieval
+// Output is not stripped here, unlike QueryTasks: this is the result-retrieval
 // read that exists to return what ran, and a read's output is held only in its
 // Task row (EX-45). Rendering and truncation stay with the adapters
 // (controlplane.RenderTaskResult).

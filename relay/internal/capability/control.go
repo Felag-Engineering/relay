@@ -42,40 +42,21 @@ func newControl(rec *Recorder, authz Authorizer, freeze FreezeStore) *Control {
 	return &Control{rec: rec, authz: authz, freeze: freeze}
 }
 
-// ErrFreezeReasonRequired is returned by ReleaseFreeze when reason is empty
-// or whitespace. ADR-0013's asymmetric activation is not decoration: engaging
-// the emergency stop is cheap and reason-free, and releasing it is the
-// deliberate act that must say why, because the reason is what a later reader
-// has to reconstruct the incident from. Enforced here rather than per surface
-// so a Console or a future CLI cannot release without one.
+// ErrFreezeReasonRequired is returned by ReleaseFreeze when reason is empty or whitespace:
+// engaging is cheap and reason-free, releasing must say why (ADR-0013). Enforced here so no
+// surface can release without one.
 var ErrFreezeReasonRequired = errors.New("capability: releasing the Freeze requires a non-empty reason (ADR-0013)")
 
-// localHostPrincipal attributes an engage/release performed by root on the
-// Relay host itself (the signal lever, cmd/relay/freeze_signal.go). It is
-// deliberately role-less and kind-less: it is not an Account, it holds no
-// credential, and its authority is process-signal privilege on the box —
-// which is strictly greater than any API credential's.
-//
-// Defined here, once, so the attribution string recorded for the host lever
-// cannot drift from the two methods allowed to use it.
+// localHostPrincipal attributes an engage/release by root on the Relay host (the signal
+// lever, cmd/relay/freeze_signal.go). Role-less and kind-less: not an Account, no credential;
+// its authority is process-signal privilege on the box.
 func localHostPrincipal() Principal { return Principal{Account: "local-host"} }
 
-// EngageFreeze sets the Relay-wide Freeze (ADR-0013), attributed to p:
-// authorized first, then persisted (so a crash after the store call still
-// leaves the Freeze engaged), then recorded via AuditSink.RecordFreeze. If
-// persistence fails, the audit call is skipped — there is nothing true to
-// record — and the persistence error is returned.
-//
-// The floor is `operator`, AND the Principal must be a human Account.
-// The role half is ADR-0013's "engage cheap": anyone who may run anything may
-// also pull the cord. The human half is ADR-0013's 2026-08-24 amendment, and it is
-// not a role question at all — a machine Account at `operator` freezing the
-// fleet is a jailbroken AI-agent switching off its own overseers, a denial of
-// service the fire-alarm argument does not cover. Authority is still the Role
-// (principal.go); Kind answers only the question authority cannot.
-//
-// A refusal is audited as a refusal, with the Principal, exactly like a
-// refused dispatch — see refuseControl.
+// EngageFreeze sets the Relay-wide Freeze (ADR-0013), attributed to p: authorized, then
+// persisted, then recorded. If persistence fails nothing is recorded and its error returns.
+// The floor is `operator` and a human Account: a machine Account freezing the fleet is an
+// AI-agent switching off its overseers (ADR-0013, amended 2026-08-24; docs/specs/freeze.md).
+// A refusal is audited with the Principal (refuseControl).
 func (c *Control) EngageFreeze(ctx context.Context, p Principal) error {
 	// The audit record keeps the asserted attribution; the decision never reads it.
 	if err := c.authz.AuthorizeControl(withoutAssertions(ctx), p, ControlFreezeEngage); err != nil {
@@ -84,17 +65,10 @@ func (c *Control) EngageFreeze(ctx context.Context, p Principal) error {
 	return c.engageFreeze(ctx, p)
 }
 
-// EngageFreezeLocal engages the Freeze on behalf of root on the Relay host —
-// ADR-0013's second activation path ("or locally on the Relay host"), which
-// exists precisely for the case where the distrusted thing IS the API
-// credential.
-//
-// It is a separate method rather than a Principal the role gate happens to
-// wave through, because the two are different roots of authority and that
-// difference should be visible at the call site. Authority-by-call-site is
-// also what keeps it unreachable from any surface: the Control API holds a
-// Freezer interface carrying only the gated pair (api.Freezer), so no route
-// can reach this even by accident.
+// EngageFreezeLocal engages the Freeze on behalf of root on the Relay host (ADR-0013's second
+// activation path, for when the distrusted thing is the API credential). A separate method,
+// not a Principal the gate waves through, so no surface can reach it: the Control API holds
+// an interface carrying only the gated pair.
 func (c *Control) EngageFreezeLocal(ctx context.Context) error {
 	return c.engageFreeze(ctx, localHostPrincipal())
 }

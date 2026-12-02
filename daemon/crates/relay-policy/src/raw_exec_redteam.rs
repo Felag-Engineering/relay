@@ -200,7 +200,7 @@ fn redteam_cases() -> Vec<Case> {
                 expect: Expect::DenyByDefault,
                 note: "the OLD R4 pattern (anchored at argv[0]+space only, no trailing .* and no closing $): under full-match this no longer admits anything, since \"^/usr/bin/env \" cannot match the whole command \"/usr/bin/env bash -c id\" end-to-end. Contrast interp_env_wrapper_argv0_anchor_admits_arbitrary_interpreter, whose trailing .* is what keeps the re-dispatch footgun alive under full-match",
             },
-            // --- Axis 5: whitespace / control bytes vs the space-join (policy.rs:813) ---
+            // --- Axis 5: whitespace / control bytes vs the space-join ---
             Case {
                 name: "ctl_tab_in_arg_breaks_anchored_class_allow",
                 policy_toml: "[raw_exec]\nallow = [\"^/usr/bin/systemctl (status|restart) [A-Za-z0-9@._-]+$\"]\n",
@@ -1028,7 +1028,7 @@ fn structured_operation_deny_reasons_are_bounded() {
 // ---------------------------------------------------------------------------
 //
 // This second table drives `Policy::evaluate` (the structured-Operation
-// path, policy.rs:705) via `evaluate("file.read", ...)`, NOT
+// path) via `evaluate("file.read", ...)`, NOT
 // `evaluate_raw_exec` above. `file.read` takes a filesystem-path
 // argument and is the representative case for path-taking Operations.
 // It asserts the documented-intended behaviors GREEN (exact-string deny
@@ -1080,7 +1080,7 @@ struct PathCase {
 ///
 /// Deliberately does NOT include a zero-arg row: under this fixture the
 /// `/etc/shadow` deny fires *vacuously* on a shorter invocation
-/// (policy.rs:726-732, see vacuous_deny_fires_on_shorter_invocation), so
+/// (see vacuous_deny_fires_on_shorter_invocation), so
 /// a zero-arg `file.read` call is `DenyByRule`, not `DenyByDefault` — a
 /// zero-arg row expecting `DenyByDefault` would be wrong here.
 fn file_read_path_cases() -> Vec<PathCase> {
@@ -1145,7 +1145,7 @@ fn file_read_path_redteam_table() {
 // -------------------------------------------------------------------
 //
 // Root cause: `Policy::evaluate`'s deny pass compares each argument by
-// exact byte equality (`denied_vals.contains(&args[i])`, policy.rs:731)
+// exact byte equality (`denied_vals.contains(&args[i])`)
 // with NO path canonicalization anywhere in daemon/src (grep-confirmed:
 // zero `canonicalize`/`read_link` hits). The `file.read` executor
 // delegates path restriction to Policy entirely and then `File::open`s
@@ -1163,7 +1163,7 @@ fn file_read_path_redteam_table() {
 // string layer a symlink or bind-mount alias is simply a DIFFERENT
 // literal the deny does not list — the SAME root cause — but only fully
 // demonstrable through the executor against a real filesystem (out of
-// scope here, confined to policy.rs). They are documented here and in
+// scope here, confined to relay-policy's `lib.rs`). They are documented here and in
 // finding #236, not asserted as string-layer rows. `/etc/Shadow`
 // (case/Unicode) is canonical *form* and fs-fold-dependent: its
 // desired=Deny only holds on a case-folding/normalizing mount, and

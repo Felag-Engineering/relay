@@ -1,26 +1,16 @@
-// Package policyview holds the Relay's in-memory, thread-safe, DISPLAY-ONLY
+// Package policyview holds the Relay's in-memory, thread-safe, display-only
 // cache of each Node's daemon-reported effective Policy.
 //
-// This is display only: Policy is locally-rooted and remotely-immutable
-// (ADR-0002) and evaluated only by the daemon's live engine (ADR-0011,
-// invariant 12). The Relay never evaluates Policy itself and never sets a
-// Node's Policy — it only records what a daemon reports (DaemonMessage.policy
-// / relayv1.PolicySnapshot) so describe_node can show it to an
-// authorized caller. Nothing in this package parses argv, checks a regex, or
-// makes an allow/deny decision; it is a passive cache, the read-side sibling
-// of registry.Node.PolicyFingerprint.
+// Policy is locally rooted and remotely immutable (invariant 2) and evaluated
+// only by the daemon's live engine (invariant 12). This package records what a
+// daemon reports (relayv1.PolicySnapshot) so describe_node can show it; it
+// parses no argv, checks no regex and makes no allow/deny decision. It is the
+// read-side sibling of registry.Node.PolicyFingerprint.
 //
-// Proto-free domain mirror, following the registry.Facts / jobs precedent:
-// this package carries no proto dependency. The caller (relay/cmd/relay's
-// tunnel handler) converts relayv1.PolicySnapshot to Snapshot before
-// calling Set.
-//
-// In-memory, not registry/store: keeping this thin-surface issue out of the
-// registry.Repository interface and the SQLite migration path. A snapshot is
-// refreshed on every (re)connect (see tunnel.go); a Relay restart empties the
-// cache until each Node reconnects and re-reports, so describe_node correctly
-// shows reported=false for any Node that hasn't reconnected yet — never a
-// stale, possibly-wrong Policy view.
+// It carries no proto dependency; the tunnel handler converts the snapshot
+// before Set. It is in memory only: a Relay restart empties it until each
+// Node reconnects, so describe_node shows reported=false rather than a stale
+// Policy.
 package policyview
 
 import (
@@ -57,18 +47,12 @@ type Snapshot struct {
 	AllowedOperations []string
 	PolicyFingerprint string
 
-	// ReportedAt is the instant the RELAY received this report, on the
-	// Relay's own clock. It is stamped inside Set and is NOT on the wire.
-	//
-	// A daemon-chosen timestamp would be self-reported, exactly like a Fact:
-	// a compromised Node could claim its Policy was read a second ago and a
-	// screen would say so. What the Relay can honestly state is when it was
-	// TOLD, so that is what this field is, and a surface rendering it must
-	// say "reported at", never "queried at" — the snapshot is captured on
-	// (re)connect, not on demand.
-	//
-	// Zero for a Snapshot that never went through Set. A caller rendering it
-	// must say the time is not recorded rather than print 1970.
+	// ReportedAt is when the Relay received this report, on its own clock,
+	// stamped inside Set and never taken from the wire, so a compromised Node
+	// cannot choose how fresh its Policy looks. A surface renders it as
+	// "reported at", never "queried at": the snapshot is captured on
+	// (re)connect. Zero for a Snapshot that never went through Set, which a
+	// caller renders as not recorded.
 	ReportedAt time.Time
 
 	OperationRules []OperationRule
@@ -150,13 +134,8 @@ func New(opts ...Option) *Cache {
 // previous value. s is deep-copied on entry so a later mutation by the
 // caller cannot reach the cached value.
 //
-// ReportedAt is stamped HERE, from this Cache's clock, overwriting whatever
-// the caller passed. That is deliberate: the receipt time is the one field on
-// a Snapshot the Relay knows rather than repeats, and a transport that could
-// supply it would be a transport that could let a Node choose how fresh its
-// own Policy looks. The wire has no such field either (relayv1.PolicySnapshot
-// carries none, so cmd/relay's snapshotFromProto has nothing to populate) —
-// belt and braces, in the one place every report passes through.
+// ReportedAt is stamped here from this Cache's clock, overwriting whatever the
+// caller passed (see Snapshot.ReportedAt).
 func (c *Cache) Set(nodeID string, s Snapshot) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

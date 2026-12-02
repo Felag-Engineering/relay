@@ -223,12 +223,14 @@ step-by-step. The rules no session may skip:
 
 ## Code comments
 
-A comment says what the code cannot: why it is this way, what it must never do, what would
-break. No issue or PR numbers in shipped code (a test may cite the issue it regresses); cite the
-spec claim or the invariant, an ADR only where the trade-off itself is the reason, and where
-none holds the reason, state it. Present tense, never what the code used to do.
-Short headers; rationale that needs a page belongs in an ADR. Match this section, not older,
-denser neighbours. `make lint-comments` enforces the first rule.
+A comment says, briefly, what the code cannot: the contract, what must never happen, a hazard
+not visible from the line. Cite the spec claim or invariant (an ADR only where the trade-off is
+the reason); where none holds the reason, state it in a sentence. Present tense, plain case. Every
+other fact lives elsewhere: reasoning in the spec or an ADR, a "must never" in a test the comment
+names, history and review answers in the commit and PR, a known gap in an issue. No lists of call
+sites elsewhere, no issue or PR numbers in shipped code (a test may cite the issue it regresses),
+no `line N`, no dead paths. Match this section, not a denser neighbour. `make lint-comments`
+enforces at most 8 lines a block (20 for a package doc) and those reference rules.
 
 ## Routines & merge authority
 

@@ -23,7 +23,7 @@ type FirstAdminCredentials struct {
 
 // CreateFirstAdminRecorded creates the first admin (RC-28): on a store holding
 // no human Account, one human Account a, its Console password, its first API
-// Token, and the audit records Issue returns, in ONE transaction. Any failure
+// Token, and the audit records Issue returns, in one transaction. Any failure
 // leaves the store as it was. A store already holding a human Account returns
 // accounts.ErrHumanAccountExists and writes nothing; the check runs inside the
 // transaction, which takes the write lock at BEGIN (sqliteDSN), so two callers
