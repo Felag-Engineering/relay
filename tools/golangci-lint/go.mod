@@ -1,6 +1,6 @@
 module github.com/Felag-Engineering/relay/tools/golangci-lint
 
-go 1.26.10
+go 1.26.11
 
 tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
