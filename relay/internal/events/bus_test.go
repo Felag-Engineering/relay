@@ -1,10 +1,58 @@
 package events
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
+
+// recvEvent returns the next event on sub, failing the test with what it was
+// waiting for if none arrives within a second.
+func recvEvent(t *testing.T, sub *Subscription, what string) Event {
+	t.Helper()
+	select {
+	case ev := <-sub.C():
+		return ev
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		return Event{}
+	}
+}
+
+// requireNoEvent fails the test if an event is already queued on sub. It does
+// not wait: publish and Subscribe deliver under the Bus mutex before they
+// return, so anything that was going to arrive is already in the channel.
+func requireNoEvent(t *testing.T, sub *Subscription, why string) {
+	t.Helper()
+	select {
+	case ev := <-sub.C():
+		t.Fatalf("%s: %+v", why, ev)
+	default:
+	}
+}
+
+// requireGap returns the next event on sub, failing the test unless it is a
+// gap with reason want.
+func requireGap(t *testing.T, sub *Subscription, want GapReason) Event {
+	t.Helper()
+	ev := recvEvent(t, sub, "the gap event")
+	if ev.Kind != KindGap || ev.Gap == nil || ev.Gap.Reason != want {
+		t.Fatalf("want %s, got %+v", want, ev)
+	}
+	return ev
+}
+
+// publishN publishes n distinguishable JobEvents (Nodes 1..n) and returns
+// their assigned IDs in order, so ids[i] is the event with Nodes == i+1.
+func publishN(t *testing.T, b *Bus, n int) []string {
+	t.Helper()
+	ids := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		ids = append(ids, publishAndCapture(t, b, i))
+	}
+	return ids
+}
 
 func TestBus_FourPublishers_SubscriberFiltersByKind(t *testing.T) {
 	b := NewBus()
@@ -17,20 +65,10 @@ func TestBus_FourPublishers_SubscriberFiltersByKind(t *testing.T) {
 	b.PublishToolCall(ToolCallEvent{Tool: "list_nodes"})
 	b.PublishEnrollment(EnrollmentEvent{Outcome: EnrollmentAccepted})
 
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindJob || ev.Job == nil || ev.Job.JobID != "job-1" {
-			t.Fatalf("unexpected event: %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the job event")
+	if ev := recvEvent(t, sub, "the job event"); ev.Kind != KindJob || ev.Job == nil || ev.Job.JobID != "job-1" {
+		t.Fatalf("unexpected event: %+v", ev)
 	}
-
-	select {
-	case ev := <-sub.C():
-		t.Fatalf("subscriber filtered on KindJob received a second event: %+v", ev)
-	default:
-	}
+	requireNoEvent(t, sub, "subscriber filtered on KindJob received a second event")
 }
 
 func TestBus_MonotonicIDsAcrossInterleavedKinds(t *testing.T) {
@@ -44,12 +82,7 @@ func TestBus_MonotonicIDsAcrossInterleavedKinds(t *testing.T) {
 
 	var seqs []uint64
 	for i := 0; i < 3; i++ {
-		select {
-		case ev := <-sub.C():
-			seqs = append(seqs, ev.Seq)
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for events")
-		}
+		seqs = append(seqs, recvEvent(t, sub, "events").Seq)
 	}
 	for i := 1; i < len(seqs); i++ {
 		if seqs[i] <= seqs[i-1] {
@@ -60,37 +93,21 @@ func TestBus_MonotonicIDsAcrossInterleavedKinds(t *testing.T) {
 
 func TestBus_ResumeInsideBuffer_MissesNothing(t *testing.T) {
 	b := NewBus()
+	ids := publishN(t, b, 10)
 
-	var fourthID string
-	for i := 1; i <= 10; i++ {
-		id := publishAndCapture(t, b, i)
-		if i == 4 {
-			fourthID = id
-		}
-	}
-
-	sub := b.Subscribe([]Kind{KindJob}, fourthID)
+	sub := b.Subscribe([]Kind{KindJob}, ids[3])
 	defer sub.Close()
 
 	for want := 5; want <= 10; want++ {
-		select {
-		case ev := <-sub.C():
-			if ev.Kind == KindGap {
-				t.Fatalf("unexpected gap event resuming inside the buffer: %+v", ev)
-			}
-			if ev.Job == nil || ev.Job.Nodes != want {
-				t.Fatalf("want job %d, got %+v", want, ev)
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("timed out waiting for job %d", want)
+		ev := recvEvent(t, sub, fmt.Sprintf("job %d", want))
+		if ev.Kind == KindGap {
+			t.Fatalf("unexpected gap event resuming inside the buffer: %+v", ev)
+		}
+		if ev.Job == nil || ev.Job.Nodes != want {
+			t.Fatalf("want job %d, got %+v", want, ev)
 		}
 	}
-
-	select {
-	case ev := <-sub.C():
-		t.Fatalf("unexpected extra event: %+v", ev)
-	default:
-	}
+	requireNoEvent(t, sub, "unexpected extra event")
 }
 
 // publishAndCapture publishes one distinguishable JobEvent and returns its
@@ -101,43 +118,18 @@ func publishAndCapture(t *testing.T, b *Bus, n int) string {
 	probe := b.Subscribe([]Kind{KindJob}, "")
 	defer probe.Close()
 	b.PublishJob(JobEvent{Transition: JobCreated, Nodes: n})
-	select {
-	case ev := <-probe.C():
-		return ev.ID
-	case <-time.After(time.Second):
-		t.Fatal("timed out capturing published event id")
-		return ""
-	}
+	return recvEvent(t, probe, "the published event id").ID
 }
 
 func TestBus_ResumeOutsideBuffer_YieldsSingleGap(t *testing.T) {
 	b := NewBus(WithRetention(3, time.Hour))
+	ids := publishN(t, b, 10)
 
-	var firstID string
-	for i := 1; i <= 10; i++ {
-		id := publishAndCapture(t, b, i)
-		if i == 1 {
-			firstID = id
-		}
-	}
-
-	sub := b.Subscribe([]Kind{KindJob}, firstID)
+	sub := b.Subscribe([]Kind{KindJob}, ids[0])
 	defer sub.Close()
 
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindGap || ev.Gap == nil || ev.Gap.Reason != GapEvicted {
-			t.Fatalf("want GapEvicted, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the gap event")
-	}
-
-	select {
-	case ev := <-sub.C():
-		t.Fatalf("gap must not be followed by a replay: %+v", ev)
-	default:
-	}
+	requireGap(t, sub, GapEvicted)
+	requireNoEvent(t, sub, "gap must not be followed by a replay")
 }
 
 // TestBus_ResumeReplayOverflow_YieldsSingleGapDeterministically reproduces
@@ -148,35 +140,15 @@ func TestBus_ResumeOutsideBuffer_YieldsSingleGap(t *testing.T) {
 // happens along."
 func TestBus_ResumeReplayOverflow_YieldsSingleGapDeterministically(t *testing.T) {
 	b := NewBus()
-
-	var firstID string
-	for i := 1; i <= subscriberBuffer+50; i++ {
-		id := publishAndCapture(t, b, i)
-		if i == 1 {
-			firstID = id
-		}
-	}
+	firstID := publishN(t, b, subscriberBuffer+50)[0]
 
 	sub := b.Subscribe([]Kind{KindJob}, firstID)
 	defer sub.Close()
 
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindGap || ev.Gap == nil || ev.Gap.Reason != GapReplayOverflow {
-			t.Fatalf("want GapReplayOverflow, got %+v", ev)
-		}
-		if ev.Gap.RequestedID != firstID {
-			t.Fatalf("want RequestedID %q, got %+v", firstID, ev.Gap)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("subscriber was stranded: no gap event ever arrived for an overflowing replay backlog")
+	if ev := requireGap(t, sub, GapReplayOverflow); ev.Gap.RequestedID != firstID {
+		t.Fatalf("want RequestedID %q, got %+v", firstID, ev.Gap)
 	}
-
-	select {
-	case ev := <-sub.C():
-		t.Fatalf("gap must not be followed by a replay: %+v", ev)
-	default:
-	}
+	requireNoEvent(t, sub, "gap must not be followed by a replay")
 }
 
 func TestBus_ForeignEpoch_YieldsGapEpochChanged(t *testing.T) {
@@ -186,14 +158,7 @@ func TestBus_ForeignEpoch_YieldsGapEpochChanged(t *testing.T) {
 	sub := b.Subscribe([]Kind{KindJob}, "deadbeef-5")
 	defer sub.Close()
 
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindGap || ev.Gap == nil || ev.Gap.Reason != GapEpochChanged {
-			t.Fatalf("want GapEpochChanged, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the gap event")
-	}
+	requireGap(t, sub, GapEpochChanged)
 }
 
 func TestBus_EmptyLastEventID_LiveOnlyNoGap(t *testing.T) {
@@ -203,20 +168,11 @@ func TestBus_EmptyLastEventID_LiveOnlyNoGap(t *testing.T) {
 	sub := b.Subscribe([]Kind{KindJob}, "")
 	defer sub.Close()
 
-	select {
-	case ev := <-sub.C():
-		t.Fatalf("fresh subscription with no Last-Event-ID must not replay: %+v", ev)
-	default:
-	}
+	requireNoEvent(t, sub, "fresh subscription with no Last-Event-ID must not replay")
 
 	b.PublishJob(JobEvent{Transition: JobCompleted})
-	select {
-	case ev := <-sub.C():
-		if ev.Kind == KindGap {
-			t.Fatalf("fresh subscription must never gap: %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the live event")
+	if ev := recvEvent(t, sub, "the live event"); ev.Kind == KindGap {
+		t.Fatalf("fresh subscription must never gap: %+v", ev)
 	}
 }
 
@@ -228,8 +184,7 @@ func TestBus_AgeEviction(t *testing.T) {
 	// evictedThrough must land strictly above the requested Seq (both were
 	// evicted, not just the one the client is resuming from) for this to be
 	// a real gap rather than a clean resume at the eviction boundary.
-	firstID := publishAndCapture(t, b, 1)
-	publishAndCapture(t, b, 2)
+	firstID := publishN(t, b, 2)[0]
 
 	now = now.Add(11 * time.Minute)
 	b.PublishJob(JobEvent{Transition: JobCompleted}) // triggers the age prune
@@ -237,14 +192,7 @@ func TestBus_AgeEviction(t *testing.T) {
 	sub := b.Subscribe([]Kind{KindJob}, firstID)
 	defer sub.Close()
 
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindGap || ev.Gap.Reason != GapEvicted {
-			t.Fatalf("want GapEvicted after age eviction, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the gap event")
-	}
+	requireGap(t, sub, GapEvicted)
 }
 
 func TestBus_CountEviction_AtExactly1000(t *testing.T) {
@@ -288,14 +236,7 @@ func TestBus_SlowConsumer_NeverBlocksAndEventuallyGaps(t *testing.T) {
 	}
 	b.PublishJob(JobEvent{Transition: JobCompleted})
 
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindGap || ev.Gap.Reason != GapSlowConsumer {
-			t.Fatalf("want GapSlowConsumer, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the slow-consumer gap")
-	}
+	requireGap(t, sub, GapSlowConsumer)
 }
 
 func TestBus_DisjointSubscriptionsAreIndependent(t *testing.T) {
@@ -307,20 +248,10 @@ func TestBus_DisjointSubscriptionsAreIndependent(t *testing.T) {
 
 	b.PublishJob(JobEvent{Transition: JobCreated})
 
-	select {
-	case ev := <-jobSub.C():
-		if ev.Kind != KindJob {
-			t.Fatalf("want job event, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the job event")
+	if ev := recvEvent(t, jobSub, "the job event"); ev.Kind != KindJob {
+		t.Fatalf("want job event, got %+v", ev)
 	}
-
-	select {
-	case ev := <-registrySub.C():
-		t.Fatalf("registry subscription received a job event: %+v", ev)
-	default:
-	}
+	requireNoEvent(t, registrySub, "registry subscription received a job event")
 }
 
 func TestBus_CloseIsIdempotent_AndPublishAfterCloseDoesNotPanic(t *testing.T) {
@@ -523,14 +454,7 @@ func TestBus_ResumeGap_IsTheSoleEventAndCarriesItsFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var firstID string
-			for i := 1; i <= tc.published; i++ {
-				id := publishAndCapture(t, tc.bus, i)
-				if i == 1 {
-					firstID = id
-				}
-			}
-			requested := tc.lastEventID(firstID)
+			requested := tc.lastEventID(publishN(t, tc.bus, tc.published)[0])
 
 			sub := tc.bus.Subscribe([]Kind{KindJob}, requested)
 			defer sub.Close()
@@ -550,11 +474,7 @@ func TestBus_ResumeGap_IsTheSoleEventAndCarriesItsFields(t *testing.T) {
 				t.Fatal("no gap was delivered at Subscribe time")
 			}
 
-			select {
-			case ev := <-sub.C():
-				t.Fatalf("gap must be the sole event: %+v", ev)
-			default:
-			}
+			requireNoEvent(t, sub, "gap must be the sole event")
 		})
 	}
 }
@@ -564,27 +484,16 @@ func TestBus_ResumeGap_IsTheSoleEventAndCarriesItsFields(t *testing.T) {
 // no gap and nothing to replay, and the next publish arrives live.
 func TestBus_ResumeAtNewestID_ReplaysNothingAndGoesLive(t *testing.T) {
 	b := NewBus(WithRetention(3, time.Hour))
-	var lastID string
-	for i := 1; i <= 10; i++ {
-		lastID = publishAndCapture(t, b, i)
-	}
+	ids := publishN(t, b, 10)
+	lastID := ids[len(ids)-1]
 
 	sub := b.Subscribe([]Kind{KindJob}, lastID)
 	defer sub.Close()
 
-	select {
-	case ev := <-sub.C():
-		t.Fatalf("resume at the newest ID must replay nothing: %+v", ev)
-	default:
-	}
+	requireNoEvent(t, sub, "resume at the newest ID must replay nothing")
 
 	b.PublishJob(JobEvent{Transition: JobCompleted})
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != KindJob {
-			t.Fatalf("want the live Job event, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for the live event")
+	if ev := recvEvent(t, sub, "the live event"); ev.Kind != KindJob {
+		t.Fatalf("want the live Job event, got %+v", ev)
 	}
 }
