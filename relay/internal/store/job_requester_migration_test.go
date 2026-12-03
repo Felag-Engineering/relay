@@ -29,8 +29,9 @@ func TestMigration0026_LegacyJobsReadBackWithNoRequester(t *testing.T) {
 	// seedMigrations skips exactly migration 26 by version number rather than
 	// stopping after 25: if a later migration is ever added, this line would
 	// still need updating to name it, or this seed would apply a migration
-	// past 0026 without 0026 itself.
-	seedMigrations(t, db, 26)
+	// past 0026 without 0026 itself. 39 is skipped too because it indexes a
+	// column 26 adds.
+	seedMigrations(t, db, 26, 39)
 
 	at := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	createdAt := formatTime(at)

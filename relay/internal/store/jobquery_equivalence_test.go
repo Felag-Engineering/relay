@@ -18,7 +18,9 @@ import (
 // over the dispatch audit rows, filtered after the join), renamed legacy*. It
 // is the reference #919's page-first shape is proven against, so it must never
 // be "fixed" or tidied to follow jobquery.go. Delete or regenerate it only
-// when the Job summary's projection changes on purpose.
+// when the Job summary's projection changes on purpose. The exception is the
+// order key: it is shared with jobquery.go and is not part of the reshape this
+// test proves.
 
 func legacyJobQuerySelect(filter jobs.JobQuery) (stmt string, args []any) {
 	from, args := legacyJobQueryFrom(filter, true)
@@ -114,14 +116,21 @@ func (q *sqliteJobQueries) legacyQueryJobs(ctx context.Context, filter jobs.JobQ
 	var orderBy string
 	switch filter.Order {
 	case jobs.JobOrderNewestFirst:
-		orderBy = ` ORDER BY j.created_at DESC, j.job_id DESC LIMIT ?`
+		orderBy = ` ORDER BY ` + jobCreatedAtFixedWidth + ` DESC, j.job_id DESC LIMIT ?`
 		if cursor != "" {
-			lastCreatedAt, lastJobID, err := decodeCursor2(cursor, jobs.ErrInvalidCursor)
+			tag, lastCreatedAt, lastJobID, err := decodeCursor3(cursor, jobs.ErrInvalidCursor)
 			if err != nil {
 				return jobs.JobPage{}, err
 			}
-			conds = append(conds, `(j.created_at < ? OR (j.created_at = ? AND j.job_id < ?))`)
-			args = append(args, lastCreatedAt, lastCreatedAt, lastJobID)
+			if tag != jobCursorNewestTag {
+				return jobs.JobPage{}, jobs.ErrInvalidCursor
+			}
+			lastKey, err := normalizeAuditTimeText(lastCreatedAt)
+			if err != nil {
+				return jobs.JobPage{}, fmt.Errorf("%w: %v", jobs.ErrInvalidCursor, err)
+			}
+			conds = append(conds, `(`+jobCreatedAtFixedWidth+` < ? OR (`+jobCreatedAtFixedWidth+` = ? AND j.job_id < ?))`)
+			args = append(args, lastKey, lastKey, lastJobID)
 		}
 	case jobs.JobOrderOldestFirst:
 		orderBy = ` ORDER BY ` + jobCreatedAtFixedWidth + ` ASC, j.job_id ASC LIMIT ?`
@@ -201,15 +210,15 @@ func (q *sqliteJobQueries) legacyQueryJobs(ctx context.Context, filter jobs.JobQ
 	}
 	if hasMore && len(fetched) > 0 {
 		last := fetched[len(fetched)-1]
-		if filter.Order == jobs.JobOrderOldestFirst {
-			key, err := normalizeAuditTimeText(last.createdAt)
-			if err != nil {
-				return jobs.JobPage{}, fmt.Errorf("cursor for job %q: %w", last.summary.JobID, err)
-			}
-			page.Next = encodeCursor3(jobCursorOldestTag, key, last.summary.JobID)
-		} else {
-			page.Next = encodeCursor2(last.createdAt, last.summary.JobID)
+		key, err := normalizeAuditTimeText(last.createdAt)
+		if err != nil {
+			return jobs.JobPage{}, fmt.Errorf("cursor for job %q: %w", last.summary.JobID, err)
 		}
+		tag := jobCursorNewestTag
+		if filter.Order == jobs.JobOrderOldestFirst {
+			tag = jobCursorOldestTag
+		}
+		page.Next = encodeCursor3(tag, key, last.summary.JobID)
 	}
 	return page, nil
 }
@@ -410,7 +419,8 @@ func TestJobQuery_PageFirstMatchesTheAggregateFirstShape(t *testing.T) {
 		{"unknown order with a cursor", jobs.JobQuery{Order: jobs.JobOrder(99)}, "!!"},
 		{"malformed newest cursor", jobs.JobQuery{}, "!!"},
 		{"malformed oldest cursor", jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, "!!"},
-		{"newest cursor on oldest", jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, encodeCursor2("2026-08-20T00:00:00Z", "a")},
+		{"newest cursor on oldest", jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, encodeCursor3(jobCursorNewestTag, "2026-08-20T00:00:00.000000000Z", "a")},
+		{"legacy two-part cursor", jobs.JobQuery{}, encodeCursor2("2026-08-20T00:00:00Z", "a")},
 		{"oldest cursor on newest", jobs.JobQuery{}, encodeCursor3(jobCursorOldestTag, "2026-08-20T00:00:00.000000000Z", "a")},
 		{"oldest cursor, bad time", jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, encodeCursor3(jobCursorOldestTag, "not a time", "a")},
 		{"oldest cursor, wrong tag", jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, encodeCursor3("zzz", "2026-08-20T00:00:00.000000000Z", "a")},

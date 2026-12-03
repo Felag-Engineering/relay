@@ -6,8 +6,9 @@ import "time"
 // exactly nine fractional digits, always 30 characters, so ORDER BY on the
 // TEXT column is chronological (RFC3339Nano trims trailing zeros and
 // inverts whole-second values). Migration 0024 converts stored rows, and
-// formatAuditTime is the only writer. It is audit-only: jobs.created_at
-// keeps RFC3339Nano, and changing that needs its own migration.
+// formatAuditTime is the only audit writer. It is also the Job list sort
+// key: jobs.created_at is stored as RFC3339Nano, and the Job list orders it
+// through jobCreatedAtFixedWidth, which renders this same layout.
 const auditTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 // formatAuditTime returns the value to store in the audit table's ts column:
@@ -25,9 +26,9 @@ func formatAuditTime(t time.Time) any {
 // the bytes migration 0024 stores for it.
 //
 // One implementation of "whatever rendering this instant arrived in, map it to
-// the stored text". decodeAuditCursor is the caller: a keyset cursor compares
-// its ts as TEXT against the column, so a cursor carrying a trimmed rendering
-// ("…:01Z") would compare unequal to the stored "…:01.000000000Z" and
+// the stored text". Its callers are the keyset cursors: the audit cursor and
+// the Job list cursor in both directions. A cursor carrying a trimmed
+// rendering ("…:01Z") would compare unequal to the fixed-width key and
 // mis-seek. An unparseable value is an error, never a best-effort guess.
 func normalizeAuditTimeText(s string) (string, error) {
 	t, err := time.Parse(time.RFC3339Nano, s)

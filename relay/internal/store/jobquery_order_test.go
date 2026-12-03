@@ -15,10 +15,9 @@ import (
 // The Job query's direction and count (#795): oldest-first with a cursor that
 // walks that way, and an opt-in count of matching Jobs that ignores paging.
 //
-// Fixtures use whole-second created_at and exact ties only. created_at is
-// stored as trimmed RFC3339Nano text, so within one second the byte order and
-// the time order of two stamps can differ; whole seconds and exact ties sit on
-// the side of that where the two agree.
+// created_at is stored as trimmed RFC3339Nano text, whose byte order inverts
+// within a second. Both directions order on jobCreatedAtFixedWidth, so both are
+// chronological within a second (TestJobQuery_NewestFirstIsChronologicalWithinASecond).
 
 // orderFixture is five Jobs, one of them tied with another on created_at.
 // Oldest first they are job-1, job-2, job-3, job-4, job-5.
@@ -404,7 +403,7 @@ func TestJobQuery_PageFirstReadsOnlyThePage(t *testing.T) {
 		}
 	}
 
-	newestCursor := encodeCursor2("2026-08-20T00:00:00Z", "job-x")
+	newestCursor := encodeCursor3(jobCursorNewestTag, "2026-08-20T00:00:00.000000000Z", "job-x")
 	for mask := 0; mask < 32; mask++ {
 		var filter jobs.JobQuery
 		var name []string
@@ -503,5 +502,241 @@ func TestJobQuery_RunningFilterKeepsEveryTaskOfARunningJob(t *testing.T) {
 	}
 	if mixed.OperationName != "system.facts" || mixed.RiskClass != jobs.RiskClassRead {
 		t.Errorf("job-mixed operation/risk = %q/%v, want system.facts/read", mixed.OperationName, mixed.RiskClass)
+	}
+}
+
+// sameSecondFixture is seven Jobs around one whole second S: job-a stored as
+// the trimmed "...:05Z", job-c as ".12Z" whose raw text sorts below job-b's
+// ".1Z", and job-d and job-f tied exactly. Oldest first they are
+// job-0, job-a, job-b, job-c, job-d, job-f, job-z.
+func sameSecondFixture(t *testing.T, st *Store) {
+	t.Helper()
+	ctx := context.Background()
+	s := time.Date(2026, 8, 20, 0, 0, 5, 0, time.UTC)
+	for _, j := range []struct {
+		id string
+		at time.Time
+	}{
+		{"job-0", s.Add(-100 * time.Millisecond)},
+		{"job-a", s},
+		{"job-b", s.Add(100 * time.Millisecond)},
+		{"job-c", s.Add(120 * time.Millisecond)},
+		{"job-d", s.Add(500 * time.Millisecond)},
+		{"job-f", s.Add(500 * time.Millisecond)},
+		{"job-z", s.Add(time.Second)},
+	} {
+		createJobFixture(t, ctx, st, j.id, j.at, []jobs.Task{
+			{ID: j.id + "-t1", NodeID: "node-1", Action: jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts", RiskClass: jobs.RiskClassRead}, State: jobs.DispatchStatePending},
+		})
+	}
+}
+
+// Regression for #1436: newest-first used to order the raw stored text, which
+// inverts Jobs created within the same second.
+func TestJobQuery_NewestFirstIsChronologicalWithinASecond(t *testing.T) {
+	st, _ := openTestStore(t)
+	sameSecondFixture(t, st)
+
+	for id, want := range map[string]string{"job-a": "2026-08-20T00:00:05Z", "job-c": "2026-08-20T00:00:05.12Z"} {
+		var got string
+		if err := st.db.QueryRow(`SELECT created_at FROM jobs WHERE job_id = ?`, id).Scan(&got); err != nil {
+			t.Fatalf("read created_at of %s: %v", id, err)
+		}
+		if got != want {
+			t.Fatalf("%s stored as %q, want %q: the fixture no longer exercises the trimmed spelling", id, got, want)
+		}
+	}
+
+	newest := []string{"job-z", "job-f", "job-d", "job-c", "job-b", "job-a", "job-0"}
+	oldest := slices.Clone(newest)
+	slices.Reverse(oldest)
+	for _, limit := range []int{1, 2, 3, 50} {
+		ids, _ := walkJobs(t, st, jobs.JobQuery{}, limit)
+		if !slices.Equal(ids, newest) {
+			t.Errorf("newest-first at limit %d = %v, want %v", limit, ids, newest)
+		}
+		ids, _ = walkJobs(t, st, jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, limit)
+		if !slices.Equal(ids, oldest) {
+			t.Errorf("oldest-first at limit %d = %v, want %v", limit, ids, oldest)
+		}
+	}
+}
+
+// A two-part newest-first cursor was minted when the order key was the raw
+// stored text. Its position means something else under the sortable key and
+// would skip Jobs, so it is refused and the client restarts from page one.
+func TestJobQuery_NewestFirstRefusesACursorHeldFromBeforeTheFix(t *testing.T) {
+	st, _ := openTestStore(t)
+	sameSecondFixture(t, st)
+	ctx := context.Background()
+
+	for _, cursor := range []string{
+		encodeCursor2("2026-08-20T00:00:05.12Z", "job-c"),
+		encodeCursor2("2026-08-20T00:00:05Z", "job-a"),
+	} {
+		if _, err := st.JobQueries().QueryJobs(ctx, jobs.JobQuery{}, 50, cursor); !errors.Is(err, jobs.ErrInvalidCursor) {
+			t.Errorf("legacy two-part cursor %q: err = %v, want ErrInvalidCursor", cursor, err)
+		}
+	}
+
+	first, err := st.JobQueries().QueryJobs(ctx, jobs.JobQuery{}, 2, "")
+	if err != nil || first.Next == "" {
+		t.Fatalf("page one: Next %q, err %v", first.Next, err)
+	}
+	tag, key, _, err := decodeCursor3(first.Next, jobs.ErrInvalidCursor)
+	if err != nil {
+		t.Fatalf("decode minted cursor: %v", err)
+	}
+	if tag != jobCursorNewestTag {
+		t.Errorf("minted newest-first cursor tag = %q, want %q", tag, jobCursorNewestTag)
+	}
+	if len(key) != len(auditTimeLayout) {
+		t.Errorf("minted cursor key %q has length %d, want the fixed-width %d", key, len(key), len(auditTimeLayout))
+	}
+
+	// A well-formed cursor in the other direction's tag, and one whose time
+	// is not RFC3339, are refused too.
+	oldestTagged := encodeCursor3(jobCursorOldestTag, key, "job-c")
+	if _, err := st.JobQueries().QueryJobs(ctx, jobs.JobQuery{}, 50, oldestTagged); !errors.Is(err, jobs.ErrInvalidCursor) {
+		t.Errorf("oldest-tagged cursor, newest-first query: err = %v, want ErrInvalidCursor", err)
+	}
+	newestTagged := encodeCursor3(jobCursorNewestTag, key, "job-c")
+	if _, err := st.JobQueries().QueryJobs(ctx, jobs.JobQuery{Order: jobs.JobOrderOldestFirst}, 50, newestTagged); !errors.Is(err, jobs.ErrInvalidCursor) {
+		t.Errorf("newest-tagged cursor, oldest-first query: err = %v, want ErrInvalidCursor", err)
+	}
+	if _, err := st.JobQueries().QueryJobs(ctx, jobs.JobQuery{}, 50, encodeCursor3(jobCursorNewestTag, "not a time", "job-c")); !errors.Is(err, jobs.ErrInvalidCursor) {
+		t.Errorf("a cursor whose time is not RFC3339: err = %v, want ErrInvalidCursor", err)
+	}
+}
+
+// Since is inclusive and Until is inclusive of its whole second, whether a Job
+// sits on a whole second, inside one, or at the window's edges. The window is
+// compared on the sortable key, so this pins that it bounds exactly as the raw
+// column did.
+func TestJobQuery_WindowBoundsAtAndInsideASecond(t *testing.T) {
+	st, _ := openTestStore(t)
+	sameSecondFixture(t, st)
+	s := time.Date(2026, 8, 20, 0, 0, 5, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name         string
+		since, until time.Time
+		want         []string // oldest first
+	}{
+		{"since on the whole second", s, time.Time{}, []string{"job-a", "job-b", "job-c", "job-d", "job-f", "job-z"}},
+		{"since inside a second", s.Add(500 * time.Millisecond), time.Time{}, []string{"job-a", "job-b", "job-c", "job-d", "job-f", "job-z"}},
+		{"since just before the second", s.Add(-time.Nanosecond), time.Time{}, []string{"job-0", "job-a", "job-b", "job-c", "job-d", "job-f", "job-z"}},
+		{"since on the last Job's second", s.Add(time.Second), time.Time{}, []string{"job-z"}},
+		{"until on the whole second", time.Time{}, s, []string{"job-0", "job-a", "job-b", "job-c", "job-d", "job-f"}},
+		{"until inside a second", time.Time{}, s.Add(120 * time.Millisecond), []string{"job-0", "job-a", "job-b", "job-c", "job-d", "job-f"}},
+		{"until before the second", time.Time{}, s.Add(-time.Second), []string{"job-0"}},
+		{"until before everything", time.Time{}, s.Add(-2 * time.Second), nil},
+		{"both on one whole second", s, s, []string{"job-a", "job-b", "job-c", "job-d", "job-f"}},
+		{"both across two seconds", s.Add(-time.Second), s.Add(time.Second), []string{"job-0", "job-a", "job-b", "job-c", "job-d", "job-f", "job-z"}},
+		{"both on the first Job's second", s.Add(-100 * time.Millisecond), s.Add(-100 * time.Millisecond), []string{"job-0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newest := slices.Clone(tc.want)
+			slices.Reverse(newest)
+			for _, limit := range []int{1, 2, 50} {
+				filter := jobs.JobQuery{Since: tc.since, Until: tc.until}
+				ids, _ := walkJobs(t, st, filter, limit)
+				if !slices.Equal(ids, newest) {
+					t.Errorf("newest-first at limit %d = %v, want %v", limit, ids, newest)
+				}
+				filter.Order = jobs.JobOrderOldestFirst
+				ids, _ = walkJobs(t, st, filter, limit)
+				if !slices.Equal(ids, tc.want) {
+					t.Errorf("oldest-first at limit %d = %v, want %v", limit, ids, tc.want)
+				}
+			}
+			page, err := st.JobQueries().QueryJobs(context.Background(), jobs.JobQuery{Since: tc.since, Until: tc.until, CountMatching: true}, 1, "")
+			if err != nil {
+				t.Fatalf("QueryJobs with a count: %v", err)
+			}
+			if page.Matching != len(tc.want) {
+				t.Errorf("Matching = %d, want %d", page.Matching, len(tc.want))
+			}
+		})
+	}
+}
+
+// Both directions must walk the index on the sortable expression, not sort
+// every Job: the plan is the assertion because the results are the same either
+// way, with and without a Since or Until window. Pins the coupling between
+// jobCreatedAtFixedWidth and migration 0039.
+func TestJobQuery_BothOrdersWalkTheSortableIndex(t *testing.T) {
+	st, _ := openTestStore(t)
+	newestCursor := encodeCursor3(jobCursorNewestTag, "2026-08-20T00:00:00.000000000Z", "job-x")
+	oldestCursor := encodeCursor3(jobCursorOldestTag, "2026-08-20T00:00:00.000000000Z", "job-x")
+
+	since := time.Date(2026, 8, 20, 0, 0, 0, 0, time.UTC)
+	until := since.Add(time.Hour)
+	for _, tc := range []struct {
+		name      string
+		requester string
+		wantIndex string
+	}{
+		{"all", "", "idx_jobs_created_at_sortable"},
+		{"requester", "acct-x", "idx_jobs_requester_created_at_sortable"},
+	} {
+		for _, w := range []struct {
+			name         string
+			since, until time.Time
+		}{
+			{"no window", time.Time{}, time.Time{}},
+			{"since", since, time.Time{}},
+			{"until", time.Time{}, until},
+			{"since and until", since, until},
+		} {
+			assertPagesWalkIndex(t, st, tc.name+" "+w.name, jobs.JobQuery{RequesterAccountID: tc.requester, Since: w.since, Until: w.until}, tc.wantIndex, newestCursor, oldestCursor)
+		}
+	}
+}
+
+// assertPagesWalkIndex asserts the page statement of base, in both orders with
+// and without a cursor, walks wantIndex and sorts nothing.
+func assertPagesWalkIndex(t *testing.T, st *Store, name string, base jobs.JobQuery, wantIndex, newestCursor, oldestCursor string) {
+	t.Helper()
+	for _, o := range []struct {
+		name   string
+		order  jobs.JobOrder
+		cursor string
+	}{
+		{"newest", jobs.JobOrderNewestFirst, ""},
+		{"newest, cursor", jobs.JobOrderNewestFirst, newestCursor},
+		{"oldest", jobs.JobOrderOldestFirst, ""},
+		{"oldest, cursor", jobs.JobOrderOldestFirst, oldestCursor},
+	} {
+		label := name + " " + o.name
+		filter := base
+		filter.Order = o.order
+		stmt, args, err := jobPageQuery(filter, 5, o.cursor)
+		if err != nil {
+			t.Fatalf("%s: jobPageQuery: %v", label, err)
+		}
+		// Only the page: the outer query sorts the page rows and may use a temp b-tree.
+		var pagePlan []string
+		inPage := false
+		for _, line := range strings.Split(planOf(t, st, stmt, args), "\n") {
+			if strings.HasPrefix(line, "MATERIALIZE page") {
+				inPage = true
+				continue
+			}
+			if strings.HasPrefix(line, "MATERIALIZE ") {
+				inPage = false
+			}
+			if inPage {
+				pagePlan = append(pagePlan, line)
+			}
+		}
+		plan := strings.Join(pagePlan, "\n")
+		t.Logf("%s page plan:\n%s", label, plan)
+		if !strings.Contains(plan, wantIndex) {
+			t.Errorf("%s does not walk %s:\n%s", label, wantIndex, plan)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("%s sorts the page rather than walking the index:\n%s", label, plan)
+		}
 	}
 }
