@@ -120,13 +120,38 @@ func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 			"the control plane (Config.ControlEnabled) and the dev harness must never be enabled together")
 	}
 
+	st, err := newHarnessState(deps)
+	if err != nil {
+		return nil, err
+	}
+
+	lis, err := listenHarnessSocket(sockPath)
+	if err != nil {
+		return nil, err
+	}
+
+	slog.Warn("devharness control socket active — CI/dev-only backdoor, never run in production",
+		"socket", sockPath)
+
+	go serveDevHarnessSocket(lis, st)
+
+	stop = func() {
+		lis.Close()
+		os.Remove(sockPath)
+	}
+	return stop, nil
+}
+
+// newHarnessState builds the harness's dispatch stack and capability pipeline
+// over deps and installs the stack's sink as deps.tunnel.sink. Every step that
+// can fail runs before that assignment, so a failure leaves deps untouched.
+func newHarnessState(deps *appDeps) (*harnessState, error) {
 	// One sink, one trail: the same *auditsink.Sink records both the
 	// harness's protocol violations (through a violationRecorder) and its
 	// normal capability-layer audit entries, as main.go does.
 	harnessAudit := auditsink.New(deps.audit)
 
 	// Empty rules: nothing parks; NewApprovals requires a gate.
-	// Built before newDispatchStack so a failure leaves deps untouched.
 	gate, err := approval.NewGate(nil)
 	if err != nil {
 		return nil, fmt.Errorf("devharness: build empty approval gate: %w", err)
@@ -139,8 +164,7 @@ func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 	router, reconciler, sink := newDispatchStack(deps.tasks, violations, deps.logger, dispatch.WithResendLimitSettlement(deps.store.Jobs(), harnessAudit))
 	// reconciler is captured by router's onConnect closure and fires on every
 	// Node registration, which is what makes the crash-mid-Job test's restart
-	// reconciliation happen. The start-up sweep runs first, as in newServer, so a
-	// failure leaves deps untouched.
+	// reconciliation happen. The start-up sweep runs first, as in newServer.
 	if err := settleHaltedJobs(reconciler, deps.store.HaltedJobs(), harnessAudit, deps.logger); err != nil {
 		return nil, fmt.Errorf("devharness: %w", err)
 	}
@@ -158,8 +182,13 @@ func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 		capability.NewBlastCap(deps.live), nil,
 		deps.jobs, deps.tasks, router, deps.live, nil, nil)
 
-	st := &harnessState{deps: deps, router: router, execution: execution}
+	return &harnessState{deps: deps, router: router, execution: execution}, nil
+}
 
+// listenHarnessSocket listens on the unix socket at sockPath, creating its
+// directory if needed and replacing a stale socket file a previous unclean
+// shutdown left behind.
+func listenHarnessSocket(sockPath string) (net.Listener, error) {
 	if dir := filepath.Dir(sockPath); dir != "." {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("devharness: create socket dir: %w", err)
@@ -178,17 +207,7 @@ func installDevHarness(cfg Config, deps *appDeps) (stop func(), err error) {
 		lis.Close()
 		return nil, fmt.Errorf("devharness: chmod socket: %w", err)
 	}
-
-	slog.Warn("devharness control socket active — CI/dev-only backdoor, never run in production",
-		"socket", sockPath)
-
-	go serveDevHarnessSocket(lis, st)
-
-	stop = func() {
-		lis.Close()
-		os.Remove(sockPath)
-	}
-	return stop, nil
+	return lis, nil
 }
 
 // serveDevHarnessSocket accepts connections on lis and handles each with the
@@ -486,14 +505,21 @@ func harnessRunJob(ctx context.Context, st *harnessState, req harnessRequest) ha
 		return harnessResponse{Error: err.Error()}
 	}
 
-	resp := harnessResponse{Results: make([]harnessNodeResult, 0, len(results))}
+	jobID, nodeResults := harnessNodeResults(results)
+	return harnessResponse{JobID: jobID, Results: nodeResults}
+}
+
+// harnessNodeResults renders run_job's per-Node outcomes, and the Job ID the
+// first result that carries one names.
+func harnessNodeResults(results []capability.NodeResult) (jobID string, out []harnessNodeResult) {
+	out = make([]harnessNodeResult, 0, len(results))
 	for _, r := range results {
-		if resp.JobID == "" {
-			resp.JobID = r.JobID
+		if jobID == "" {
+			jobID = r.JobID
 		}
-		resp.Results = append(resp.Results, harnessNodeResult{NodeID: r.NodeID, Outcome: outcomeString(r.Outcome)})
+		out = append(out, harnessNodeResult{NodeID: r.NodeID, Outcome: outcomeString(r.Outcome)})
 	}
-	return resp
+	return jobID, out
 }
 
 // harnessPreflightJob asks the Policy preflight (Execution.Plan, through the
@@ -510,9 +536,14 @@ func harnessPreflightJob(ctx context.Context, st *harnessState, req harnessReque
 		return harnessResponse{Error: err.Error()}
 	}
 
-	resp := harnessResponse{Verdicts: make([]harnessVerdict, 0, len(pr.Verdicts))}
-	for _, v := range pr.Verdicts {
-		resp.Verdicts = append(resp.Verdicts, harnessVerdict{
+	return harnessResponse{Verdicts: harnessVerdicts(pr.Verdicts)}
+}
+
+// harnessVerdicts renders preflight_job's per-Node verdicts.
+func harnessVerdicts(verdicts []capability.NodeVerdict) []harnessVerdict {
+	out := make([]harnessVerdict, 0, len(verdicts))
+	for _, v := range verdicts {
+		out = append(out, harnessVerdict{
 			NodeID:       v.NodeID,
 			Status:       controlplane.VerdictName(v.Status),
 			DecidingRule: v.DecidingRule,
@@ -523,7 +554,7 @@ func harnessPreflightJob(ctx context.Context, st *harnessState, req harnessReque
 			MatchedOn:    v.MatchedOn,
 		})
 	}
-	return resp
+	return out
 }
 
 // harnessJobTarget parses the Selector and builds the Action that run_job and
@@ -652,9 +683,14 @@ func harnessQueryAudit(ctx context.Context, st *harnessState, req harnessRequest
 	if err != nil {
 		return harnessResponse{Error: fmt.Sprintf("query_audit: %v", err)}
 	}
-	resp := harnessResponse{Audit: make([]harnessAuditInfo, 0, len(records))}
+	return harnessResponse{Audit: harnessAuditInfos(records)}
+}
+
+// harnessAuditInfos renders query_audit's records.
+func harnessAuditInfos(records []audit.Record) []harnessAuditInfo {
+	out := make([]harnessAuditInfo, 0, len(records))
 	for _, rec := range records {
-		resp.Audit = append(resp.Audit, harnessAuditInfo{
+		out = append(out, harnessAuditInfo{
 			Kind:      rec.Kind,
 			Principal: rec.Principal,
 			Selector:  rec.Selector,
@@ -663,7 +699,7 @@ func harnessQueryAudit(ctx context.Context, st *harnessState, req harnessRequest
 			Reason:    rec.Reason,
 		})
 	}
-	return resp
+	return out
 }
 
 // outcomeString renders a domain jobs.Outcome as the proto-style
