@@ -142,6 +142,21 @@ func NodeOfflineResult() Result {
 	return Result{Outcome: OutcomeFailure, ExitCode: -1, Stderr: []byte(NodeOfflineMessage)}
 }
 
+// FailedUnsentMessage is the Relay-authored reason recorded as the Stderr of a Task
+// whose dispatch worker failed before the Task was marked Dispatched. It is written
+// only for a Task still Pending, which nothing ever sends, so "did not run" is a fact.
+const FailedUnsentMessage = "capability: the Relay failed before sending this Task " +
+	"(its dispatch worker stopped on an internal error), so the Task was never sent and " +
+	"did not run. The cause is in the Relay's error log; run it again if the work is " +
+	"still needed."
+
+// FailedUnsentResult is the Result of a Task whose dispatch worker failed before it
+// was marked Dispatched: a failure with no exit status (-1, the same no-exit-status
+// sentinel NodeOfflineResult uses) and FailedUnsentMessage. It is Relay-synthesized.
+func FailedUnsentResult() Result {
+	return Result{Outcome: OutcomeFailure, ExitCode: -1, Stderr: []byte(FailedUnsentMessage)}
+}
+
 // ErrStreamReplaced is returned by a Conduit's Dispatch, wrapped, when the
 // Node's Tunnel stream ended because a newer stream replaced it. The Node is
 // not offline: the Task stays in flight, and the new stream's reconnect
@@ -674,6 +689,14 @@ type TaskRepository interface {
 	// Relay-authored (Halt.Reason). Returns ErrTaskNotFound if the Task does not
 	// exist, or ErrInvalidTaskState if the Task is not currently Pending.
 	MarkHalted(ctx context.Context, taskID, reason string, at time.Time) error
+
+	// MarkFailedUnsent transitions a Task from Pending directly to Resolved with
+	// OutcomeFailure, ExitCode -1 and Stderr = FailedUnsentMessage, leaving
+	// DispatchedAt unset: the Relay's dispatch worker failed before the Task was
+	// marked Dispatched, so it was never sent (TaskEventFailUnsent). Returns
+	// ErrTaskNotFound if the Task does not exist, or ErrInvalidTaskState if the
+	// Task is not currently Pending.
+	MarkFailedUnsent(ctx context.Context, taskID string, at time.Time) error
 
 	// MarkCancelledBeforeSend transitions a Task from Dispatched to Resolved
 	// with OutcomeCancelled, clears DispatchedAt and records the resolve time —

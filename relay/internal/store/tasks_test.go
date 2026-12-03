@@ -420,6 +420,83 @@ func TestMarkVersionRefused_FromPending(t *testing.T) {
 	}
 }
 
+// TestMarkFailedUnsent_FromPending is the store contract for a Task whose dispatch
+// worker failed before it was marked Dispatched: a Pending Task moves straight to
+// Resolved/OutcomeFailure with exit code -1 and the FailedUnsentMessage, no
+// DispatchedAt, and is absent from InFlight (it was never sent).
+func TestMarkFailedUnsent_FromPending(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	seedJobAndStage(t, st, "job-1", "stage-1")
+	taskRepo := st.Tasks()
+
+	task := jobs.Task{ID: "task-1", JobID: "job-1", StageID: "stage-1", NodeID: "node-1", Action: testAction(), CreatedAt: time.Now().UTC()}
+	if err := taskRepo.CreateTask(ctx, task); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	resolvedAt := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	if err := taskRepo.MarkFailedUnsent(ctx, "task-1", resolvedAt); err != nil {
+		t.Fatalf("MarkFailedUnsent: %v", err)
+	}
+
+	got, err := taskRepo.Get(ctx, "task-1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != jobs.DispatchStateResolved || got.Outcome != jobs.OutcomeFailure || got.ExitCode != -1 {
+		t.Errorf("row = state %v outcome %v exit %d, want Resolved failure -1", got.State, got.Outcome, got.ExitCode)
+	}
+	if string(got.Stderr) != jobs.FailedUnsentMessage {
+		t.Errorf("Stderr = %q, want %q", got.Stderr, jobs.FailedUnsentMessage)
+	}
+	if !got.DispatchedAt.IsZero() {
+		t.Errorf("DispatchedAt = %v, want zero (never dispatched)", got.DispatchedAt)
+	}
+	if !got.ResolvedAt.Equal(resolvedAt) {
+		t.Errorf("ResolvedAt = %v, want %v", got.ResolvedAt, resolvedAt)
+	}
+	inFlight, err := taskRepo.InFlight(ctx)
+	if err != nil {
+		t.Fatalf("InFlight: %v", err)
+	}
+	if len(inFlight) != 0 {
+		t.Errorf("InFlight = %v, want empty", inFlight)
+	}
+}
+
+// TestMarkFailedUnsent_RefusesADispatchedTask pins invariant 4 at the store: a Task
+// whose MarkDispatched committed is never recorded as unsent; it stays Dispatched
+// and in InFlight.
+func TestMarkFailedUnsent_RefusesADispatchedTask(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	seedJobAndStage(t, st, "job-1", "stage-1")
+	taskRepo := st.Tasks()
+
+	task := jobs.Task{ID: "task-1", JobID: "job-1", StageID: "stage-1", NodeID: "node-1", Action: testAction(), CreatedAt: time.Now().UTC()}
+	if err := taskRepo.CreateTask(ctx, task); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	at := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	if err := taskRepo.MarkDispatched(ctx, "task-1", at); err != nil {
+		t.Fatalf("MarkDispatched: %v", err)
+	}
+	if err := taskRepo.MarkFailedUnsent(ctx, "task-1", at); !errors.Is(err, jobs.ErrInvalidTaskState) {
+		t.Fatalf("MarkFailedUnsent on a Dispatched Task = %v, want ErrInvalidTaskState", err)
+	}
+	got, err := taskRepo.Get(ctx, "task-1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != jobs.DispatchStateDispatched {
+		t.Errorf("state = %v, want Dispatched", got.State)
+	}
+	inFlight, err := taskRepo.InFlight(ctx)
+	if err != nil || len(inFlight) != 1 {
+		t.Errorf("InFlight = %v (err %v), want the one Dispatched Task", inFlight, err)
+	}
+}
+
 // TestMarkUnsupported_FromPending is the store contract for a Node the Relay
 // excluded from a Template dispatch (ADR-0042): a Pending Task moves straight
 // to Resolved/OutcomeUnsupported with the Relay-authored reason as Stderr, no

@@ -38,6 +38,10 @@ const (
 	// Stderr = Reason, for a Task marked Dispatched whose Job halted before its
 	// send began.
 	TaskEventHaltBeforeSend
+	// TaskEventFailUnsent: Pending -> Resolved, OutcomeFailure, ExitCode -1,
+	// Stderr = FailedUnsentMessage, for a Task whose dispatch worker failed
+	// before it was marked Dispatched.
+	TaskEventFailUnsent
 )
 
 // From returns the state a Task must be in for the event to apply. This is
@@ -47,7 +51,7 @@ const (
 func (k TaskEventKind) From() (state DispatchState, ok bool) {
 	switch k {
 	case TaskEventDispatch, TaskEventUnreachable, TaskEventVersionRefused,
-		TaskEventUnsupported, TaskEventCancel, TaskEventHalt:
+		TaskEventUnsupported, TaskEventCancel, TaskEventHalt, TaskEventFailUnsent:
 		return DispatchStatePending, true
 	case TaskEventResolve, TaskEventCancelBeforeSend, TaskEventHaltBeforeSend:
 		return DispatchStateDispatched, true
@@ -105,6 +109,9 @@ func (t Task) Transition(ev TaskEvent, now time.Time) (Task, error) {
 	case TaskEventHalt:
 		next.Outcome = OutcomeCancelled
 		next.Stderr = []byte(ev.Reason)
+	case TaskEventFailUnsent:
+		r := FailedUnsentResult()
+		next.Outcome, next.ExitCode, next.Stderr = r.Outcome, r.ExitCode, r.Stderr
 	case TaskEventCancelBeforeSend:
 		next.Outcome = OutcomeCancelled
 		next.DispatchedAt = time.Time{}

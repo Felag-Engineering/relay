@@ -147,6 +147,24 @@ func (f *fakeTaskRepository) MarkVersionRefused(_ context.Context, taskID string
 	return nil
 }
 
+func (f *fakeTaskRepository) MarkFailedUnsent(_ context.Context, taskID string, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	task, ok := f.tasks[taskID]
+	if !ok {
+		return jobs.ErrTaskNotFound
+	}
+	if task.State != jobs.DispatchStatePending {
+		return jobs.ErrInvalidTaskState
+	}
+	task.State = jobs.DispatchStateResolved
+	task.Outcome = jobs.OutcomeFailure
+	task.ExitCode = -1
+	task.Stderr = []byte(jobs.FailedUnsentMessage)
+	f.tasks[taskID] = task
+	return nil
+}
+
 func (f *fakeTaskRepository) MarkCancelled(_ context.Context, taskID string, _ time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
