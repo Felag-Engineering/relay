@@ -61,6 +61,11 @@ mod source_walk;
 
 use source_walk::{rust_files_in, workspace_src_roots};
 
+#[path = "common/rust_scrub.rs"]
+mod rust_scrub;
+
+use rust_scrub::{line_of, matching_close, scrub};
+
 /// A reviewed local-only field: (file, relative to `daemon/`, field, normalised
 /// expression, message literal, count, why). NO wire-derived field belongs
 /// here; wrap it instead.
@@ -586,137 +591,6 @@ struct Scan {
     /// Unwrapped fields, with the 1-based line of each occurrence.
     unwrapped: BTreeMap<Key, Vec<usize>>,
     violations: Vec<String>,
-}
-
-/// Blanks every comment and the contents of every string, byte string, raw
-/// string and char literal, preserving byte length and newlines so offsets and
-/// line numbers match the original.
-fn scrub(src: &str) -> String {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut out = b.to_vec();
-    let mut i = 0;
-
-    fn blank(out: &mut [u8], from: usize, to: usize) {
-        for byte in &mut out[from..to] {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-    }
-    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-
-    while i < n {
-        let c = b[i];
-        if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            let end = b[i..].iter().position(|&x| x == b'\n').map_or(n, |p| i + p);
-            blank(&mut out, i, end);
-            i = end;
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let mut depth = 0;
-            let mut j = i;
-            while j < n {
-                if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
-                    depth += 1;
-                    j += 2;
-                } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
-                    depth -= 1;
-                    j += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            blank(&mut out, i, j);
-            i = j;
-        } else if matches!(c, b'r' | b'b' | b'c') && (i == 0 || !is_ident(b[i - 1])) {
-            // Prefix of a raw string, byte string, C string or byte char.
-            let mut j = i;
-            if c != b'r' && matches!(b.get(j + 1), Some(b'"') | Some(b'\'')) {
-                i += 1; // the quote is handled on the next iteration
-                continue;
-            }
-            if c != b'r' {
-                j += 1;
-            }
-            if b.get(j) == Some(&b'r') {
-                let mut k = j + 1;
-                while b.get(k) == Some(&b'#') {
-                    k += 1;
-                }
-                let hashes = k - (j + 1);
-                if b.get(k) == Some(&b'"') {
-                    let mut term = vec![b'"'];
-                    term.extend(std::iter::repeat_n(b'#', hashes));
-                    let body = k + 1;
-                    let end = b[body..]
-                        .windows(term.len())
-                        .position(|w| w == term.as_slice())
-                        .map_or(n, |p| body + p);
-                    blank(&mut out, body, end);
-                    i = (end + term.len()).min(n);
-                    continue;
-                }
-                // `r#ident` is a raw identifier: code.
-            }
-            i += 1;
-        } else if c == b'"' {
-            let mut j = i + 1;
-            while j < n && b[j] != b'"' {
-                j += if b[j] == b'\\' { 2 } else { 1 };
-            }
-            let j = j.min(n);
-            blank(&mut out, i + 1, j);
-            i = j + 1;
-        } else if c == b'\'' {
-            // Decided in chars, not bytes: `'é'` is a char literal.
-            let Some(next) = src[i + 1..].chars().next() else {
-                break;
-            };
-            if next == '\\' {
-                let esc = src[i + 2..].chars().next().map_or(0, char::len_utf8);
-                let start = i + 2 + esc;
-                let end = b[start..]
-                    .iter()
-                    .position(|&x| x == b'\'')
-                    .map_or(n, |p| start + p);
-                blank(&mut out, i + 1, end);
-                i = end + 1;
-            } else if b.get(i + 1 + next.len_utf8()) == Some(&b'\'') {
-                blank(&mut out, i + 1, i + 1 + next.len_utf8());
-                i += next.len_utf8() + 2;
-            } else {
-                i += 1; // a lifetime or label
-            }
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).expect("blanking whole runs keeps UTF-8 valid")
-}
-
-/// Index just past the delimiter matching the opener at `open`.
-fn matching_close(s: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (k, c) in s.bytes().enumerate().skip(open) {
-        match c {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(k + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn line_of(src: &str, offset: usize) -> usize {
-    src[..offset].bytes().filter(|&c| c == b'\n').count() + 1
 }
 
 /// Ranges of `#[cfg(test)]`-governed items in scrubbed text. A file with an

@@ -80,162 +80,16 @@ mod source_walk;
 
 use source_walk::{rust_files_in, workspace_src_roots};
 
-fn is_ident(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
+#[path = "common/rust_scrub.rs"]
+mod rust_scrub;
 
-/// Index just past the closing `"` of a (non-raw) string whose content starts
-/// at `start`. Each backslash escape is consumed as a pair.
-fn skip_string(b: &[u8], start: usize) -> usize {
-    let mut k = start;
-    while k < b.len() {
-        match b[k] {
-            b'\\' => k += 2,
-            b'"' => return k + 1,
-            _ => k += 1,
-        }
-    }
-    panic!("virtual_clock_guard: unterminated string literal");
-}
-
-/// Index just past the closing `'` of a char literal whose opening quote is at
-/// `q`, or `None` when it is not one (a lifetime or loop label).
-fn char_literal_end(src: &str, q: usize) -> Option<usize> {
-    let b = src.as_bytes();
-    match b.get(q + 1)? {
-        b'\\' => {
-            // Escaped: consume the escaped char, then run to the closing quote.
-            // This covers `'\''`, `'\\'`, `'\n'`, `'\x7f'` and `'\u{7B}'`.
-            let mut k = q + 3;
-            while k < b.len() && b[k] != b'\'' && b[k] != b'\n' {
-                k += 1;
-            }
-            if b.get(k) != Some(&b'\'') {
-                panic!("virtual_clock_guard: unterminated escaped char literal");
-            }
-            Some(k + 1)
-        }
-        b'\'' => None,
-        _ => {
-            let ch = src[q + 1..].chars().next()?;
-            let close = q + 1 + ch.len_utf8();
-            (b.get(close) == Some(&b'\'')).then_some(close + 1)
-        }
-    }
-}
-
-/// Blank the contents of comments and literals with spaces, keeping
-/// delimiters, newlines and byte length, so offsets and line numbers survive.
-fn scrub(src: &str) -> String {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut out = b.to_vec();
-    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
-        for byte in &mut out[from..to] {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-    };
-    let mut i = 0;
-    while i < n {
-        let c = b[i];
-        if c == b'/' && b.get(i + 1) == Some(&b'/') {
-            let s = i;
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            blank(&mut out, s, i);
-        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let s = i;
-            let mut depth = 1;
-            i += 2;
-            while i < n && depth > 0 {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            blank(&mut out, s, i);
-        } else if c == b'"' {
-            let end = skip_string(b, i + 1);
-            blank(&mut out, i + 1, end - 1);
-            i = end;
-        } else if c == b'\'' {
-            match char_literal_end(src, i) {
-                Some(end) => {
-                    blank(&mut out, i + 1, end - 1);
-                    i = end;
-                }
-                None => i += 1, // lifetime or loop label: code
-            }
-        } else if is_ident(c) && (i == 0 || !is_ident(b[i - 1])) {
-            let mut j = i;
-            while j < n && is_ident(b[j]) {
-                j += 1;
-            }
-            let word = &src[i..j];
-            match word {
-                "r" | "br" | "cr" => {
-                    let hashes = b[j..].iter().take_while(|&&h| h == b'#').count();
-                    if b.get(j + hashes) == Some(&b'"') {
-                        let open = j + hashes;
-                        let mut k = open + 1;
-                        let end = loop {
-                            if k >= n {
-                                panic!("virtual_clock_guard: unterminated raw string");
-                            }
-                            if b[k] == b'"'
-                                && b[k + 1..].iter().take_while(|&&h| h == b'#').count() >= hashes
-                            {
-                                break k;
-                            }
-                            k += 1;
-                        };
-                        blank(&mut out, open + 1, end);
-                        i = end + 1 + hashes;
-                        continue;
-                    }
-                    // A raw identifier such as `r#type`: code.
-                }
-                "b" | "c" if b.get(j) == Some(&b'"') => {
-                    let end = skip_string(b, j + 1);
-                    blank(&mut out, j + 1, end - 1);
-                    i = end;
-                    continue;
-                }
-                "b" if b.get(j) == Some(&b'\'') => {
-                    let Some(end) = char_literal_end(src, j) else {
-                        panic!("virtual_clock_guard: malformed byte literal");
-                    };
-                    blank(&mut out, j + 1, end - 1);
-                    i = end;
-                    continue;
-                }
-                _ => {}
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).expect("scrub only writes ASCII spaces over whole literals")
-}
+use rust_scrub::{line_of, matching_close, scrub};
 
 struct TokioTest {
     file: String,
     name: String,
     paused: bool,
     body: Range<usize>,
-}
-
-fn line_of(text: &str, offset: usize) -> usize {
-    text[..offset].bytes().filter(|&c| c == b'\n').count() + 1
 }
 
 fn tokio_tests(file: &str, scrubbed: &str) -> Vec<TokioTest> {
@@ -248,7 +102,6 @@ fn tokio_tests(file: &str, scrubbed: &str) -> Vec<TokioTest> {
     let func = FUNC.get_or_init(|| Regex::new(r"\bfn\s+(?P<name>\w+)").unwrap());
     let paused_re = PAUSED.get_or_init(|| Regex::new(r"start_paused\s*=\s*true").unwrap());
 
-    let b = scrubbed.as_bytes();
     let mut tests = Vec::new();
     for m in attr.captures_iter(scrubbed) {
         let whole = m.get(0).unwrap();
@@ -266,29 +119,14 @@ fn tokio_tests(file: &str, scrubbed: &str) -> Vec<TokioTest> {
             panic!("virtual_clock_guard: unbalanced braces scanning tokio test {file}:{line}");
         };
         let open = after_name + open_rel;
-        let mut depth = 0usize;
-        let mut close = None;
-        for (k, &c) in b.iter().enumerate().skip(open) {
-            match c {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(k);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else {
+        let Some(end) = matching_close(scrubbed, open) else {
             panic!("virtual_clock_guard: unbalanced braces scanning tokio test {file}:{line}");
         };
         tests.push(TokioTest {
             file: file.to_string(),
             name,
             paused,
-            body: open..close + 1,
+            body: open..end,
         });
     }
     tests
@@ -693,7 +531,7 @@ fn unbalanced_test_body_panics_rather_than_passing() {
 }
 
 #[test]
-#[should_panic(expected = "virtual_clock_guard: malformed byte literal")]
+#[should_panic(expected = "rust_scrub: malformed byte literal")]
 fn malformed_byte_literal_panics_rather_than_passing() {
     scrub("fn f() { let x = b'ab'; }");
 }
@@ -705,7 +543,7 @@ fn attribute_without_fn_panics_rather_than_passing() {
 }
 
 #[test]
-#[should_panic(expected = "virtual_clock_guard: unterminated escaped char literal")]
+#[should_panic(expected = "rust_scrub: unterminated escaped char literal")]
 fn unterminated_escaped_char_literal_panics_rather_than_passing() {
     scrub("fn f() { let x = '\\xZZ; }");
 }
