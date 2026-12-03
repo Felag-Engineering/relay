@@ -1419,6 +1419,16 @@ fn pinned_suppressions() -> BTreeMap<&'static str, usize> {
     ])
 }
 
+/// Suppressions in build-script output, which the source-tree walk never sees: only the
+/// compiled-source check reads them. The generated protobuf source carries one
+/// `#[allow(clippy::all)]` per generated message, oneof and enum, emitted by the code
+/// generator. It repeats the wrapper's suppression in `relay-proto/src/lib.rs`, and the
+/// generated code makes no file or process call. A changed count means the generator changed
+/// what it emits: read the new output before re-pinning.
+fn pinned_generated_suppressions() -> BTreeMap<&'static str, usize> {
+    BTreeMap::from([("OUT_DIR/relay.v1.rs", 37)])
+}
+
 /// `#[path = ..]` mounts and every use of the identifier `include` (so `include!`,
 /// and an alias such as `use core::include as pull;`) per file: each pulls source in
 /// from somewhere the walked tree might not show, so each is reviewed. This is the
@@ -2113,7 +2123,8 @@ fn compiled_data_files_are_the_crates_own_or_the_pinned_fixtures() {
 
 #[test]
 fn compiled_sources_carry_no_unpinned_suppression_or_mount() {
-    let suppress = pinned_suppressions();
+    let mut suppress = pinned_suppressions();
+    suppress.extend(pinned_generated_suppressions());
     let mounted = pinned_mounts();
     for c in READ_ONLY {
         let mut keys = 0;
