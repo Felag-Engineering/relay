@@ -18,14 +18,14 @@ var riskClassConstants = map[string]bool{
 	"RiskClassUnspecified": true,
 }
 
-// RiskClassViolations is the structural half of invariant 13 for an adapter
-// package (ADR-0012, ADR-0042): no adapter sets an Action's risk class. With J
-// the jobs package's local name, it flags a dot-import of jobs, a J.Action
-// literal with a RiskClass key or an unkeyed element, an assignment to a
-// .RiskClass selector, and a J.RiskClass constant that is not an ==/!= operand
-// unless its function ("Recv.Method" for a method) is a key of allowed, whose
-// value records why. Defense in depth: the real bar is the capability layer's
-// ClassPresetError and TemplateClassPresetError.
+// RiskClassViolations is the structural half of invariant 13 (ADR-0012,
+// ADR-0042): no adapter sets an Action's risk class. With J the jobs package's
+// local name, it flags a dot-import of J; a J.Action literal with a RiskClass
+// key or an unkeyed element; a write to, or the address of, a .RiskClass
+// selector; a local type or type parameter over J.Action; a conversion to
+// J.Action; an anonymous struct type (an alias included) with a RiskClass field;
+// and a J.RiskClass constant outside ==/!= unless its function ("Recv.Method")
+// is a key of allowed. Blind spots: its test; the bar is ClassPresetError.
 func RiskClassViolations(fileName string, file *ast.File, allowed map[string]string) []string {
 	var violations []string
 	add := func(format string, args ...any) {
@@ -44,6 +44,18 @@ func RiskClassViolations(fileName string, file *ast.File, allowed map[string]str
 	}
 	for _, s := range sc.assignments {
 		add("%s assigns to a RiskClass field", where(s))
+	}
+	for _, s := range sc.addresses {
+		add("%s takes the address of a RiskClass field", where(s))
+	}
+	for _, s := range sc.localNames {
+		add("%s declares a local type or type parameter over jobs.Action, which hides its literals from this guard", where(s))
+	}
+	for _, s := range sc.conversions {
+		add("%s converts a value to jobs.Action, which keeps any class an identical struct set", where(s))
+	}
+	for _, s := range sc.anonStructs {
+		add("%s uses an anonymous struct type with a RiskClass field, which is assignable to jobs.Action", where(s))
 	}
 	for _, s := range sc.constants {
 		if _, ok := allowed[s.fn]; ok && s.fn != "" {
@@ -91,6 +103,10 @@ type rcScan struct {
 	actionLiterals []rcSite
 	assignments    []rcSite
 	constants      []rcSite
+	addresses      []rcSite
+	localNames     []rcSite
+	conversions    []rcSite
+	anonStructs    []rcSite
 }
 
 func scanRiskClass(file *ast.File) rcScan {
@@ -165,6 +181,54 @@ func scanRiskClass(file *ast.File) rcScan {
 		return isJobs(e, "Action")
 	}
 
+	// namesAction reports whether e is jobs.Action or a type built over it that
+	// would give a literal or a type parameter a new name for it. A struct
+	// embedding jobs.Action is not one: its literal must key Action: explicitly.
+	var namesAction func(e ast.Expr) bool
+	namesAction = func(e ast.Expr) bool {
+		e = unparen(e)
+		switch t := e.(type) {
+		case *ast.StarExpr:
+			return namesAction(t.X)
+		case *ast.ArrayType:
+			return namesAction(t.Elt)
+		case *ast.MapType:
+			return namesAction(t.Key) || namesAction(t.Value)
+		case *ast.BinaryExpr:
+			return namesAction(t.X) || namesAction(t.Y)
+		case *ast.InterfaceType:
+			if t.Methods == nil {
+				return false
+			}
+			for _, m := range t.Methods.List {
+				if len(m.Names) == 0 && namesAction(m.Type) {
+					return true
+				}
+			}
+			return false
+		}
+		return isJobs(e, "Action")
+	}
+	typeParamsNameAction := func(fl *ast.FieldList) bool {
+		if fl == nil {
+			return false
+		}
+		for _, f := range fl.List {
+			if namesAction(f.Type) {
+				return true
+			}
+		}
+		return false
+	}
+	isRiskClassSel := func(e ast.Expr) bool {
+		sel, ok := unparen(e).(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "RiskClass"
+	}
+
+	// The struct of a defined type (type T struct{...}) is named, so an Action
+	// cannot take it without a conversion. An alias (type S = struct{...}) stays
+	// anonymous: a value of it is assignable to jobs.Action.
+	declared := map[ast.Expr]bool{}
 	visit := func(fn string, root ast.Node) {
 		ast.Inspect(root, func(n ast.Node) bool {
 			switch n := n.(type) {
@@ -189,9 +253,43 @@ func scanRiskClass(file *ast.File) rcScan {
 				}
 			case *ast.AssignStmt:
 				for _, lhs := range n.Lhs {
-					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "RiskClass" {
+					if isRiskClassSel(lhs) {
 						sc.assignments = append(sc.assignments, rcSite{fn: fn})
 					}
+				}
+			case *ast.IncDecStmt:
+				if isRiskClassSel(n.X) {
+					sc.assignments = append(sc.assignments, rcSite{fn: fn})
+				}
+			case *ast.UnaryExpr:
+				if n.Op == token.AND && isRiskClassSel(n.X) {
+					sc.addresses = append(sc.addresses, rcSite{fn: fn})
+				}
+			case *ast.StructType:
+				if declared[n] || n.Fields == nil {
+					return true
+				}
+				for _, f := range n.Fields.List {
+					for _, name := range f.Names {
+						if name.Name == "RiskClass" {
+							sc.anonStructs = append(sc.anonStructs, rcSite{fn: fn})
+						}
+					}
+				}
+			case *ast.TypeSpec:
+				if n.Assign == token.NoPos {
+					declared[n.Type] = true
+				}
+				if namesAction(n.Type) || typeParamsNameAction(n.TypeParams) {
+					sc.localNames = append(sc.localNames, rcSite{fn: fn})
+				}
+			case *ast.FuncType:
+				if typeParamsNameAction(n.TypeParams) {
+					sc.localNames = append(sc.localNames, rcSite{fn: fn})
+				}
+			case *ast.CallExpr:
+				if len(n.Args) == 1 && namesAction(n.Fun) {
+					sc.conversions = append(sc.conversions, rcSite{fn: fn})
 				}
 			case *ast.SelectorExpr:
 				if compared[n] || !riskClassConstants[n.Sel.Name] || !isJobs(n, n.Sel.Name) {
