@@ -11,7 +11,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,24 +47,12 @@ func startHeldNode(t *testing.T, f *relayFixture) *heldNode {
 	t.Cleanup(cancel)
 
 	nodeID, cert, pool := connAuditEnroll(ctx, t, f)
-	conn := dialTLS(t, f.Bufconn, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: pool})
-	stream, err := relayv1.NewTunnelClient(conn).Open(ctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
+	stream := openNodeTunnel(ctx, t, f.Bufconn, cert, pool, &relayv1.Hello{})
 	n := &heldNode{
 		id:      nodeID,
 		stream:  stream,
 		tasks:   make(chan *relayv1.TaskRequest, 16),
 		cancels: make(chan string, 16),
-	}
-	n.send(t, &relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}}})
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv Ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping after Hello, got %T", msg.Body)
 	}
 	go func() {
 		for {
