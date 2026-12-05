@@ -249,3 +249,7 @@ func TestRun_RequesterIsReadableAndEnforcedWhileEveryTaskIsPending(t *testing.T)
 		t.Errorf("Dispatch was called %d times, want 0 — both Tasks were cancelled before dispatchOne could send them", n)
 	}
 }
+
+// ReserveSend is a no-op: this fake has no send slot, and it logs nothing so call-order
+// assertions are unaffected.
+func (c *probeConduit) ReserveSend(string) func() { return func() {} }

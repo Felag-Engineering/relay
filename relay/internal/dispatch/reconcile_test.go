@@ -378,6 +378,95 @@ func TestReconciler_ResendBeforeTheWorkersGuardIsNotRecordedNeverSent(t *testing
 	}
 }
 
+// TestReconciler_AResendThatReturnedBeforeTheWorkersSendIsNotRecordedNeverSent
+// is the narrow path of #1431: a Reconciler resend sends the Task and returns
+// (here, on a cancelled context) before the live worker's Dispatch takes its
+// slot reference, leaving the Task Dispatched. The worker reserved the slot
+// before it marked the Task Dispatched, so the slot, and its "sent", survived
+// the resend and the worker's guard never runs. Without the reservation the
+// guard runs and the row ends Cancelled with a zero DispatchedAt.
+// Proves EX-38, EX-34.
+func TestReconciler_AResendThatReturnedBeforeTheWorkersSendIsNotRecordedNeverSent(t *testing.T) {
+	dispatchedAt := time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)
+	task := jobs.Task{ID: "task-1", NodeID: "node-1", State: jobs.DispatchStateDispatched, DispatchedAt: dispatchedAt}
+	fake := newFakeTaskRepository(task)
+	router := NewRouter(nil, nil)
+	reconciler := newTestReconciler(fake, router, WithReconcilerClock(func() time.Time { return dispatchedAt }))
+
+	// The second Task message is the worker's write; the daemon answers it. The
+	// waiter is registered before the write, so the Result cannot be missed.
+	var mu sync.Mutex
+	taskWrites := 0
+	unregister := router.Register("node-1", func(msg *relayv1.RelayMessage) error {
+		if msg.GetTask() == nil {
+			return nil
+		}
+		mu.Lock()
+		taskWrites++
+		second := taskWrites == 2
+		mu.Unlock()
+		if second {
+			go router.Deliver("node-1", &relayv1.TaskResult{TaskId: "task-1", Outcome: relayv1.Outcome_OUTCOME_SUCCESS})
+		}
+		return nil
+	})
+	defer unregister()
+	writes := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return taskWrites
+	}
+
+	release := router.ReserveSend("task-1")
+	defer release()
+
+	// The resend writes, then returns the cancelled context's error, leaving the
+	// Task Dispatched.
+	rctx, stop := context.WithCancel(context.Background())
+	stop()
+	if err := reconciler.ReconcileNode(rctx, "node-1"); err == nil {
+		t.Fatal("ReconcileNode returned nil, want the cancelled context's error")
+	}
+	if got, _ := fake.Get(context.Background(), "task-1"); got.State != jobs.DispatchStateDispatched {
+		t.Fatalf("task after the resend = %+v, want still Dispatched", got)
+	}
+	if n := writes(); n != 1 {
+		t.Fatalf("Task messages after the resend = %d, want 1", n)
+	}
+
+	var guardCalls int
+	guard := func() bool {
+		guardCalls++
+		_ = fake.MarkCancelledBeforeSend(context.Background(), "task-1", time.Now())
+		return true
+	}
+	res, err := router.Dispatch(jobs.WithSendGuard(context.Background(), guard), "node-1", task)
+	if err != nil {
+		t.Fatalf("worker Dispatch: %v", err)
+	}
+	if err := fake.Resolve(context.Background(), "task-1", res); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	got, _ := fake.Get(context.Background(), "task-1")
+	if got.State != jobs.DispatchStateResolved || got.Outcome != jobs.OutcomeSuccess || !got.DispatchedAt.Equal(dispatchedAt) {
+		t.Errorf("task = %+v, want Resolved/Success with dispatched_at kept", got)
+	}
+	if res.Outcome != jobs.OutcomeSuccess {
+		t.Errorf("worker result outcome = %v, want Success", res.Outcome)
+	}
+	if guardCalls != 0 {
+		t.Errorf("worker guard called %d times after the Task was sent, want 0", guardCalls)
+	}
+	if n := writes(); n != 2 {
+		t.Errorf("Task messages = %d, want 2", n)
+	}
+	release()
+	if n := slotCount(router); n != 0 {
+		t.Errorf("sendSlots has %d entries after release, want 0", n)
+	}
+}
+
 // TestReconciler_StaleSnapshotResolvedTaskIsZeroSends asserts a snapshot Task
 // the store already shows Resolved is neither sent nor an error.
 func TestReconciler_StaleSnapshotResolvedTaskIsZeroSends(t *testing.T) {

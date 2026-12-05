@@ -3030,3 +3030,7 @@ func TestEngine_SettlesAfterTheResolveReturns(t *testing.T) {
 		t.Errorf("settled = %v, want exactly [%s]", got, task.ID)
 	}
 }
+
+// ReserveSend is a no-op: this fake has no send slot, and it logs nothing so call-order
+// assertions are unaffected.
+func (c *fakeConduit) ReserveSend(string) func() { return func() {} }

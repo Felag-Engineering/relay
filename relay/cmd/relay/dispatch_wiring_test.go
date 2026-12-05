@@ -387,14 +387,15 @@ func (allowAllTestAuthorizer) AuthorizeControl(context.Context, capability.Princ
 	return nil
 }
 
-// holdingConduit is the real Router with one seam: the second Task to enter
-// Dispatch publishes its Job ID and blocks until release, BEFORE reaching
+// holdingConduit is the real Router with one seam: the nth Task to enter
+// Dispatch publishes its Task ID and blocks until release, BEFORE reaching
 // Router.Dispatch. That makes "past MarkDispatched, not yet at the Tunnel
 // write" deterministic through the public capability surface. The engine's
 // send guard rides in ctx, untouched.
 type holdingConduit struct {
 	*dispatch.Router
 	mu      sync.Mutex
+	nth     int // which Dispatch entry to hold, counting from 1
 	entered []string
 	held    chan string // the held Task's ID
 	release chan struct{}
@@ -403,9 +404,9 @@ type holdingConduit struct {
 func (h *holdingConduit) Dispatch(ctx context.Context, nodeID string, task jobs.Task) (jobs.Result, error) {
 	h.mu.Lock()
 	h.entered = append(h.entered, task.ID)
-	second := len(h.entered) == 2
+	hold := len(h.entered) == h.nth
 	h.mu.Unlock()
-	if second {
+	if hold {
 		h.held <- task.ID
 		<-h.release
 	}
@@ -452,7 +453,7 @@ func TestDispatchWiring_ACancelDuringFanOutWithholdsUnsentTasksThroughTheRealRou
 	}
 	reads.awaitReads(t, 3)
 
-	hold := &holdingConduit{Router: router, held: make(chan string, 1), release: make(chan struct{})}
+	hold := &holdingConduit{Router: router, nth: 2, held: make(chan string, 1), release: make(chan struct{})}
 	q := auditquery.New(st.AuditQueries(), st.JobQueries())
 	capSvc := newCapService(t, capSeams{
 		reg:         st.Registry(),
@@ -1064,7 +1065,7 @@ func TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend(t *
 	}
 	reads.awaitReads(t, len(nodes))
 
-	hold := &holdingConduit{Router: router, held: make(chan string, 1), release: make(chan struct{})}
+	hold := &holdingConduit{Router: router, nth: 2, held: make(chan string, 1), release: make(chan struct{})}
 	q := auditquery.New(st.AuditQueries(), st.JobQueries())
 	capSvc := newCapService(t, capSeams{
 		reg:         st.Registry(),
@@ -1255,5 +1256,256 @@ func TestDispatchWiring_APolicyDenyReachesTheAuditTrailAndTheChainVerifies(t *te
 	}
 	if !verdict.Intact() {
 		t.Errorf("verdict = %+v, want an intact chain", verdict)
+	}
+}
+
+// runOut is what a Run goroutine hands back to a wiring test.
+type runOut struct {
+	results []capability.NodeResult
+	err     error
+}
+
+// TestDispatchWiring_AResendThatReturnedBeforeTheWorkersSendIsNeverRecordedAsNeverSent
+// composes #1431's race through a real store, Router, Reconciler and engine.
+// A Reconciler resend writes the held worker's Task and returns with its stream
+// failed, leaving the Task Dispatched; the Job is then cancelled before the
+// worker's Dispatch takes its slot. The worker's reservation kept the Task
+// "sent", so its cancel guard never runs and the Task resolves with the
+// daemon's real outcome. Without the reservation the guard commits "cancelled
+// before send" and dispatched_at reads NULL.
+// Proves EX-38, EX-34.
+func TestDispatchWiring_AResendThatReturnedBeforeTheWorkersSendIsNeverRecordedAsNeverSent(t *testing.T) {
+	tasks, st := testTaskRepositoryWithStore(t)
+	router := dispatch.NewRouter(nil, nil)
+	reconciler := dispatch.NewReconciler(tasks, router)
+
+	if _, err := st.Registry().Upsert(linuxNode("node-1")); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var mu sync.Mutex
+	requests := map[string]int{} // task ID -> TaskRequests written
+	cancels := map[string]int{}  // task ID -> TaskCancels written
+	unregister := router.Register("node-1", func(msg *relayv1.RelayMessage) error {
+		if cancel := msg.GetTaskCancel(); cancel != nil {
+			mu.Lock()
+			cancels[cancel.GetTaskId()]++
+			mu.Unlock()
+			return nil
+		}
+		task := msg.GetTask()
+		if task == nil {
+			return nil
+		}
+		mu.Lock()
+		requests[task.GetTaskId()]++
+		first := requests[task.GetTaskId()] == 1
+		mu.Unlock()
+		if first {
+			return errors.New("stream failed")
+		}
+		// The daemon answers a deduped resend; the waiter is registered before the write.
+		go router.Deliver("node-1", &relayv1.TaskResult{TaskId: task.GetTaskId(), Outcome: relayv1.Outcome_OUTCOME_SUCCESS})
+		return nil
+	})
+	defer unregister()
+	count := func(m map[string]int, id string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return m[id]
+	}
+
+	hold := &holdingConduit{Router: router, nth: 1, held: make(chan string, 1), release: make(chan struct{})}
+	q := auditquery.New(st.AuditQueries(), st.JobQueries())
+	capSvc := newCapService(t, capSeams{
+		reg:         st.Registry(),
+		authz:       allowAllTestAuthorizer{},
+		settings:    blastCaps(10, 10),
+		audit:       auditsink.New(st.Audit()),
+		freeze:      st.Freeze(),
+		auditQ:      q,
+		jobQ:        q,
+		jobsRepo:    st.Jobs(),
+		tasksRepo:   tasks,
+		conduit:     hold,
+		concurrency: 1,
+	})
+	done := make(chan runOut, 1)
+	go func() {
+		res, err := capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, fleetSelector(t),
+			jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts"})
+		done <- runOut{res, err}
+	}()
+
+	var heldID string
+	select {
+	case heldID = <-hold.held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no Task was held before the Tunnel write")
+	}
+
+	// The worker is past ReserveSend and MarkDispatched; the resend sends and fails.
+	if err := reconciler.ReconcileNode(context.Background(), "node-1"); err == nil {
+		t.Error("ReconcileNode returned nil, want the failed write's error")
+	}
+	if got := mustTask(t, tasks, heldID); got.State != jobs.DispatchStateDispatched {
+		t.Fatalf("task after the resend = %v, want still Dispatched", got.State)
+	}
+	if n := count(requests, heldID); n != 1 {
+		t.Fatalf("TaskRequests after the resend = %d, want 1", n)
+	}
+
+	jobID := mustTask(t, tasks, heldID).JobID
+	if err := capSvc.CancelJob(context.Background(), capability.Principal{Account: "devharness", Kind: capability.PrincipalKindHuman}, jobID); err != nil {
+		t.Fatalf("CancelJob: %v", err)
+	}
+	if n := count(cancels, heldID); n != 1 {
+		t.Errorf("TaskCancels = %d, want 1", n)
+	}
+	close(hold.release)
+
+	var out runOut
+	select {
+	case out = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+
+	got := mustTask(t, tasks, heldID)
+	if got.State != jobs.DispatchStateResolved || got.Outcome != jobs.OutcomeSuccess || got.DispatchedAt.IsZero() {
+		t.Errorf("stored task = %+v, want Resolved/Success with a dispatched_at", got)
+	}
+	if out.err != nil {
+		t.Fatalf("Run: %v", out.err)
+	}
+	if len(out.results) != 1 || out.results[0].Outcome != jobs.OutcomeSuccess {
+		t.Errorf("results = %+v, want one Success", out.results)
+	}
+	if n := count(requests, heldID); n != 2 {
+		t.Errorf("TaskRequests = %d, want 2", n)
+	}
+	if inFlight, err := tasks.InFlight(context.Background()); err != nil || len(inFlight) != 0 {
+		t.Errorf("InFlight = %v, %v; want empty", inFlight, err)
+	}
+}
+
+// TestDispatchWiring_AResendThenAnOfflineSweepLeavesTheReservingWorkerNothingToSend
+// is the sequence that makes the worker's reservation safe: a resend sends and
+// fails, the Node goes offline and its in-flight Task resolves, the Node
+// returns, and only then does the held worker reach its send. The slot is
+// sent, so the worker's guard is skipped, but its resend bound still sees the
+// resolved Task and nothing is written on the new registration. Without the
+// bound the worker writes a resolved Task (#1431).
+// Proves EX-62, EX-38.
+func TestDispatchWiring_AResendThenAnOfflineSweepLeavesTheReservingWorkerNothingToSend(t *testing.T) {
+	tasks, st := testTaskRepositoryWithStore(t)
+	var reconciler *dispatch.Reconciler
+	router := dispatch.NewRouter(nil, nil, dispatch.WithOnOffline(func(nodeID string, skip map[string]struct{}) {
+		_ = reconciler.ResolveOffline(context.Background(), nodeID, skip)
+	}))
+	reconciler = dispatch.NewReconciler(tasks, router)
+
+	if _, err := st.Registry().Upsert(linuxNode("node-1")); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var mu sync.Mutex
+	send1Requests := 0
+	unregister1 := router.Register("node-1", func(msg *relayv1.RelayMessage) error {
+		if msg.GetTask() == nil {
+			return nil
+		}
+		mu.Lock()
+		send1Requests++
+		mu.Unlock()
+		return errors.New("stream failed")
+	})
+
+	hold := &holdingConduit{Router: router, nth: 1, held: make(chan string, 1), release: make(chan struct{})}
+	q := auditquery.New(st.AuditQueries(), st.JobQueries())
+	capSvc := newCapService(t, capSeams{
+		reg:         st.Registry(),
+		authz:       allowAllTestAuthorizer{},
+		settings:    blastCaps(10, 10),
+		audit:       auditsink.New(st.Audit()),
+		freeze:      st.Freeze(),
+		auditQ:      q,
+		jobQ:        q,
+		jobsRepo:    st.Jobs(),
+		tasksRepo:   tasks,
+		conduit:     hold,
+		concurrency: 1,
+	})
+	done := make(chan runOut, 1)
+	go func() {
+		res, err := capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, fleetSelector(t),
+			jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts"})
+		done <- runOut{res, err}
+	}()
+
+	var heldID string
+	select {
+	case heldID = <-hold.held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no Task was held before the Tunnel write")
+	}
+
+	if err := reconciler.ReconcileNode(context.Background(), "node-1"); err == nil {
+		t.Error("ReconcileNode returned nil, want the failed write's error")
+	}
+	if got := mustTask(t, tasks, heldID); got.State != jobs.DispatchStateDispatched {
+		t.Fatalf("task after the resend = %v, want still Dispatched", got.State)
+	}
+	mu.Lock()
+	if send1Requests != 1 {
+		t.Fatalf("TaskRequests on the first registration = %d, want 1", send1Requests)
+	}
+	mu.Unlock()
+
+	// The Node goes offline: the sweep runs on this goroutine, before unregister1 returns.
+	unregister1()
+	assertOfflineResolved := func(stage string) {
+		t.Helper()
+		got := mustTask(t, tasks, heldID)
+		if got.State != jobs.DispatchStateResolved || got.Outcome != jobs.OutcomeFailure || got.ExitCode != -1 ||
+			string(got.Stderr) != jobs.NodeOfflineMessage || got.DispatchedAt.IsZero() {
+			t.Fatalf("stored task %s = %+v, want the node-offline failure with a dispatched_at", stage, got)
+		}
+	}
+	assertOfflineResolved("after the sweep")
+
+	var send2Messages int
+	unregister2 := router.Register("node-1", func(msg *relayv1.RelayMessage) error {
+		mu.Lock()
+		send2Messages++
+		mu.Unlock()
+		// Reached only if the worker writes the resolved Task: answer it so a regression fails an assertion.
+		if task := msg.GetTask(); task != nil {
+			go router.Deliver("node-1", &relayv1.TaskResult{TaskId: task.GetTaskId(), Outcome: relayv1.Outcome_OUTCOME_SUCCESS})
+		}
+		return nil
+	})
+	defer unregister2()
+	close(hold.release)
+
+	var out runOut
+	select {
+	case out = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+
+	assertOfflineResolved("after Run")
+	if out.err != nil {
+		t.Fatalf("Run: %v", out.err)
+	}
+	if len(out.results) != 1 || out.results[0].Outcome != jobs.OutcomeFailure || string(out.results[0].Stderr) != jobs.NodeOfflineMessage {
+		t.Errorf("results = %+v, want one node-offline failure", out.results)
+	}
+	mu.Lock()
+	if send2Messages != 0 {
+		t.Errorf("messages on the new registration = %d, want 0", send2Messages)
+	}
+	mu.Unlock()
+	if inFlight, err := tasks.InFlight(context.Background()); err != nil || len(inFlight) != 0 {
+		t.Errorf("InFlight = %v, %v; want empty", inFlight, err)
 	}
 }

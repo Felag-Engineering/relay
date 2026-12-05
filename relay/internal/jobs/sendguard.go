@@ -38,10 +38,12 @@ type resendBoundKey struct{}
 
 // WithResendBound returns ctx carrying withheld, a predicate a Conduit
 // evaluates immediately before writing a Task to the Tunnel even when another
-// caller has already sent that Task. Only the dispatch Reconciler sets it, to
-// bound how late a Task is sent for its result (EX-71); a send guard, by
-// contrast, never withholds the resend of an already-sent Task. A nil withheld
-// returns ctx unchanged.
+// caller has already sent that Task. The dispatch Reconciler sets it to bound
+// how late a Task is sent for its result (EX-71). The Job engine sets it so its
+// worker never sends a Task resolved since it was marked Dispatched, even after
+// another caller has sent it (EX-62). A send guard, by contrast, never
+// withholds the resend of an already-sent Task. A nil withheld returns ctx
+// unchanged.
 func WithResendBound(ctx context.Context, withheld func() bool) context.Context {
 	if withheld == nil {
 		return ctx

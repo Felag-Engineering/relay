@@ -6,9 +6,12 @@
 //     transaction before any Task is sent; a failed commit leaves nothing to send or retry.
 //   - Persist-then-send: each Task is MarkDispatched before Conduit.Dispatch, also under
 //     bounded concurrency, so a crash leaves it Dispatched with no Result (InFlight()).
-//   - Cancel and halt are re-checked inside the Router's per-Task critical section
-//     (jobs.WithSendGuard), which commits the withhold itself; a cancel wins over a halt.
-//     The residual is ADR-0013's best effort: a Task already inside the Tunnel write.
+//   - Cancel and halt are re-checked inside the Router's per-Task critical section, which the
+//     worker reserves before MarkDispatched (jobs.WithSendGuard); a Task resolved since
+//     MarkDispatched is withheld there even after another caller sent it
+//     (jobs.WithResendBound); a cancel wins over a halt.
+//     The residual is ADR-0013's best effort: a Task already inside the Tunnel write, or one an
+//     earlier Reconciler resend already attempted (the Router counts a begun write as sent).
 //   - On restart, InFlight() Tasks are re-sent for their result only because the
 //     relay-daemon dedups by Task ID; Pending survivors are never auto-run.
 //   - The requester is durable (CreateJob) before any Task is Pending.
@@ -55,6 +58,12 @@ type Conduit interface {
 	// It carries no Task ID and leaves no Job, Task or dedup trace. Callers call it only after
 	// Connected(nodeID); a disconnected Node is unknown(offline) instead (invariant 12).
 	Query(ctx context.Context, nodeID string, act jobs.Action) (jobs.Verdict, error)
+
+	// ReserveSend holds taskID's send ordering from before the Task is marked Dispatched
+	// until release, so a send another caller makes in between (a reconnect's resend) still
+	// counts as sent when this caller's Dispatch runs, and its guard never records the Task
+	// as never sent (EX-38). Release is safe to call more than once.
+	ReserveSend(taskID string) (release func())
 }
 
 // idGen mints a new unique ID. It is a seam so in-package tests can inject
@@ -681,6 +690,13 @@ func (e *jobEngine) dispatchOne(ctx context.Context, gate *jobGate, pt pendingTa
 		return jobs.Result{Outcome: jobs.OutcomeUnreachable}, nil
 	}
 
+	// Reserved before MarkDispatched, the commit after which a Reconciler can resend this
+	// Task: the reservation keeps that send visible to this worker's Dispatch (EX-38).
+	// Taking it after admit would leave the window open. The defer runs on every return and
+	// on a panic, so no slot leaks.
+	release := e.conduit.ReserveSend(task.ID)
+	defer release()
+
 	// dispatched is the in-memory Task after MarkDispatched, used only for the
 	// later in-memory checks. task stays the Pending snapshot, which is what
 	// Conduit.Dispatch has always been handed.
@@ -717,9 +733,21 @@ func (e *jobEngine) dispatchOne(ctx context.Context, gate *jobGate, pt pendingTa
 	// already sent this Task would be contradicted by a "never sent" record.
 	var committed bool // written only by the guard, on Dispatch's goroutine
 	var commitErr error
-	var leftDispatched bool   // written only by the guard, on Dispatch's goroutine
+	var leftDispatched bool   // written only by the guard or the resend bound, on Dispatch's goroutine
 	var haltedWith *jobs.Halt // the halt the guard withheld for; written only by the guard
-	sendCtx := jobs.WithSendGuard(ctx, func() bool {
+	// stale withholds a Task the offline sweep resolved since MarkDispatched: it is never
+	// sent afterwards, mirroring the Reconciler's re-read (EX-62). A failed read withholds
+	// too: the Task stays Dispatched for a reconcile, and a send is never made on an
+	// unknown state.
+	stale := func() bool {
+		cur, err := e.tasksRepo.Get(ctx, task.ID)
+		if err != nil || cur.State != jobs.DispatchStateDispatched {
+			leftDispatched = true
+			return true
+		}
+		return false
+	}
+	guard := func() bool {
 		// A side effect on purpose, in both withholds: the commit must sit
 		// inside the Router's per-Task critical section, where a Reconciler
 		// resend of this Task is ordered against it. See withholdCancelled.
@@ -741,17 +769,13 @@ func (e *jobEngine) dispatchOne(ctx context.Context, gate *jobGate, pt pendingTa
 			})
 			return true
 		}
-		// A Task the offline sweep resolved since MarkDispatched is never sent
-		// for its first time afterwards, mirroring the Reconciler's re-read.
-		// A failed read withholds too: the Task stays Dispatched for a
-		// reconcile, and a send is never made on an unknown state.
-		cur, err := e.tasksRepo.Get(ctx, task.ID)
-		if err != nil || cur.State != jobs.DispatchStateDispatched {
-			leftDispatched = true
-			return true
-		}
-		return false
-	})
+		return stale()
+	}
+	// Once another caller (a Reconciler resend under this worker's reservation) has sent
+	// the Task, the Router evaluates only the resend bound. Cancel and halt are not
+	// consulted then, because the Task's send has begun (EX-38). A Task resolved since is
+	// still never sent (EX-62).
+	sendCtx := jobs.WithResendBound(jobs.WithSendGuard(ctx, guard), stale)
 	// Settled after the Resolve below, by the defer: until then the Conduit
 	// keeps a result it delivered to this call safe from the offline
 	// resolution (jobs.Settlement).
@@ -901,8 +925,9 @@ func (e *jobEngine) resolveCancelled(ctx context.Context, task jobs.Task) (jobs.
 // are joined. The cancel is marked on the in-process gate before the ByJob read, so the
 // snapshot's Dispatched set is complete and a worker that loses the race withholds its send.
 // Residual best effort: a Task already inside the Tunnel write (at most the dispatch
-// concurrency) can arrive after its TaskCancel, which the daemon ignores as an unknown id, so
-// it runs. Cancel only ever asks; it never fabricates an outcome.
+// concurrency), or one an earlier Reconciler resend attempted (the Router counts a begun write
+// as sent, even a failed one), can arrive after its TaskCancel, which the daemon ignores as an
+// unknown id, so it runs. Cancel only asks; it never fabricates an outcome.
 func (e *jobEngine) cancel(ctx context.Context, jobID string) error {
 	ctx = logctx.WithJobID(ctx, jobID)
 	if _, err := e.jobsRepo.GetJob(ctx, jobID); err != nil {

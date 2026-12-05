@@ -112,3 +112,204 @@ func TestInvariant4_ATaskIsMarkedDispatchedBeforeItIsSent(t *testing.T) {
 		}
 	}
 }
+
+// reserveProbeConduit logs the order of ReserveSend, Dispatch and the release
+// per Task, and reads the Task's stored state when it is reserved.
+type reserveProbeConduit struct {
+	*fakeConduit
+	tasks jobs.TaskRepository
+
+	mu         sync.Mutex
+	events     []string
+	atReserve  map[string]jobs.DispatchState
+	reserveErr error
+}
+
+func (c *reserveProbeConduit) ReserveSend(taskID string) func() {
+	stored, err := c.tasks.Get(context.Background(), taskID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.reserveErr = err
+	} else {
+		c.atReserve[taskID] = stored.State
+	}
+	c.events = append(c.events, "reserve:"+taskID)
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.events = append(c.events, "release:"+taskID)
+	}
+}
+
+func (c *reserveProbeConduit) Dispatch(ctx context.Context, nodeID string, task jobs.Task) (jobs.Result, error) {
+	c.mu.Lock()
+	c.events = append(c.events, "dispatch:"+task.ID)
+	c.mu.Unlock()
+	return c.fakeConduit.Dispatch(ctx, nodeID, task)
+}
+
+// TestJobEngine_ReservesTheSendBeforeMarkingTheTaskDispatched pins where the
+// worker takes its send reservation: while the Task is still Pending, before
+// the MarkDispatched commit that lets a Reconciler resend it, and held until
+// Dispatch has returned.
+// Proves EX-38.
+func TestJobEngine_ReservesTheSendBeforeMarkingTheTaskDispatched(t *testing.T) {
+	jobsRepo, tasksRepo := testEngineStore(t)
+	conduit := newFakeConduit(nil)
+	node := testNode("node-1")
+	conduit.connected[node.NodeID] = true
+	conduit.results[node.NodeID] = jobs.Result{Outcome: jobs.OutcomeSuccess}
+	probe := &reserveProbeConduit{fakeConduit: conduit, tasks: tasksRepo, atReserve: map[string]jobs.DispatchState{}}
+
+	e := &jobEngine{
+		jobsRepo:  jobsRepo,
+		tasksRepo: tasksRepo,
+		intents:   &nonAtomicIntents{tr: tasksRepo},
+		conduit:   probe,
+		newID:     sequentialIDs("id-"),
+		now:       func() time.Time { return time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC) },
+		settings:  concurrencyOf(16),
+	}
+	act := jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts", RiskClass: jobs.RiskClassRead}
+	d := newDispatch(Principal{Account: "alice"}, Selector{}, []registry.Node{node}, act)
+
+	if _, err := e.run(context.Background(), d); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if probe.reserveErr != nil {
+		t.Fatalf("reading the Task back at reservation: %v", probe.reserveErr)
+	}
+	if len(probe.atReserve) != 1 {
+		t.Fatalf("%d Tasks were reserved, want 1: %v", len(probe.atReserve), probe.atReserve)
+	}
+	var id string
+	for taskID, state := range probe.atReserve {
+		id = taskID
+		if state != jobs.DispatchStatePending {
+			t.Errorf("Task %q was %v at its reservation, want Pending", taskID, state)
+		}
+	}
+	want := []string{"reserve:" + id, "dispatch:" + id, "release:" + id}
+	if len(probe.events) != len(want) {
+		t.Fatalf("events = %v, want %v", probe.events, want)
+	}
+	for i := range want {
+		if probe.events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", probe.events, want)
+		}
+	}
+}
+
+// sentSlotConduit stands in for a Router whose send slot another caller has
+// already sent: its Dispatch evaluates only the resend bound, as the Router
+// does then. With resolveFirst it first resolves the Task as the offline sweep
+// does.
+type sentSlotConduit struct {
+	*fakeConduit
+	tasks        jobs.TaskRepository
+	resolveFirst bool
+
+	mu       sync.Mutex
+	answered []bool // each ResendWithheld answer
+	sends    int
+}
+
+func (c *sentSlotConduit) Dispatch(ctx context.Context, nodeID string, task jobs.Task) (jobs.Result, error) {
+	if c.resolveFirst {
+		if err := c.tasks.Resolve(ctx, task.ID, jobs.NodeOfflineResult()); err != nil {
+			return jobs.Result{}, err
+		}
+	}
+	withheld := jobs.ResendWithheld(ctx)
+	c.mu.Lock()
+	c.answered = append(c.answered, withheld)
+	if !withheld {
+		c.sends++
+	}
+	c.mu.Unlock()
+	if withheld {
+		return jobs.Result{}, jobs.ErrSendWithheld
+	}
+	return c.fakeConduit.Dispatch(ctx, nodeID, task)
+}
+
+// TestJobEngine_AWorkerWhoseTaskAnotherCallerSentNeverSendsItAfterItResolved
+// holds that the worker's resend bound still withholds a Task the offline
+// sweep resolved since MarkDispatched, although another caller has already
+// sent it and the send guard is therefore skipped.
+// Proves EX-62.
+func TestJobEngine_AWorkerWhoseTaskAnotherCallerSentNeverSendsItAfterItResolved(t *testing.T) {
+	cases := []struct {
+		name         string
+		resolveFirst bool
+	}{
+		{"resolved since MarkDispatched", true},
+		{"still Dispatched", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jobsRepo, tasksRepo := testEngineStore(t)
+			conduit := newFakeConduit(nil)
+			node := testNode("node-1")
+			conduit.connected[node.NodeID] = true
+			conduit.results[node.NodeID] = jobs.Result{Outcome: jobs.OutcomeSuccess}
+			sent := &sentSlotConduit{fakeConduit: conduit, tasks: tasksRepo, resolveFirst: tc.resolveFirst}
+
+			e := &jobEngine{
+				jobsRepo:  jobsRepo,
+				tasksRepo: tasksRepo,
+				intents:   &nonAtomicIntents{tr: tasksRepo},
+				conduit:   sent,
+				newID:     sequentialIDs("id-"),
+				now:       func() time.Time { return time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC) },
+				settings:  concurrencyOf(16),
+			}
+			act := jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts", RiskClass: jobs.RiskClassRead}
+			d := newDispatch(Principal{Account: "alice"}, Selector{}, []registry.Node{node}, act)
+
+			res, err := e.run(context.Background(), d)
+
+			stored, getErr := tasksRepo.ByJob(context.Background(), "job-id-1")
+			if getErr != nil || len(stored) != 1 {
+				t.Fatalf("ByJob = %v, %v, want one Task", stored, getErr)
+			}
+			task := stored[0]
+			sent.mu.Lock()
+			defer sent.mu.Unlock()
+			if len(sent.answered) != 1 {
+				t.Fatalf("ResendWithheld answered %d times, want 1", len(sent.answered))
+			}
+
+			if task.State != jobs.DispatchStateResolved {
+				t.Fatalf("stored Task state = %v, want Resolved", task.State)
+			}
+			if tc.resolveFirst {
+				if task.Outcome != jobs.OutcomeFailure || task.ExitCode != -1 || string(task.Stderr) != jobs.NodeOfflineMessage {
+					t.Errorf("stored Task = %+v, want the node-offline failure", task)
+				}
+			} else if task.Outcome != jobs.OutcomeSuccess {
+				t.Errorf("stored Task outcome = %v, want Success", task.Outcome)
+			}
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if len(res.results) != 1 || res.results[0].Outcome != task.Outcome || string(res.results[0].Stderr) != string(task.Stderr) {
+				t.Errorf("engine results = %+v, want the stored outcome %v", res.results, task.Outcome)
+			}
+			if sent.answered[0] != tc.resolveFirst {
+				t.Errorf("ResendWithheld = %v, want %v", sent.answered[0], tc.resolveFirst)
+			}
+			wantSends := 1
+			if tc.resolveFirst {
+				wantSends = 0
+			}
+			if sent.sends != wantSends {
+				t.Errorf("sends = %d, want %d", sent.sends, wantSends)
+			}
+		})
+	}
+}

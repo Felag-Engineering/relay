@@ -286,3 +286,7 @@ func TestRun_ReservedDispatchAuditWriteFailureIsLoggedForAnOperator(t *testing.T
 		t.Errorf("operator log did not name the Job the failed audit write was for; log:\n%s", logged)
 	}
 }
+
+// ReserveSend is a no-op: this fake has no send slot, and it logs nothing so call-order
+// assertions are unaffected.
+func (c *cancelOnDispatchConduit) ReserveSend(string) func() { return func() {} }

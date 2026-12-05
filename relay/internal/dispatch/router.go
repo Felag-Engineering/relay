@@ -116,7 +116,8 @@ type ViolationRecorder interface {
 // decisions, and sent records that some caller has already handed the Task to
 // a Tunnel, after which no later caller consults its guard: the Task has run
 // or may run, so withholding it again would make the record untruthful. refs
-// counts the Dispatch calls holding the slot; the last one out deletes it.
+// counts the Dispatch calls and reservations (ReserveSend) holding the slot;
+// the last one out deletes it.
 // refs and the map entry are guarded by Router.mu; mu and sent by mu.
 type sendSlot struct {
 	mu   sync.Mutex
@@ -436,12 +437,11 @@ func (r *Router) ConnectedNodes() []string {
 }
 
 // Dispatch sends task down nodeID's Tunnel and blocks for its Result; the send and the wait run
-// outside mu. The send guard is evaluated under the Task's send slot, right before c.send: the
-// first caller not withheld marks the slot sent, and a later caller (a resend, deduped by the
-// relay-daemon by task_id) evaluates only its resend bound (jobs.WithResendBound), so a resend
-// never goes out past the EX-71 limit. A withheld send writes nothing, removes only this call's
-// waiter and returns jobs.ErrSendWithheld. A send already inside c.send is past the guard: the
-// residual pre-send window under ADR-0013. mu and the slot's lock are never held together,
+// outside mu. The send guard runs under the Task's send slot, right before c.send: the first
+// caller not withheld marks the slot sent; a later caller (a resend, deduped by the relay-daemon
+// by task_id) evaluates only its resend bound (jobs.WithResendBound). A withheld send writes
+// nothing, removes only this call's waiter and returns jobs.ErrSendWithheld. A send already
+// inside c.send is past the guard (ADR-0013). mu and the slot's lock are never held together,
 // and the slot's lock is never held across c.send.
 func (r *Router) Dispatch(ctx context.Context, nodeID string, t jobs.Task) (jobs.Result, error) {
 	r.mu.Lock()
@@ -452,12 +452,7 @@ func (r *Router) Dispatch(ctx context.Context, nodeID string, t jobs.Task) (jobs
 	}
 	w := &waiter{nodeID: nodeID, owner: c, ch: make(chan *delivery, 1), settle: jobs.SettlementFrom(ctx)}
 	r.waiters[t.ID] = append(r.waiters[t.ID], w)
-	slot := r.sendSlots[t.ID]
-	if slot == nil {
-		slot = &sendSlot{}
-		r.sendSlots[t.ID] = slot
-	}
-	slot.refs++
+	slot := r.acquireSendSlotLocked(t.ID)
 	r.mu.Unlock()
 	defer r.releaseSendSlot(t.ID, slot)
 
@@ -526,6 +521,32 @@ func (r *Router) releaseSendSlot(taskID string, slot *sendSlot) {
 		delete(r.sendSlots, taskID)
 	}
 	r.mu.Unlock()
+}
+
+// acquireSendSlotLocked returns taskID's send slot, creating it, with one more reference
+// held. The caller holds r.mu and releases the reference with releaseSendSlot.
+func (r *Router) acquireSendSlotLocked(taskID string) *sendSlot {
+	slot := r.sendSlots[taskID]
+	if slot == nil {
+		slot = &sendSlot{}
+		r.sendSlots[taskID] = slot
+	}
+	slot.refs++
+	return slot
+}
+
+// ReserveSend holds taskID's send slot until the returned release is called. The Job engine
+// takes it before marking the Task Dispatched, the commit after which a Reconciler can resend
+// the Task. The slot then outlives a resend that sends and returns before the engine's own
+// Dispatch, which sees the Task as sent and evaluates only its resend bound, so a sent Task is
+// never recorded as never sent (EX-38, EX-34). It touches no connection and takes neither the
+// slot's lock nor a send lock. Release is safe to call more than once.
+func (r *Router) ReserveSend(taskID string) (release func()) {
+	r.mu.Lock()
+	slot := r.acquireSendSlotLocked(taskID)
+	r.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { r.releaseSendSlot(taskID, slot) }) }
 }
 
 // removeWaiter deletes w from taskID's waiters, if still present, under mu.

@@ -1054,3 +1054,7 @@ func TestMCP_TimeoutOutsideTheCeilingIsRefusedByTheLayer(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// ReserveSend is a no-op: this fake has no send slot, and it logs nothing so call-order
+// assertions are unaffected.
+func (c *fakeConduit) ReserveSend(string) func() { return func() {} }

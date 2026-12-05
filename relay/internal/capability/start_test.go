@@ -986,3 +986,7 @@ func TestStart_ReleasedApprovalReattachesAndRebindsTheKey(t *testing.T) {
 		t.Errorf("%d claims left live after the rebind", live)
 	}
 }
+
+// ReserveSend is a no-op: this fake has no send slot, and it logs nothing so call-order
+// assertions are unaffected.
+func (c *gateConduit) ReserveSend(string) func() { return func() {} }

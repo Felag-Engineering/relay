@@ -789,3 +789,7 @@ func TestPipeline_NoStageWidensALaterStage(t *testing.T) {
 		t.Errorf("Tasks sent to %v, want %v: a Node that reported nothing is never sent one (EX-6)", got, want)
 	}
 }
+
+// ReserveSend is a no-op: this fake has no send slot, and it logs nothing so call-order
+// assertions are unaffected.
+func (c *orderConduit) ReserveSend(string) func() { return func() {} }

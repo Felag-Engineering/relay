@@ -346,7 +346,7 @@ func TestRouter_WithheldDispatchDoesNotRemoveAnotherCallersWaiter(t *testing.T) 
 	}
 }
 
-// slotRefs reports how many Dispatch calls currently hold taskID's send slot.
+// slotRefs reports how many Dispatch calls and reservations currently hold taskID's send slot.
 func slotRefs(r *Router, taskID string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -458,6 +458,18 @@ func TestRouter_SendSlotsDoNotLeak(t *testing.T) {
 	waitUntil(t, time.Second, func() bool { return ok.len() == 2 })
 	r.Deliver("node-ok", &relayv1.TaskResult{TaskId: "t-ok", Outcome: relayv1.Outcome_OUTCOME_SUCCESS})
 	<-done
+
+	// Reserved, then a Dispatch whose guard withholds, then released twice.
+	release := r.ReserveSend("t-reserved")
+	if n := slotRefs(r, "t-reserved"); n != 1 {
+		t.Errorf("slot refs after ReserveSend = %d, want 1", n)
+	}
+	_, _ = r.Dispatch(jobs.WithSendGuard(context.Background(), func() bool { return true }), "node-ok", jobs.Task{ID: "t-reserved"})
+	if n := slotRefs(r, "t-reserved"); n != 1 {
+		t.Errorf("slot refs after a Dispatch returned under the reservation = %d, want 1", n)
+	}
+	release()
+	release()
 
 	if n := slotCount(r); n != 0 {
 		t.Errorf("sendSlots has %d entries after every Dispatch returned, want 0", n)

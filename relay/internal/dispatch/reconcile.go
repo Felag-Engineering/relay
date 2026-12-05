@@ -39,9 +39,9 @@ func withinResendLimit(dispatchedAt, now time.Time) bool {
 // offline, and SettleHaltedJobs settles halted Jobs at start without sending. A re-send is safe
 // only because the relay-daemon dedups by task_id and never re-runs a Task; it happens only
 // within ResendForResultLimit (EX-71). A resend and a worker's send are serialised by the
-// Router's send slot. Known residual: if a resend has fully returned before the worker reaches
-// its cancel guard, the slot is gone and the worker can record as never sent a Task the
-// Reconciler did send; at-most-once still holds, the record is untruthful.
+// Router's send slot. The worker reserves that slot before marking the Task Dispatched
+// (Router.ReserveSend), so a resend that returns before the worker's send still counts as the
+// Task's send.
 type Reconciler struct {
 	tasks   jobs.TaskRepository
 	conduit *Router
