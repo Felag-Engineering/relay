@@ -12,7 +12,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -82,23 +81,7 @@ func TestRevokedNode_RefusedAfterRestart(t *testing.T) {
 
 	// Open a Tunnel and send Hello; Ping is the sync point that the registry
 	// Upsert (which creates the row SetRevoked will persist against) is complete.
-	mtlsConn := dialTLS(t, lis, &tls.Config{Certificates: []tls.Certificate{clientCert}, RootCAs: pool})
-	stream, err := relayv1.NewTunnelClient(mtlsConn).Open(ctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err = stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{
-			Facts: &relayv1.Facts{Hostname: "host-133", Os: "linux"},
-		}},
-	}); err != nil {
-		t.Fatalf("send Hello: %v", err)
-	}
-	if msg, err := stream.Recv(); err != nil {
-		t.Fatalf("recv Ping: %v", err)
-	} else if msg.GetPing() == nil {
-		t.Fatalf("expected Ping after Hello, got %T", msg.Body)
-	}
+	openNodeTunnel(ctx, t, lis, clientCert, pool, &relayv1.Hello{Facts: &relayv1.Facts{Hostname: "host-133", Os: "linux"}})
 
 	// Revoke, then restart the Relay against the SAME CADir + StorePath.
 	deps.revocation.RevokeNode(nodeID)
@@ -113,17 +96,7 @@ func TestRevokedNode_RefusedAfterRestart(t *testing.T) {
 
 	// Reconnect with the now-revoked cert: the rehydrated denylist must refuse it
 	// at (or immediately after) the TLS handshake.
-	revokedConn := dialTLS(t, lis2, &tls.Config{Certificates: []tls.Certificate{clientCert}, RootCAs: pool})
-	revokedStream, reconnectErr := relayv1.NewTunnelClient(revokedConn).Open(ctx)
-	if reconnectErr == nil {
-		_ = revokedStream.Send(&relayv1.DaemonMessage{
-			Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}},
-		})
-		_, reconnectErr = revokedStream.Recv()
-	}
-	if reconnectErr == nil {
-		t.Fatal("expected rejection on reconnect with revoked Node cert after restart, got nil")
-	}
+	requireTunnelRefused(ctx, t, lis2, clientCert, pool, "a reconnect with the revoked Node cert after restart")
 }
 
 // TestRevokedToken_EnrollRefusedAfterRestart creates an Enrollment Token,

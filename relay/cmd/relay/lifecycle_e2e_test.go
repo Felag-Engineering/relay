@@ -166,34 +166,15 @@ func TestLifecycle_SeedEnrollMTLSRenewRevoke(t *testing.T) {
 	//     accepted from the relay-daemon (ADR-0006 two-namespace Label authority).
 	//     Ping is the sync point: Upsert is guaranteed complete before Ping is sent.
 	// -------------------------------------------------------------------------
-	mtlsConn := dialTLS(t, lis, &tls.Config{
-		Certificates: []tls.Certificate{clientCert},
-		RootCAs:      pool,
-	})
-	stream, err := relayv1.NewTunnelClient(mtlsConn).Open(ctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err = stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{
-				Facts: &relayv1.Facts{Hostname: "host-e2e", Os: "linux"},
-				Labels: []*relayv1.Label{
-					{Key: "node:role", Value: "web"},
-					{Key: "relay:env", Value: "ignored"}, // relay: Labels are dropped (ADR-0006)
-				},
-			},
+	mtlsConn := dialTLS(t, lis, &tls.Config{Certificates: []tls.Certificate{clientCert}, RootCAs: pool})
+	stream := openStream(ctx, t, mtlsConn)
+	helloThenPing(t, stream, &relayv1.Hello{
+		Facts: &relayv1.Facts{Hostname: "host-e2e", Os: "linux"},
+		Labels: []*relayv1.Label{
+			{Key: "node:role", Value: "web"},
+			{Key: "relay:env", Value: "ignored"}, // relay: Labels are dropped (ADR-0006)
 		},
-	}); err != nil {
-		t.Fatalf("send Hello: %v", err)
-	}
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv Ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping after Hello, got %T", msg.Body)
-	}
+	})
 
 	// Registry assertions — Ping sync point guarantees the Upsert is complete.
 	n, ok := deps.registry.Get(nodeID)
@@ -301,18 +282,5 @@ func TestLifecycle_SeedEnrollMTLSRenewRevoke(t *testing.T) {
 	//     VerifyConnection checks the denylist at TLS handshake time (ADR-0006);
 	//     error may surface as Unavailable (TLS) or Unauthenticated (interceptor).
 	// -------------------------------------------------------------------------
-	revokedConn := dialTLS(t, lis, &tls.Config{
-		Certificates: []tls.Certificate{clientCert},
-		RootCAs:      pool,
-	})
-	revokedStream, reconnectErr := relayv1.NewTunnelClient(revokedConn).Open(ctx)
-	if reconnectErr == nil {
-		_ = revokedStream.Send(&relayv1.DaemonMessage{
-			Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}},
-		})
-		_, reconnectErr = revokedStream.Recv()
-	}
-	if reconnectErr == nil {
-		t.Fatal("expected rejection on reconnect with revoked Node cert, got nil")
-	}
+	requireTunnelRefused(ctx, t, lis, clientCert, pool, "a reconnect with the revoked Node cert")
 }

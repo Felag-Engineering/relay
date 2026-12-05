@@ -14,7 +14,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -233,19 +232,8 @@ func TestControlAPI_NodeRevoke(t *testing.T) {
 	_, plaintext := seedToken(ctx, t, deps, nil)
 	node := enrollNode(ctx, t, nodeLis, deps, plaintext, "host-node-revoke")
 	nodeID, clientCert, pool := node.ID, node.Cert, node.Pool
-	mtlsConn := dialTLS(t, nodeLis, &tls.Config{Certificates: []tls.Certificate{clientCert}, RootCAs: pool})
-	stream, err := relayv1.NewTunnelClient(mtlsConn).Open(ctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{Facts: &relayv1.Facts{Hostname: "host-node-revoke", Os: "linux"}}},
-	}); err != nil {
-		t.Fatalf("send Hello: %v", err)
-	}
-	if msg, err := stream.Recv(); err != nil || msg.GetPing() == nil {
-		t.Fatalf("recv Ping: msg=%v err=%v", msg, err)
-	}
+	stream := openNodeTunnel(ctx, t, nodeLis, clientCert, pool,
+		&relayv1.Hello{Facts: &relayv1.Facts{Hostname: "host-node-revoke", Os: "linux"}})
 
 	revokeResp := controlAPIRequest(t, client, http.MethodPost,
 		base+"/api/v1/nodes/"+nodeID+"/revoke", credential,
@@ -273,15 +261,7 @@ func TestControlAPI_NodeRevoke(t *testing.T) {
 	}
 
 	// Reconnection with the now-revoked Node cert must be rejected.
-	revokedConn := dialTLS(t, nodeLis, &tls.Config{Certificates: []tls.Certificate{clientCert}, RootCAs: pool})
-	revokedStream, reconnectErr := relayv1.NewTunnelClient(revokedConn).Open(ctx)
-	if reconnectErr == nil {
-		_ = revokedStream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{}}})
-		_, reconnectErr = revokedStream.Recv()
-	}
-	if reconnectErr == nil {
-		t.Fatal("expected reconnection with a revoked Node cert to fail, got nil")
-	}
+	requireTunnelRefused(ctx, t, nodeLis, clientCert, pool, "reconnection with a revoked Node cert")
 }
 
 // TestControlAPI_FreezeEngageRelease drives the v0.0.6 acceptance criterion

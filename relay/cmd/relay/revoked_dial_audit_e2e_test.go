@@ -81,23 +81,7 @@ func TestRevokedNode_DialAuditedThenThrottled(t *testing.T) {
 	nodeID, clientCert, pool := node.ID, node.Cert, node.Pool
 
 	// Ping is the sync point that the registry row exists before the revoke.
-	mtlsConn := dialTLS(t, lis, &tls.Config{Certificates: []tls.Certificate{clientCert}, RootCAs: pool})
-	stream, err := relayv1.NewTunnelClient(mtlsConn).Open(ctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err = stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{Hello: &relayv1.Hello{
-			Facts: &relayv1.Facts{Hostname: "host-1005", Os: "linux"},
-		}},
-	}); err != nil {
-		t.Fatalf("send Hello: %v", err)
-	}
-	if msg, err := stream.Recv(); err != nil {
-		t.Fatalf("recv Ping: %v", err)
-	} else if msg.GetPing() == nil {
-		t.Fatalf("expected Ping after Hello, got %T", msg.Body)
-	}
+	openNodeTunnel(ctx, t, lis, clientCert, pool, &relayv1.Hello{Facts: &relayv1.Facts{Hostname: "host-1005", Os: "linux"}})
 
 	deps.revocation.RevokeNode(nodeID)
 
