@@ -1,0 +1,22 @@
+-- Index the sortable rendering of jobs.created_at that both Job-list directions order on.
+--
+-- created_at is stored as trimmed RFC3339Nano, whose raw byte order inverts
+-- within a second. Both directions therefore order on the fixed-width
+-- rendering in store/jobquery.go (jobCreatedAtFixedWidth). These two indexes
+-- carry that expression so each page is an index-ordered walk that stops at
+-- limit+1, not a sort of every Job.
+--
+-- The expression must stay structurally identical to jobCreatedAtFixedWidth
+-- (with j.created_at written created_at), or the planner silently falls back
+-- to sorting. TestJobQuery_BothOrdersWalkTheSortableIndex catches that.
+--
+-- The same expression bounds the Since and Until window, so a windowed page
+-- is an index range on these indexes too. idx_jobs_created_at and
+-- idx_jobs_requester_created_at stay on purpose because migrations are
+-- additive-only, and no Job list statement orders or bounds on the raw column.
+--
+-- IF NOT EXISTS follows 0021, 0026 and 0027 for presence-based repair.
+-- Building them is a one-off cost on the first start after upgrade,
+-- proportional to the size of jobs.
+CREATE INDEX IF NOT EXISTS idx_jobs_created_at_sortable ON jobs ((substr(created_at, 1, 19) || '.' || substr(replace(replace(substr(created_at, 20), 'Z', ''), '.', '') || '000000000', 1, 9) || 'Z'), job_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_requester_created_at_sortable ON jobs (requester_account_id, (substr(created_at, 1, 19) || '.' || substr(replace(replace(substr(created_at, 20), 'Z', ''), '.', '') || '000000000', 1, 9) || 'Z'), job_id) WHERE requester_account_id IS NOT NULL;

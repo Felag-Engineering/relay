@@ -52,11 +52,12 @@ func jobOutcomeSumColumns() []string {
 
 // jobOrderBy renders the ORDER BY clause (no LIMIT) for order. It is used
 // twice by jobPageQuery, inside the page and on the outer SELECT, which works
-// verbatim because the outer query names the page `j`.
+// verbatim because the outer query names the page `j`. Both directions order
+// on jobCreatedAtFixedWidth.
 func jobOrderBy(order jobs.JobOrder) (string, error) {
 	switch order {
 	case jobs.JobOrderNewestFirst:
-		return ` ORDER BY j.created_at DESC, j.job_id DESC`, nil
+		return ` ORDER BY ` + jobCreatedAtFixedWidth + ` DESC, j.job_id DESC`, nil
 	case jobs.JobOrderOldestFirst:
 		return ` ORDER BY ` + jobCreatedAtFixedWidth + ` ASC, j.job_id ASC`, nil
 	default:
@@ -79,15 +80,26 @@ func jobPageQuery(filter jobs.JobQuery, limit int, cursor string) (stmt string, 
 	}
 	conds, args := buildJobWhere(filter)
 
+	// The keyset condition is a row-value comparison, not (a < ? OR (a = ? AND
+	// b < ?)): beside a Since or Until range the OR form makes the planner
+	// union two index scans and sort them. Pinned by
+	// TestJobQuery_BothOrdersWalkTheSortableIndex.
 	if cursor != "" {
 		switch filter.Order {
 		case jobs.JobOrderNewestFirst:
-			lastCreatedAt, lastJobID, err := decodeCursor2(cursor, jobs.ErrInvalidCursor)
+			tag, lastCreatedAt, lastJobID, err := decodeCursor3(cursor, jobs.ErrInvalidCursor)
 			if err != nil {
 				return "", nil, err
 			}
-			conds = append(conds, `(j.created_at < ? OR (j.created_at = ? AND j.job_id < ?))`)
-			args = append(args, lastCreatedAt, lastCreatedAt, lastJobID)
+			if tag != jobCursorNewestTag {
+				return "", nil, jobs.ErrInvalidCursor
+			}
+			lastKey, err := normalizeAuditTimeText(lastCreatedAt)
+			if err != nil {
+				return "", nil, fmt.Errorf("%w: %v", jobs.ErrInvalidCursor, err)
+			}
+			conds = append(conds, `(`+jobCreatedAtFixedWidth+`, j.job_id) < (?, ?)`)
+			args = append(args, lastKey, lastJobID)
 		case jobs.JobOrderOldestFirst:
 			tag, lastCreatedAt, lastJobID, err := decodeCursor3(cursor, jobs.ErrInvalidCursor)
 			if err != nil {
@@ -100,8 +112,8 @@ func jobPageQuery(filter jobs.JobQuery, limit int, cursor string) (stmt string, 
 			if err != nil {
 				return "", nil, fmt.Errorf("%w: %v", jobs.ErrInvalidCursor, err)
 			}
-			conds = append(conds, `(`+jobCreatedAtFixedWidth+` > ? OR (`+jobCreatedAtFixedWidth+` = ? AND j.job_id > ?))`)
-			args = append(args, lastKey, lastKey, lastJobID)
+			conds = append(conds, `(`+jobCreatedAtFixedWidth+`, j.job_id) > (?, ?)`)
+			args = append(args, lastKey, lastJobID)
 		}
 	}
 	where := ""
@@ -174,25 +186,34 @@ func jobOutcomeColumnRefs() []string {
 	return refs
 }
 
-// jobCursorOldestTag marks an oldest-first cursor. Such a cursor is
-// three-part (tag, created_at, job_id) while a newest-first one is two-part,
-// so a cursor minted in one direction is refused in the other rather than
-// silently walking the wrong way.
-const jobCursorOldestTag = "asc"
+// jobCursorNewestTag and jobCursorOldestTag mark a Job list cursor's
+// direction. Every cursor is three-part (tag, created_at, job_id), so one
+// minted in the other direction is refused rather than silently walking the
+// wrong way. So is a two-part cursor minted before the order key became
+// jobCreatedAtFixedWidth: its position was relative to the raw stored text
+// and would skip Jobs under the new order. The client restarts from page one.
+const (
+	jobCursorNewestTag = "desc"
+	jobCursorOldestTag = "asc"
+)
 
 // jobCreatedAtFixedWidth renders j.created_at as auditTimeLayout text so a
 // byte comparison is chronological. The column is formatTime's UTC
 // RFC3339Nano, so characters 1-19 are the seconds and the rest is "Z" or
-// ".digitsZ", padded here to nine digits. Used for oldest-first only.
+// ".digitsZ", padded here to nine digits. It is the order and keyset key of
+// both directions, and migration 0039 indexes this exact expression, so it
+// must not change without a migration that re-creates those indexes: every
+// page would otherwise sort every Job (TestJobQuery_BothOrdersWalkTheSortableIndex).
 const jobCreatedAtFixedWidth = `(substr(j.created_at, 1, 19) || '.' || ` +
 	`substr(replace(replace(substr(j.created_at, 20), 'Z', ''), '.', '') || '000000000', 1, 9) || 'Z')`
 
 // QueryJobs implements jobs.QueryRepository: one page of JobSummary rows
 // matching filter in filter.Order's direction (newest first by default),
-// keyset-paginated on (created_at, job_id). Oldest-first orders and pages on
-// jobCreatedAtFixedWidth; newest-first orders the raw text and still inverts
-// within a second. With filter.CountMatching the page and count are read in
-// one transaction, one snapshot.
+// keyset-paginated on (jobCreatedAtFixedWidth, job_id). Both directions order
+// and page on jobCreatedAtFixedWidth and the cursor carries that key, tagged
+// with its direction (jobCursorNewestTag, jobCursorOldestTag). With
+// filter.CountMatching the page and count are read in one transaction, one
+// snapshot.
 func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, limit int, cursor string) (jobs.JobPage, error) {
 	limit = clampPageSize(limit)
 
@@ -256,15 +277,15 @@ func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, 
 	}
 	if hasMore && len(fetched) > 0 {
 		last := fetched[len(fetched)-1]
-		if filter.Order == jobs.JobOrderOldestFirst {
-			key, err := normalizeAuditTimeText(last.createdAt)
-			if err != nil {
-				return jobs.JobPage{}, fmt.Errorf("cursor for job %q: %w", last.summary.JobID, err)
-			}
-			page.Next = encodeCursor3(jobCursorOldestTag, key, last.summary.JobID)
-		} else {
-			page.Next = encodeCursor2(last.createdAt, last.summary.JobID)
+		key, err := normalizeAuditTimeText(last.createdAt)
+		if err != nil {
+			return jobs.JobPage{}, fmt.Errorf("cursor for job %q: %w", last.summary.JobID, err)
 		}
+		tag := jobCursorNewestTag
+		if filter.Order == jobs.JobOrderOldestFirst {
+			tag = jobCursorOldestTag
+		}
+		page.Next = encodeCursor3(tag, key, last.summary.JobID)
 	}
 	return page, nil
 }
@@ -291,7 +312,7 @@ func buildJobWhere(filter jobs.JobQuery) (conds []string, args []any) {
 		}
 	}
 	if filter.RequesterAccountID != "" {
-		// A plain column predicate, served by idx_jobs_requester_created_at.
+		// A plain column predicate that an index on requester_account_id serves.
 		conds = append(conds, `j.requester_account_id = ?`)
 		args = append(args, filter.RequesterAccountID)
 	}
@@ -311,12 +332,15 @@ func buildJobWhere(filter jobs.JobQuery) (conds []string, args []any) {
 		conds = append(conds, `(SELECT MIN(risk_class) FROM tasks WHERE job_id = j.job_id) = ?`)
 		args = append(args, jobs.RiskClassName(*filter.RiskClass))
 	}
+	// Since and Until bound the sortable key the page orders on, so a window
+	// stays an index range. The 19-character second prefixes bound it exactly
+	// as they bounded the raw column, which shares those characters.
 	if !filter.Since.IsZero() {
-		conds = append(conds, `j.created_at >= ?`)
+		conds = append(conds, jobCreatedAtFixedWidth+` >= ?`)
 		args = append(args, secondPrefix(filter.Since))
 	}
 	if !filter.Until.IsZero() {
-		conds = append(conds, `j.created_at < ?`)
+		conds = append(conds, jobCreatedAtFixedWidth+` < ?`)
 		args = append(args, secondPrefix(filter.Until.Add(time.Second)))
 	}
 	return conds, args
