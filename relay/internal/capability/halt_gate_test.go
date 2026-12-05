@@ -249,6 +249,78 @@ func TestJobEngine_HaltOnAWorkerPanicStopsSending(t *testing.T) {
 	}
 }
 
+// TestJobEngine_AWorkerPanicBeforeMarkDispatchedHaltsWithARecordedUnsentFailure: when the
+// halting Task panicked before MarkDispatched, its failure is recorded as never sent and
+// the halt is recorded as resolved.
+func TestJobEngine_AWorkerPanicBeforeMarkDispatchedHaltsWithARecordedUnsentFailure(t *testing.T) {
+	jobsRepo, tasksRepo := testEngineStore(t)
+	var log []string
+	fc := newFakeConduit(&log)
+	for _, n := range []string{"node-1", "node-2", "node-3"} {
+		fc.connected[n] = true
+		fc.results[n] = jobs.Result{Outcome: jobs.OutcomeSuccess}
+	}
+	e := panicTestEngine(jobsRepo, tasksRepo, &panicConduit{fakeConduit: fc, connectedPanic: "node-1"})
+	e.settings = concurrencyOf(1)
+
+	dr, err := e.run(context.Background(), newDispatch(Principal{Account: "alice"}, Selector{}, nodeSet(3), mutateRawExec()))
+	if !errors.Is(err, errDispatchPanicked) {
+		t.Fatalf("run() error = %v, want the worker panic", err)
+	}
+	if len(log) != 0 {
+		t.Errorf("dispatch log = %v, want nothing sent", log)
+	}
+	if dr.halt.NodeID != "node-1" || dr.halt.Outcome != jobs.OutcomeFailure || !dr.halt.Resolved {
+		t.Errorf("halt = %+v, want node-1 failure with a recorded result", dr.halt)
+	}
+	tasks := tasksByNode(t, tasksRepo, dr.jobID)
+	first := tasks["node-1"]
+	if first.State != jobs.DispatchStateResolved || first.Outcome != jobs.OutcomeFailure ||
+		string(first.Stderr) != jobs.FailedUnsentMessage || !first.DispatchedAt.IsZero() {
+		t.Errorf("Task[node-1] = state %v outcome %v stderr %q dispatchedAt %v, want a never-sent failure",
+			first.State, first.Outcome, first.Stderr, first.DispatchedAt)
+	}
+	for _, n := range []string{"node-2", "node-3"} {
+		requireHaltCancelledByNode(t, tasks[n], "node-1")
+	}
+}
+
+// TestJobEngine_AWorkerPanicAfterAnotherTaskHaltedTheJobIsHaltCancelled: a Task whose
+// worker panics before MarkDispatched, after a sibling halted the Job, resolves cancelled
+// with that halt as its reason (EX-26), not as a failure that never ran.
+func TestJobEngine_AWorkerPanicAfterAnotherTaskHaltedTheJobIsHaltCancelled(t *testing.T) {
+	halted := make(chan struct{})
+	node2Connecting := make(chan struct{})
+	c := newScriptConduit()
+	c.connectedFn = func(nodeID string) bool {
+		if nodeID == "node-2" {
+			close(node2Connecting)
+			<-halted
+			panic("worker panic")
+		}
+		return true
+	}
+	c.dispatchFn = func(context.Context, string, jobs.Task) (jobs.Result, error) {
+		// node-2's worker must already be past its halt check, or it would resolve as
+		// halted without panicking.
+		<-node2Connecting
+		return jobs.Result{Outcome: jobs.OutcomeFailure}, nil
+	}
+	e, tasksRepo := newConcurrentEngine(t, c, 2)
+	// onResolve runs after node-1's failure closed the gate and before it is recorded.
+	e.tasksRepo = &gatedTasks{TaskRepository: tasksRepo, onResolve: sync.OnceFunc(func() { close(halted) })}
+
+	dr, err := e.run(context.Background(), newDispatch(Principal{Account: "alice"}, Selector{}, nodeSet(2), mutateRawExec()))
+	if !errors.Is(err, errDispatchPanicked) {
+		t.Fatalf("run() error = %v, want the worker panic", err)
+	}
+	if dr.halt.NodeID != "node-1" {
+		t.Errorf("halt = %+v, want node-1's", dr.halt)
+	}
+	tasks := tasksByNode(t, tasksRepo, dr.jobID)
+	requireHaltCancelledByNode(t, tasks["node-2"], "node-1")
+}
+
 // TestJobGate_AdmitWaitsForADecidingTask: a Task deciding whether it halts the
 // Job holds admission until it ends or the gate closes.
 func TestJobGate_AdmitWaitsForADecidingTask(t *testing.T) {

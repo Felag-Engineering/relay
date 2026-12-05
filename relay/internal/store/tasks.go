@@ -138,6 +138,22 @@ func (t *sqliteTasks) MarkHalted(ctx context.Context, taskID, reason string, at 
 	})
 }
 
+// MarkFailedUnsent transitions a Task from Pending directly to Resolved with
+// jobs.OutcomeFailure, exit code -1 and Stderr = jobs.FailedUnsentMessage,
+// leaving dispatched_at NULL — the Relay's dispatch worker failed before the
+// Task was marked Dispatched, so it was never sent and InFlight never returns
+// it. Returns jobs.ErrTaskNotFound if the Task does not exist, or
+// jobs.ErrInvalidTaskState if it is not currently Pending.
+func (t *sqliteTasks) MarkFailedUnsent(ctx context.Context, taskID string, at time.Time) error {
+	return t.transition(ctx, taskID, jobs.TaskEventFailUnsent, func(tx *sql.Tx) error {
+		r := jobs.FailedUnsentResult()
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tasks SET state = 'resolved', outcome = ?, exit_code = ?, stderr = ?, resolved_at = ? WHERE task_id = ?`,
+			int(r.Outcome), r.ExitCode, r.Stderr, formatTime(roundTripTime(at)), taskID)
+		return err
+	})
+}
+
 // MarkCancelled transitions a Task from Pending directly to Resolved with
 // jobs.OutcomeCancelled, leaving dispatched_at NULL — the Task was cancelled
 // before it was ever sent (ADR-0013). Returns jobs.ErrTaskNotFound if the

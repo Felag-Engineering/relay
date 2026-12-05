@@ -758,11 +758,12 @@ func TestJobEngine_DispatchPanicFailsOnlyThatTask(t *testing.T) {
 	}
 }
 
-// TestJobEngine_DispatchPanicBeforeMarkDispatchedIsNeverSent: a panic before
-// the Task got past MarkDispatched leaves it Pending and unsent. Nothing
-// revisits a Pending Task, so it is not a recorded outcome — only proof that
-// the Task is never sent after a panic it never got past.
-func TestJobEngine_DispatchPanicBeforeMarkDispatchedIsNeverSent(t *testing.T) {
+// TestJobEngine_DispatchPanicBeforeMarkDispatchedResolvesTheTaskUnsent: a panic before the
+// Task got past MarkDispatched resolves it failure, never sent, so its Job is not left
+// Running. The Task is never sent and never enters InFlight, and the panic value stays out
+// of the returned error and the stored row.
+// Regresses the Job-stays-Running gap (issue 1437).
+func TestJobEngine_DispatchPanicBeforeMarkDispatchedResolvesTheTaskUnsent(t *testing.T) {
 	jobsRepo, tasksRepo := testEngineStore(t)
 	var log []string
 	fc := newFakeConduit(&log)
@@ -778,10 +779,16 @@ func TestJobEngine_DispatchPanicBeforeMarkDispatchedIsNeverSent(t *testing.T) {
 	if !errors.Is(err, errDispatchPanicked) {
 		t.Fatalf("run() error = %v, want it to wrap errDispatchPanicked", err)
 	}
+	if strings.Contains(err.Error(), "secret-bearing") {
+		t.Errorf("run() error leaks the panic value: %v", err)
+	}
 	for _, r := range dr.results {
 		want := jobs.OutcomeSuccess
 		if r.NodeID == "node-a" {
 			want = jobs.OutcomeFailure
+			if string(r.Stderr) != jobs.FailedUnsentMessage {
+				t.Errorf("result[node-a].Stderr = %q, want FailedUnsentMessage", r.Stderr)
+			}
 		}
 		if r.Outcome != want {
 			t.Errorf("result[%s].Outcome = %v, want %v", r.NodeID, r.Outcome, want)
@@ -795,11 +802,15 @@ func TestJobEngine_DispatchPanicBeforeMarkDispatchedIsNeverSent(t *testing.T) {
 		t.Fatalf("ByJob: %v", err)
 	}
 	for _, task := range tasks {
-		if task.NodeID == "node-a" && task.State != jobs.DispatchStatePending {
-			t.Errorf("Task[node-a] state = %v, want DispatchStatePending", task.State)
+		if task.State != jobs.DispatchStateResolved {
+			t.Errorf("Task[%s] state = %v, want Resolved (the Job must not stay Running)", task.NodeID, task.State)
 		}
-		if task.NodeID == "node-b" && task.State != jobs.DispatchStateResolved {
-			t.Errorf("Task[node-b] state = %v, want DispatchStateResolved", task.State)
+		if task.NodeID != "node-a" {
+			continue
+		}
+		if task.Outcome != jobs.OutcomeFailure || task.ExitCode != -1 || string(task.Stderr) != jobs.FailedUnsentMessage || !task.DispatchedAt.IsZero() {
+			t.Errorf("Task[node-a] = outcome %v exit %d stderr %q dispatchedAt %v, want a never-sent failure",
+				task.Outcome, task.ExitCode, task.Stderr, task.DispatchedAt)
 		}
 	}
 	inFlight, err := tasksRepo.InFlight(context.Background())
@@ -808,6 +819,105 @@ func TestJobEngine_DispatchPanicBeforeMarkDispatchedIsNeverSent(t *testing.T) {
 	}
 	if len(inFlight) != 0 {
 		t.Errorf("InFlight = %v, want none", inFlight)
+	}
+}
+
+// panicAfterMarkDispatched panics in MarkDispatched, after the inner call committed, for
+// one Node.
+type panicAfterMarkDispatched struct {
+	jobs.TaskRepository
+	node string
+}
+
+func (p *panicAfterMarkDispatched) MarkDispatched(ctx context.Context, taskID string, at time.Time) error {
+	if err := p.TaskRepository.MarkDispatched(ctx, taskID, at); err != nil {
+		return err
+	}
+	if task, err := p.Get(ctx, taskID); err == nil && task.NodeID == p.node {
+		panic("secret-bearing mark panic")
+	}
+	return nil
+}
+
+// TestJobEngine_APanicAfterMarkDispatchedCommitsIsNeverRecordedUnsent is the invariant 4
+// boundary of the unsent resolution: a Task whose MarkDispatched committed stays Dispatched
+// for InFlight() reconciliation, never resolved as not sent.
+func TestJobEngine_APanicAfterMarkDispatchedCommitsIsNeverRecordedUnsent(t *testing.T) {
+	jobsRepo, tasksRepo := testEngineStore(t)
+	var log []string
+	fc := newFakeConduit(&log)
+	for _, n := range []string{"node-a", "node-b"} {
+		fc.connected[n] = true
+		fc.results[n] = jobs.Result{Outcome: jobs.OutcomeSuccess}
+	}
+	e := panicTestEngine(jobsRepo, &panicAfterMarkDispatched{TaskRepository: tasksRepo, node: "node-a"}, fc)
+
+	nodes := []registry.Node{testNode("node-a"), testNode("node-b")}
+	act := jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts", RiskClass: jobs.RiskClassRead}
+	dr, err := e.run(context.Background(), newDispatch(Principal{Account: "alice"}, Selector{}, nodes, act))
+	if !errors.Is(err, errDispatchPanicked) {
+		t.Fatalf("run() error = %v, want it to wrap errDispatchPanicked", err)
+	}
+	for _, l := range log {
+		if l == "dispatch:node-a" {
+			t.Errorf("dispatch log = %v, want node-a never sent", log)
+		}
+	}
+	tasks := tasksByNode(t, tasksRepo, dr.jobID)
+	if a := tasks["node-a"]; a.State != jobs.DispatchStateDispatched || strings.Contains(string(a.Stderr), jobs.FailedUnsentMessage) {
+		t.Errorf("Task[node-a] = state %v stderr %q, want Dispatched and not recorded unsent", a.State, a.Stderr)
+	}
+	if b := tasks["node-b"]; b.State != jobs.DispatchStateResolved || b.Outcome != jobs.OutcomeSuccess {
+		t.Errorf("Task[node-b] = state %v outcome %v, want Resolved success", b.State, b.Outcome)
+	}
+	inFlight, err := tasksRepo.InFlight(context.Background())
+	if err != nil {
+		t.Fatalf("InFlight: %v", err)
+	}
+	if len(inFlight) != 1 || inFlight[0].NodeID != "node-a" {
+		t.Errorf("InFlight = %v, want only node-a's Task", inFlight)
+	}
+}
+
+// panicOnFailUnsent panics when a Task is recorded as unsent.
+type panicOnFailUnsent struct{ jobs.TaskRepository }
+
+func (panicOnFailUnsent) MarkFailedUnsent(context.Context, string, time.Time) error {
+	panic("secret-bearing record panic")
+}
+
+// TestJobEngine_APanicRecordingAnUnsentTaskLeavesItPendingAndTheRelayUp: a panic inside the
+// unsent write is recovered too, so the Relay survives and the Task stays Pending.
+func TestJobEngine_APanicRecordingAnUnsentTaskLeavesItPendingAndTheRelayUp(t *testing.T) {
+	jobsRepo, tasksRepo := testEngineStore(t)
+	var log []string
+	fc := newFakeConduit(&log)
+	for _, n := range []string{"node-a", "node-b"} {
+		fc.connected[n] = true
+		fc.results[n] = jobs.Result{Outcome: jobs.OutcomeSuccess}
+	}
+	e := panicTestEngine(jobsRepo, panicOnFailUnsent{tasksRepo}, &panicConduit{fakeConduit: fc, connectedPanic: "node-a"})
+
+	nodes := []registry.Node{testNode("node-a"), testNode("node-b")}
+	act := jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts", RiskClass: jobs.RiskClassRead}
+	dr, err := e.run(context.Background(), newDispatch(Principal{Account: "alice"}, Selector{}, nodes, act))
+	if !errors.Is(err, errDispatchPanicked) {
+		t.Fatalf("run() error = %v, want it to wrap errDispatchPanicked", err)
+	}
+	if strings.Contains(err.Error(), "secret-bearing") {
+		t.Errorf("run() error leaks a panic value: %v", err)
+	}
+	tasks := tasksByNode(t, tasksRepo, dr.jobID)
+	if a := tasks["node-a"]; a.State != jobs.DispatchStatePending {
+		t.Errorf("Task[node-a] state = %v, want Pending", a.State)
+	}
+	if b := tasks["node-b"]; b.State != jobs.DispatchStateResolved || b.Outcome != jobs.OutcomeSuccess {
+		t.Errorf("Task[node-b] = state %v outcome %v, want Resolved success", b.State, b.Outcome)
+	}
+	for _, r := range dr.results {
+		if r.NodeID == "node-a" && r.Outcome != jobs.OutcomeFailure {
+			t.Errorf("result[node-a].Outcome = %v, want failure", r.Outcome)
+		}
 	}
 }
 

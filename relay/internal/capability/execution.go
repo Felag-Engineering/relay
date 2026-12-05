@@ -587,11 +587,11 @@ func (e *jobEngine) closeGateOn(gate *jobGate, pt pendingTask, o jobs.Outcome) b
 }
 
 // dispatchOneRecovered runs dispatchOne and turns a panic into this Task's failure, so a
-// worker panic cannot end the Relay. It writes nothing to the store, so invariant 4 holds: a
-// Task that panicked after MarkDispatched is left to InFlight() reconciliation; one that
-// panicked before stays Pending and unsent, and its Job stays Running until cancelled. The
+// worker panic cannot end the Relay. A Task still Pending is resolved by the gate's state
+// (resolvePanickedPending), never sent; one whose MarkDispatched committed is left Dispatched
+// for InFlight() reconciliation and never recorded unsent or cancelled (invariant 4). The
 // panic's type and stack go only to the server log (its message only for a runtime.Error),
-// never into the returned error.
+// never into the returned error or the stored row.
 func (e *jobEngine) dispatchOneRecovered(ctx context.Context, gate *jobGate, pt pendingTask) (res jobs.Result, err error) {
 	defer func() {
 		r := recover()
@@ -599,13 +599,63 @@ func (e *jobEngine) dispatchOneRecovered(ctx context.Context, gate *jobGate, pt 
 			return
 		}
 		attrs := panicLogAttrs(r, "job_id", pt.task.JobID, "task_id", pt.task.ID, "node_id", pt.task.NodeID)
-		e.logger().ErrorContext(ctx, "capability: dispatch worker panicked; Task reported as failed, store state left as-is", attrs...)
 		res = jobs.Result{Outcome: jobs.OutcomeFailure}
 		err = fmt.Errorf("capability: task %q on node %q: %w", pt.task.ID, pt.task.NodeID, errDispatchPanicked)
-		// The earliest point a panic is seen: nothing stands between it and the gate.
+		// The earliest point a panic is seen: the gate closes before anything is persisted,
+		// so a slow write cannot delay the halt.
 		e.closeGateOn(gate, pt, res.Outcome)
+		stored := e.resolvePanickedPending(ctx, gate, pt.task, &res)
+		e.logger().ErrorContext(ctx, "capability: dispatch worker panicked; Task reported as failed", append(attrs, "store", stored)...)
 	}()
 	return e.dispatchOne(ctx, gate, pt)
+}
+
+// resolvePanickedPending resolves a panicked worker's Task by the gate's state and returns
+// what it did, for the log. A cancelled Job resolves it Cancelled (EX-37), a Job halted by
+// another Task resolves it Cancelled with that halt (EX-26), and otherwise it is resolved
+// failure, never sent, and *res becomes that result. Every write is a Pending-only
+// transition, so a Task whose MarkDispatched committed is left Dispatched for InFlight() and
+// never reported unsent (invariant 4). task must be the Pending snapshot. It recovers its
+// own panic: it runs inside a recover, where a second panic would end the Relay.
+func (e *jobEngine) resolvePanickedPending(ctx context.Context, gate *jobGate, task jobs.Task, res *jobs.Result) (stored string) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.logger().ErrorContext(ctx, "capability: panic while recording a panicked Task as unsent; store state left as-is",
+				panicLogAttrs(r, "job_id", task.JobID, "task_id", task.ID, "node_id", task.NodeID)...)
+			stored = "left as-is"
+		}
+	}()
+	// WithoutCancel: a caller who hung up must not leave the Job Running; each path is one
+	// bounded write.
+	wctx := context.WithoutCancel(ctx)
+	var err error
+	switch h, halted := gate.haltedBy(); {
+	case gate.isCancelled():
+		_, err = e.resolveCancelled(wctx, task)
+		stored = "resolved cancelled"
+	case halted && h.TaskID != task.ID:
+		_, err = e.resolveHalted(wctx, task, h)
+		stored = "resolved cancelled by the Job's halt"
+	default:
+		_, err = e.advance(task, jobs.TaskEvent{Kind: jobs.TaskEventFailUnsent}, func(n jobs.Task) error {
+			return e.tasksRepo.MarkFailedUnsent(wctx, n.ID, n.ResolvedAt)
+		})
+		stored = "resolved failure, never sent"
+		if err == nil {
+			// Set only after the write succeeds, so a panic after it cannot leave *res unsent
+			// for a row that did not resolve.
+			*res = jobs.FailedUnsentResult()
+		}
+	}
+	if err == nil {
+		return stored
+	}
+	// ErrInvalidTaskState: the row already moved on (Dispatched or Resolved); leave it.
+	if !errors.Is(err, jobs.ErrInvalidTaskState) {
+		e.logger().ErrorContext(ctx, "capability: could not record a panicked Task as unsent; store state left as-is",
+			"job_id", task.JobID, "task_id", task.ID, "node_id", task.NodeID, "error", err)
+	}
+	return "left as-is"
 }
 
 // panicLogAttrs returns attrs plus the recovered panic's type and stack for the
