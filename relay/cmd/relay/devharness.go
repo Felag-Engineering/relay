@@ -335,6 +335,17 @@ type harnessResponse struct {
 	Error string             `json:"error,omitempty"`
 }
 
+// harnessFailed is the response for an op that failed with err: the error
+// text on the Error field, every other field empty.
+func harnessFailed(err error) harnessResponse {
+	return harnessResponse{Error: err.Error()}
+}
+
+// harnessErrorf is harnessFailed for an error the harness phrases itself.
+func harnessErrorf(format string, args ...any) harnessResponse {
+	return harnessResponse{Error: fmt.Sprintf(format, args...)}
+}
+
 // handleDevHarnessConn reads newline-delimited JSON requests off conn and
 // writes newline-delimited JSON responses, one per request, until the client
 // disconnects or a write fails.
@@ -349,7 +360,7 @@ func handleDevHarnessConn(conn net.Conn, st *harnessState) {
 		}
 		var req harnessRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			enc.Encode(harnessResponse{Error: fmt.Sprintf("invalid request: %v", err)}) //nolint:errcheck
+			enc.Encode(harnessErrorf("invalid request: %v", err)) //nolint:errcheck
 			continue
 		}
 		resp := dispatchHarnessRequest(context.Background(), st, req)
@@ -391,7 +402,7 @@ func dispatchHarnessRequest(ctx context.Context, st *harnessState, req harnessRe
 	case "list_inflight":
 		return harnessListInFlight(ctx, st)
 	default:
-		return harnessResponse{Error: fmt.Sprintf("unknown op %q", req.Op)}
+		return harnessErrorf("unknown op %q", req.Op)
 	}
 }
 
@@ -412,7 +423,7 @@ func harnessCreateToken(ctx context.Context, deps *appDeps, req harnessRequest) 
 	minted, err := deps.minter.Mint(ctx, req.Labels, ttl, enroll.UseLimit{Unlimited: true}, enroll.WithMinter(minter.AccountID, minter))
 	if err != nil {
 		slog.Warn("devharness: create_token failed", "err", err)
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 	return harnessResponse{Token: minted.Plaintext(), JoinString: minted.JoinString()}
 }
@@ -423,7 +434,7 @@ func harnessWaitNode(st *harnessState, req harnessRequest) harnessResponse {
 	timeout := time.Duration(positiveOr(req.TimeoutSeconds, defaultWaitNodeTimeoutSeconds)) * time.Second
 	nodeID, err := st.router.WaitForAny(timeout)
 	if err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 	return harnessResponse{NodeID: nodeID}
 }
@@ -434,7 +445,7 @@ func harnessWaitNode(st *harnessState, req harnessRequest) harnessResponse {
 // outcome, including a Policy denial, comes from the daemon (ADR-0011).
 func harnessDispatch(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	if req.NodeID == "" || req.TaskID == "" || req.Operation == "" {
-		return harnessResponse{Error: "dispatch: node_id, task_id, and operation are required"}
+		return harnessErrorf("dispatch: node_id, task_id, and operation are required")
 	}
 	timeoutSeconds := positiveOr(req.TimeoutSeconds, defaultDispatchTimeoutSeconds)
 
@@ -454,9 +465,9 @@ func harnessDispatch(ctx context.Context, st *harnessState, req harnessRequest) 
 	result, err := st.router.Dispatch(dctx, req.NodeID, task)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return harnessResponse{Error: fmt.Sprintf("dispatch: timeout waiting for TaskResult %q", req.TaskID)}
+			return harnessErrorf("dispatch: timeout waiting for TaskResult %q", req.TaskID)
 		}
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 
 	return harnessResponse{
@@ -473,11 +484,11 @@ func harnessDispatch(ctx context.Context, st *harnessState, req harnessRequest) 
 // this socket opens.
 func harnessGetNode(st *harnessState, req harnessRequest) harnessResponse {
 	if req.NodeID == "" {
-		return harnessResponse{Error: "get_node: node_id is required"}
+		return harnessErrorf("get_node: node_id is required")
 	}
 	node, ok := st.deps.registry.Get(req.NodeID)
 	if !ok {
-		return harnessResponse{Error: fmt.Sprintf("get_node: node %q not found", req.NodeID)}
+		return harnessErrorf("get_node: node %q not found", req.NodeID)
 	}
 	return harnessResponse{
 		NodeID:                 node.NodeID,
@@ -497,12 +508,12 @@ func harnessGetNode(st *harnessState, req harnessRequest) harnessResponse {
 func harnessRunJob(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	sel, act, err := harnessJobTarget("run_job", req)
 	if err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 
 	results, err := st.execution.Run(ctx, capability.Principal{Account: harnessAccount}, sel, act)
 	if err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 
 	jobID, nodeResults := harnessNodeResults(results)
@@ -528,12 +539,12 @@ func harnessNodeResults(results []capability.NodeResult) (jobID string, out []ha
 func harnessPreflightJob(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	sel, act, err := harnessJobTarget("preflight_job", req)
 	if err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 
 	pr, err := st.execution.Plan(ctx, capability.Principal{Account: harnessAccount}, sel, act)
 	if err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 
 	return harnessResponse{Verdicts: harnessVerdicts(pr.Verdicts)}
@@ -593,11 +604,11 @@ func harnessRunJobAction(req harnessRequest) (jobs.Action, error) {
 // allow-all harness, not the capability check.
 func harnessCancelJob(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	if req.JobID == "" {
-		return harnessResponse{Error: "cancel_job: job_id is required"}
+		return harnessErrorf("cancel_job: job_id is required")
 	}
 	p := capability.Principal{Account: harnessAccount, Kind: capability.PrincipalKindHuman}
 	if err := st.execution.CancelJob(ctx, p, req.JobID); err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 	return harnessResponse{}
 }
@@ -608,7 +619,7 @@ func harnessCancelJob(ctx context.Context, st *harnessState, req harnessRequest)
 func harnessGetFreeze(ctx context.Context, st *harnessState) harnessResponse {
 	frozen, err := st.deps.store.Freeze().Frozen(ctx)
 	if err != nil {
-		return harnessResponse{Error: err.Error()}
+		return harnessFailed(err)
 	}
 	return harnessResponse{Frozen: frozen}
 }
@@ -624,14 +635,14 @@ func harnessListConnected(st *harnessState) harnessResponse {
 // reconciliation (the daemon's dedup stderr signal lands here).
 func harnessQueryJob(ctx context.Context, st *harnessState, req harnessRequest) harnessResponse {
 	if req.JobID == "" {
-		return harnessResponse{Error: "query_job: job_id is required"}
+		return harnessErrorf("query_job: job_id is required")
 	}
 	if _, err := st.deps.jobs.GetJob(ctx, req.JobID); err != nil {
-		return harnessResponse{Error: fmt.Sprintf("query_job: get job %q: %v", req.JobID, err)}
+		return harnessErrorf("query_job: get job %q: %v", req.JobID, err)
 	}
 	tasks, err := st.deps.tasks.ByJob(ctx, req.JobID)
 	if err != nil {
-		return harnessResponse{Error: fmt.Sprintf("query_job: list tasks for job %q: %v", req.JobID, err)}
+		return harnessErrorf("query_job: list tasks for job %q: %v", req.JobID, err)
 	}
 	return harnessResponse{Tasks: harnessTaskInfos(tasks, false)}
 }
@@ -644,7 +655,7 @@ func harnessQueryJob(ctx context.Context, st *harnessState, req harnessRequest) 
 func harnessListInFlight(ctx context.Context, st *harnessState) harnessResponse {
 	tasks, err := st.deps.tasks.InFlight(ctx)
 	if err != nil {
-		return harnessResponse{Error: fmt.Sprintf("list_inflight: %v", err)}
+		return harnessErrorf("list_inflight: %v", err)
 	}
 	return harnessResponse{Tasks: harnessTaskInfos(tasks, true)}
 }
@@ -681,7 +692,7 @@ func harnessQueryAudit(ctx context.Context, st *harnessState, req harnessRequest
 		records, err = st.deps.audit.List(ctx)
 	}
 	if err != nil {
-		return harnessResponse{Error: fmt.Sprintf("query_audit: %v", err)}
+		return harnessErrorf("query_audit: %v", err)
 	}
 	return harnessResponse{Audit: harnessAuditInfos(records)}
 }
@@ -703,28 +714,11 @@ func harnessAuditInfos(records []audit.Record) []harnessAuditInfo {
 }
 
 // outcomeString renders a domain jobs.Outcome as the proto-style
-// "OUTCOME_..." string the harness client (and the raw-dispatch test) asserts on.
+// "OUTCOME_..." string the harness client (and the raw-dispatch test) asserts on:
+// jobs.OutcomeName upper-cased, so the harness can never name an Outcome the
+// domain renders differently or not at all.
 func outcomeString(o jobs.Outcome) string {
-	switch o {
-	case jobs.OutcomeSuccess:
-		return "OUTCOME_SUCCESS"
-	case jobs.OutcomeFailure:
-		return "OUTCOME_FAILURE"
-	case jobs.OutcomeTimeout:
-		return "OUTCOME_TIMEOUT"
-	case jobs.OutcomeDeniedByPolicy:
-		return "OUTCOME_DENIED_BY_POLICY"
-	case jobs.OutcomeCancelled:
-		return "OUTCOME_CANCELLED"
-	case jobs.OutcomeUnreachable:
-		return "OUTCOME_UNREACHABLE"
-	case jobs.OutcomeVersionRefused:
-		return "OUTCOME_VERSION_REFUSED"
-	case jobs.OutcomeUnsupported:
-		return "OUTCOME_UNSUPPORTED"
-	default:
-		return "OUTCOME_UNSPECIFIED"
-	}
+	return "OUTCOME_" + strings.ToUpper(jobs.OutcomeName(o))
 }
 
 // dispatchStateString renders a Task's DispatchState, mirroring

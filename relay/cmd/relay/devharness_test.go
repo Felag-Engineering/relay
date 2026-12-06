@@ -12,6 +12,7 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/audit"
 	"github.com/Felag-Engineering/relay/relay/internal/capability"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
+	relayv1 "github.com/Felag-Engineering/relay/relay/internal/relay/v1"
 )
 
 // The dev harness's request parsing and response rendering, pinned without a
@@ -230,6 +231,14 @@ func TestOutcomeAndDispatchStateStrings(t *testing.T) {
 	for o, want := range outcomes {
 		if got := outcomeString(o); got != want {
 			t.Errorf("outcomeString(%d) = %q, want %q", o, got, want)
+		}
+	}
+
+	// Every Outcome the harness can render is a name the wire enum defines, so a
+	// harness client comparing against relayv1 names never sees one it lacks.
+	for _, o := range append(jobs.ResolvedOutcomes(), jobs.OutcomeUnspecified) {
+		if _, ok := relayv1.Outcome_value[outcomeString(o)]; !ok {
+			t.Errorf("outcomeString(%d) = %q, not a relayv1.Outcome name", o, outcomeString(o))
 		}
 	}
 
