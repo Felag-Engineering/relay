@@ -268,8 +268,7 @@ func (s *Service) StepUpWindow() time.Duration { return s.stepUpWindow }
 // indistinguishable in message and timing; an early return for "no such account" is the bug this
 // shape prevents. Only the audit trail tells them apart (D19): the typed name is recorded when it
 // is an existing Account's. That lookup runs first, unconditionally, and the throttled branch is
-// padded to ThrottledFloor. Residual: the failed branch still has a GetPassword asymmetry for an
-// enabled human Account.
+// padded to ThrottledFloor. The failed branch reads the stored password whatever the lookup found.
 func (s *Service) Login(ctx context.Context, a Attempt) (SessionID, Session, error) {
 	start := s.now()
 	name := accounts.NormalizeName(a.Name)
@@ -551,31 +550,25 @@ func recordableName(acct accounts.Account, found bool) string {
 }
 
 // credential decides whether the looked-up Account may sign in and fetches its
-// stored password, collapsing every reason it may not into a single false. An
-// expired temporary password is one of them: it takes the same refusal as a
-// wrong password (ADR-0045 decision 3), judged by this package's clock.
+// stored password, collapsing every reason it may not into a single false. It
+// reads the stored password whatever the lookup found, so a refusal does the
+// same store work in every case.
 func (s *Service) credential(ctx context.Context, acct accounts.Account, found bool) (accounts.Account, accounts.StoredPassword, bool) {
-	if !found {
-		return accounts.Account{}, accounts.StoredPassword{}, false
-	}
-	if !acct.Enabled {
-		return accounts.Account{}, accounts.StoredPassword{}, false
-	}
-	// The Console establishes a per-human identity (ADR-0009: reusing a shared
-	// machine credential for humans yields no per-human identity, no RBAC and
-	// no per-human audit). A machine Account has no business holding a browser
-	// session even if someone sets a password on it.
-	if acct.Kind != accounts.KindHuman {
-		return accounts.Account{}, accounts.StoredPassword{}, false
-	}
+	// Unfound, acct.ID is "" and matches no row; whatever the read returns is
+	// discarded unless every check passes.
 	stored, err := s.passwords.GetPassword(ctx, acct.ID)
-	if err != nil {
-		// Includes ErrNoPassword and ErrPasswordHashMalformed. A damaged
-		// credential refuses the sign-in; it never falls through to "no
+	if !found ||
+		!acct.Enabled ||
+		// A machine Account never holds a browser session even with a
+		// password set: the Console establishes a per-human identity (ADR-0009).
+		acct.Kind != accounts.KindHuman ||
+		// Includes ErrNoPassword and ErrPasswordHashMalformed: a damaged
+		// credential refuses the sign-in and never falls through to "no
 		// password required".
-		return accounts.Account{}, accounts.StoredPassword{}, false
-	}
-	if stored.ExpiredAt(s.now()) {
+		err != nil ||
+		// An expired temporary password takes the wrong-password refusal
+		// (ADR-0045 decision 3), judged by this package's clock.
+		stored.ExpiredAt(s.now()) {
 		return accounts.Account{}, accounts.StoredPassword{}, false
 	}
 	return acct, stored, true

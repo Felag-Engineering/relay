@@ -62,6 +62,7 @@ type fixture struct {
 	sessions *consoleauth.Store
 	audit    *recorder
 	accounts accounts.Repository
+	st       *store.Store
 	mike     accounts.Account
 
 	// clk drives the session store, the throttle and (through the store) the
@@ -91,24 +92,50 @@ func (c *countingAccounts) count() int {
 	return c.byName
 }
 
+// countingPasswords counts GetPassword calls, so a test can pin how many
+// stored-password reads a sign-in makes. SetPassword is not overridden, so
+// seeding through it is not counted.
+type countingPasswords struct {
+	accounts.PasswordRepository
+	mu    sync.Mutex
+	reads int
+}
+
+func (c *countingPasswords) GetPassword(ctx context.Context, id string) (accounts.StoredPassword, error) {
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	return c.PasswordRepository.GetPassword(ctx, id)
+}
+
+func (c *countingPasswords) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
+}
+
 func newFixture(t *testing.T, opts ...consoleauth.ServiceOption) *fixture {
 	t.Helper()
-	return buildFixture(t, nil, opts...)
+	return buildFixture(t, nil, nil, opts...)
 }
 
-func newFixtureCounting(t *testing.T) (*fixture, *countingAccounts) {
+func newFixtureCounting(t *testing.T, opts ...consoleauth.ServiceOption) (*fixture, *countingAccounts, *countingPasswords) {
 	t.Helper()
-	var counter *countingAccounts
+	var byName *countingAccounts
+	var reads *countingPasswords
 	f := buildFixture(t, func(r accounts.Repository) accounts.Repository {
-		counter = &countingAccounts{Repository: r}
-		return counter
-	})
-	return f, counter
+		byName = &countingAccounts{Repository: r}
+		return byName
+	}, func(r accounts.PasswordRepository) accounts.PasswordRepository {
+		reads = &countingPasswords{PasswordRepository: r}
+		return reads
+	}, opts...)
+	return f, byName, reads
 }
 
-// buildFixture is newFixture's body; wrap, when set, decorates the Account
-// repository the Service reads.
-func buildFixture(t *testing.T, wrap func(accounts.Repository) accounts.Repository, opts ...consoleauth.ServiceOption) *fixture {
+// buildFixture is newFixture's body; wrap and wrapPasswords, when set,
+// decorate the repositories the Service reads.
+func buildFixture(t *testing.T, wrap func(accounts.Repository) accounts.Repository, wrapPasswords func(accounts.PasswordRepository) accounts.PasswordRepository, opts ...consoleauth.ServiceOption) *fixture {
 	t.Helper()
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "relay.db"))
@@ -140,8 +167,13 @@ func buildFixture(t *testing.T, wrap func(accounts.Repository) accounts.Reposito
 	if wrap != nil {
 		repo = wrap(repo)
 	}
+	pwds := accounts.PasswordRepository(st.Passwords())
+	if wrapPasswords != nil {
+		pwds = wrapPasswords(pwds)
+	}
 	return &fixture{
-		svc:      consoleauth.NewService(repo, st.Passwords(), sessions, throttle, rec, opts...),
+		svc:      consoleauth.NewService(repo, pwds, sessions, throttle, rec, opts...),
+		st:       st,
 		sessions: sessions,
 		audit:    rec,
 		accounts: st.Accounts(),
@@ -190,7 +222,7 @@ func TestLogin_LastSeenFailureIsLoggedNotFatal(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	f := buildFixture(t, func(r accounts.Repository) accounts.Repository {
 		return failingTouch{r}
-	}, consoleauth.WithLogger(logger))
+	}, nil, consoleauth.WithLogger(logger))
 
 	if _, _, err := f.svc.Login(context.Background(), attempt("mike", testPassword)); err != nil {
 		t.Fatalf("Login: %v, want success despite the last-seen failure", err)
@@ -380,10 +412,10 @@ func TestLogin_AThrottledSignInRecordsTheNameOnlyWhenItIsAnAccounts(t *testing.T
 // TestVerifyNothing_DoesTheSameWorkAsARealVerification), and the KDF burn
 // (VerifyNothing) remains what equalises the failed path's credential work.
 //
-// This does NOT claim the whole failed path is work-identical: the
-// GetPassword read happens only for an enabled human Account, which is
-// outside this test's scope. The throttled branch's timing is padded to a
-// floor instead; see TestLogin_AThrottledRefusalWaitsOutTheSameFloorWhateverTheName.
+// The stored-password read is pinned by
+// TestLogin_EveryFailedSignInReadsTheStoredPasswordOnce; the throttled
+// branch's timing is padded to a floor, see
+// TestLogin_AThrottledRefusalWaitsOutTheSameFloorWhateverTheName.
 func TestLogin_TheExistenceLookupIsUnconditional(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -425,7 +457,7 @@ func TestLogin_TheExistenceLookupIsUnconditional(t *testing.T) {
 
 	for name, run := range tests {
 		t.Run(name, func(t *testing.T) {
-			f, counter := newFixtureCounting(t)
+			f, counter, _ := newFixtureCounting(t)
 			before := counter.count()
 			err := run(f)
 			var throttled *consoleauth.ThrottledError
@@ -445,6 +477,129 @@ func TestLogin_TheExistenceLookupIsUnconditional(t *testing.T) {
 			}
 			if got, want := counter.count()-before, 1+priorAttempts[name]; got != want {
 				t.Errorf("GetByName ran %d times, want exactly one per attempt (%d)", got, want)
+			}
+		})
+	}
+}
+
+// #1429: a failed sign-in must do the same store work whatever the cause, so
+// an unknown, disabled or machine Account is not faster than an enabled human
+// one. Pinned as call counts, not wall-clock time (see the test above).
+func TestLogin_EveryFailedSignInReadsTheStoredPasswordOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	type tc struct {
+		setup func(t *testing.T, f *fixture) consoleauth.Attempt
+		// retry makes the measured Login a second, throttled attempt.
+		retry         bool
+		wantOK        bool
+		wantThrottled bool
+		wantPwdReads  int
+	}
+	cases := map[string]tc{
+		"an unknown username": {setup: func(_ *testing.T, _ *fixture) consoleauth.Attempt {
+			return attempt("no-such-person", testPassword)
+		}, wantPwdReads: 1},
+		"a wrong password": {setup: func(_ *testing.T, _ *fixture) consoleauth.Attempt {
+			return attempt("mike", "not the password")
+		}, wantPwdReads: 1},
+		"a disabled Account": {setup: func(t *testing.T, f *fixture) consoleauth.Attempt {
+			if _, err := f.accounts.Create(ctx, accounts.Account{
+				Name: "other-admin", Kind: accounts.KindHuman, Role: accounts.RoleAdmin, Enabled: true,
+			}); err != nil {
+				t.Fatalf("create other admin: %v", err)
+			}
+			if err := f.accounts.SetEnabled(ctx, f.mike.ID, false); err != nil {
+				t.Fatalf("disable account: %v", err)
+			}
+			return attempt("mike", testPassword)
+		}, wantPwdReads: 1},
+		"an Account with no local password": {setup: func(t *testing.T, f *fixture) consoleauth.Attempt {
+			if _, err := f.accounts.Create(ctx, accounts.Account{
+				Name: "passwordless", Kind: accounts.KindHuman, Role: accounts.RoleViewer, Enabled: true,
+			}); err != nil {
+				t.Fatalf("create account: %v", err)
+			}
+			return attempt("passwordless", testPassword)
+		}, wantPwdReads: 1},
+		"a machine Account holding a password": {setup: func(t *testing.T, f *fixture) consoleauth.Attempt {
+			bot, err := f.accounts.Create(ctx, accounts.Account{
+				Name: "gleipnir", Kind: accounts.KindMachine, Role: accounts.RoleOperator, Enabled: true,
+			})
+			if err != nil {
+				t.Fatalf("create account: %v", err)
+			}
+			h, err := accounts.HashPassword(accounts.NewPassword(testPassword))
+			if err != nil {
+				t.Fatalf("hash password: %v", err)
+			}
+			if err := f.st.Passwords().SetPassword(ctx, bot.ID, h); err != nil {
+				t.Fatalf("set password: %v", err)
+			}
+			return attempt("gleipnir", testPassword)
+		}, wantPwdReads: 1},
+		"an expired temporary password": {setup: func(t *testing.T, f *fixture) consoleauth.Attempt {
+			temp, err := f.accounts.Create(ctx, accounts.Account{
+				Name: "temp-user", Kind: accounts.KindHuman, Role: accounts.RoleViewer, Enabled: true,
+			})
+			if err != nil {
+				t.Fatalf("create account: %v", err)
+			}
+			h, err := accounts.HashPassword(accounts.NewPassword(testPassword))
+			if err != nil {
+				t.Fatalf("hash password: %v", err)
+			}
+			app := f.st.Audit().(audit.PasswordAppender)
+			if err := app.AppendWithTemporaryPassword(ctx, temp.ID, h, f.clk.now().Add(-time.Second), audit.Record{
+				ID: "seed-expired", Timestamp: f.clk.now(), Kind: audit.KindPasswordTemporarySet,
+				Principal: "x", Reason: "account_id=" + temp.ID,
+			}); err != nil {
+				t.Fatalf("issue an expired temporary password: %v", err)
+			}
+			return attempt("temp-user", testPassword)
+		}, wantPwdReads: 1},
+		"a successful sign-in": {setup: func(_ *testing.T, _ *fixture) consoleauth.Attempt {
+			return attempt("mike", testPassword)
+		}, wantOK: true, wantPwdReads: 1},
+		"a throttled sign-in for an Account": {setup: func(_ *testing.T, _ *fixture) consoleauth.Attempt {
+			return attempt("mike", "not the password")
+		}, retry: true, wantThrottled: true, wantPwdReads: 0},
+		"a throttled sign-in for an unknown name": {setup: func(_ *testing.T, _ *fixture) consoleauth.Attempt {
+			return attempt("no-such-person", "not the password")
+		}, retry: true, wantThrottled: true, wantPwdReads: 0},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, byName, reads := newFixtureCounting(t, consoleauth.WithThrottledSleep(func(context.Context, time.Duration) error { return nil }))
+			a := c.setup(t, f)
+			if c.retry {
+				_, _, _ = f.svc.Login(ctx, a)
+			}
+			nameBefore, readsBefore := byName.count(), reads.count()
+
+			_, _, err := f.svc.Login(ctx, a)
+			var throttled *consoleauth.ThrottledError
+			switch {
+			case c.wantOK:
+				if err != nil {
+					t.Fatalf("Login = %v, want success", err)
+				}
+			case c.wantThrottled:
+				if !errors.As(err, &throttled) {
+					t.Fatalf("Login = %v, want a ThrottledError", err)
+				}
+			default:
+				if !errors.Is(err, consoleauth.ErrBadCredentials) {
+					t.Fatalf("Login = %v, want ErrBadCredentials", err)
+				}
+			}
+			if got := byName.count() - nameBefore; got != 1 {
+				t.Errorf("GetByName ran %d times, want 1", got)
+			}
+			if got := reads.count() - readsBefore; got != c.wantPwdReads {
+				t.Errorf("GetPassword ran %d times, want %d", got, c.wantPwdReads)
 			}
 		})
 	}
