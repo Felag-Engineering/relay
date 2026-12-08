@@ -42,12 +42,23 @@ version="1.2.3-0.dev+gdeadbeef"
 pass=0 fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
 bad() { echo "FAIL $1"; fail=$((fail + 1)); }
-expect_ok() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
+# A failed check prints the command's output, so a failure in CI explains itself.
+expect_ok() {
+  local name="$1"; shift
+  if "$@" >"$work/check.log" 2>&1; then ok "$name"; else bad "$name"; sed 's/^/     | /' "$work/check.log"; fi
+}
 expect_refused() {
   local name="$1" want="$2"; shift 2
   local rc=0
-  "$@" >/dev/null 2>&1 || rc=$?
-  if [ "$rc" -eq "$want" ]; then ok "$name"; else bad "$name (exit $rc, want $want)"; fi
+  "$@" >"$work/check.log" 2>&1 || rc=$?
+  if [ "$rc" -eq "$want" ]; then ok "$name"; else bad "$name (exit $rc, want $want)"; sed 's/^/     | /' "$work/check.log"; fi
+}
+# flip_byte FILE: changes byte 100 of FILE. Writing a fixed value would leave a random file
+# unchanged whenever that byte already held it.
+flip_byte() {
+  local b
+  b="$(od -An -tu1 -j100 -N1 "$1" | tr -d ' ')"
+  printf "\\$(printf '%03o' $((b ^ 1)))" | dd of="$1" bs=1 seek=100 conv=notrunc status=none
 }
 
 # A stand-in for the guarded release binary: arbitrary bytes, which the package must carry as is.
@@ -82,7 +93,7 @@ relay_rpm="$(echo "$work"/out1/relay-[0-9]*.x86_64.rpm)"
 expect_ok "deb payload equals the input binary" bash "$guard" same "$deb" /usr/bin/relay-daemon "$work/one/relay-daemon"
 expect_ok "rpm payload equals the input binary" bash "$guard" same "$rpmf" /usr/bin/relay-daemon "$work/one/relay-daemon"
 cp "$work/one/relay-daemon" "$work/tampered"
-printf '\001' | dd of="$work/tampered" bs=1 seek=100 conv=notrunc status=none
+flip_byte "$work/tampered"
 expect_refused "deb payload against a one-byte-different binary is refused" 1 bash "$guard" same "$deb" /usr/bin/relay-daemon "$work/tampered"
 expect_refused "rpm payload against a one-byte-different binary is refused" 1 bash "$guard" same "$rpmf" /usr/bin/relay-daemon "$work/tampered"
 expect_refused "a member the package lacks is refused" 1 bash "$guard" same "$deb" /usr/bin/not-there "$work/one/relay-daemon"
@@ -92,7 +103,7 @@ expect_refused "an rpm member the package lacks is refused" 1 bash "$guard" same
 expect_ok "relay deb payload equals the input binary" bash "$guard" same "$relay_deb" /usr/bin/relay "$work/one/relay"
 expect_ok "relay rpm payload equals the input binary" bash "$guard" same "$relay_rpm" /usr/bin/relay "$work/one/relay"
 cp "$work/one/relay" "$work/tampered-relay"
-printf '\001' | dd of="$work/tampered-relay" bs=1 seek=100 conv=notrunc status=none
+flip_byte "$work/tampered-relay"
 expect_refused "relay deb payload against a one-byte-different binary is refused" 1 bash "$guard" same "$relay_deb" /usr/bin/relay "$work/tampered-relay"
 expect_refused "relay rpm payload against a one-byte-different binary is refused" 1 bash "$guard" same "$relay_rpm" /usr/bin/relay "$work/tampered-relay"
 for p in "$relay_deb" "$relay_rpm"; do
