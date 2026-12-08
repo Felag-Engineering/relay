@@ -32,8 +32,9 @@ func TestTaskRepository_GuardAgreesWithTransition(t *testing.T) {
 		jobs.TaskEventCancelBeforeSend: func(id string) error { return repo.MarkCancelledBeforeSend(ctx, id, at) },
 		jobs.TaskEventHalt:             func(id string) error { return repo.MarkHalted(ctx, id, "r", at) },
 		jobs.TaskEventHaltBeforeSend:   func(id string) error { return repo.MarkHaltedBeforeSend(ctx, id, "r", at) },
+		jobs.TaskEventFailUnsent:       func(id string) error { return repo.MarkFailedUnsent(ctx, id, at) },
 	}
-	if len(apply) != 9 {
+	if len(apply) != 10 {
 		t.Fatalf("expected one repository method per event kind, have %d", len(apply))
 	}
 

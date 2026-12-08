@@ -56,24 +56,12 @@ func TestEventSeam_RealDaemonConnectDisconnect(t *testing.T) {
 	sub := deps.events.Subscribe([]events.Kind{events.KindRegistry}, "")
 	defer sub.Close()
 
-	mtlsConn := dialTLS(t, lis, &tls.Config{Certificates: []tls.Certificate{node.Cert}, RootCAs: node.Pool})
-	stream, err := relayv1.NewTunnelClient(mtlsConn).Open(ctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err := stream.Send(&relayv1.DaemonMessage{
-		Body: &relayv1.DaemonMessage_Hello{
-			Hello: &relayv1.Hello{Facts: &relayv1.Facts{Hostname: "host-event-seam", Os: "linux"}},
-		},
-	}); err != nil {
-		t.Fatalf("send Hello: %v", err)
-	}
 	// Ping is the sync point: SetConnected(true) runs before the Upsert that
 	// precedes it (tunnel.go), so by the time Ping arrives the connect event
 	// has already been published.
-	if msg, err := stream.Recv(); err != nil || msg.GetPing() == nil {
-		t.Fatalf("recv Ping: msg=%+v err=%v", msg, err)
-	}
+	mtlsConn := dialTLS(t, lis, &tls.Config{Certificates: []tls.Certificate{node.Cert}, RootCAs: node.Pool})
+	helloThenPing(t, openStream(ctx, t, mtlsConn),
+		&relayv1.Hello{Facts: &relayv1.Facts{Hostname: "host-event-seam", Os: "linux"}})
 
 	connected := recvRegistryEvent(t, sub)
 	if connected.Transition != events.TransitionConnected || connected.NodeID != nodeID {

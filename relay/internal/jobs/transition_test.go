@@ -12,7 +12,7 @@ import (
 var legalTransitions = map[DispatchState][]TaskEventKind{
 	DispatchStatePending: {
 		TaskEventDispatch, TaskEventUnreachable, TaskEventVersionRefused,
-		TaskEventUnsupported, TaskEventCancel, TaskEventHalt,
+		TaskEventUnsupported, TaskEventCancel, TaskEventHalt, TaskEventFailUnsent,
 	},
 	DispatchStateDispatched: {TaskEventResolve, TaskEventCancelBeforeSend, TaskEventHaltBeforeSend},
 }
@@ -38,6 +38,7 @@ func TestTaskTransition_Table(t *testing.T) {
 	known := []TaskEventKind{
 		TaskEventDispatch, TaskEventResolve, TaskEventUnreachable, TaskEventVersionRefused,
 		TaskEventUnsupported, TaskEventCancel, TaskEventCancelBeforeSend, TaskEventHalt, TaskEventHaltBeforeSend,
+		TaskEventFailUnsent,
 	}
 	unknown := []TaskEventKind{0, 99}
 
@@ -103,9 +104,11 @@ func TestTaskTransition_Table(t *testing.T) {
 			want{state: DispatchStateResolved, outcome: OutcomeCancelled, stderr: "halted: stops sending", dispatchedAt: dispatchedAt, resolvedAt: now}},
 		{DispatchStateDispatched, TaskEvent{Kind: TaskEventHaltBeforeSend, Reason: "halted: stops sending"},
 			want{state: DispatchStateResolved, outcome: OutcomeCancelled, stderr: "halted: stops sending", resolvedAt: now}},
+		{DispatchStatePending, TaskEvent{Kind: TaskEventFailUnsent},
+			want{state: DispatchStateResolved, outcome: OutcomeFailure, exit: -1, stderr: FailedUnsentMessage, dispatchedAt: dispatchedAt, resolvedAt: now}},
 	}
-	if len(legal) != 9 {
-		t.Fatalf("the table has 9 legal transitions, the test lists %d", len(legal))
+	if len(legal) != 10 {
+		t.Fatalf("the table has 10 legal transitions, the test lists %d", len(legal))
 	}
 	for _, c := range legal {
 		in := Task{ID: "t1", State: c.from, DispatchedAt: dispatchedAt}

@@ -42,26 +42,10 @@ func connAuditRenew(ctx context.Context, t *testing.T, f *relayFixture, cert tls
 // the Ping. The returned func ends the stream.
 func connAuditConnect(ctx context.Context, t *testing.T, f *relayFixture, cert tls.Certificate, pool *x509.CertPool, hello *relayv1.Hello) func() {
 	t.Helper()
-	conn := dialTLS(t, f.Bufconn, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: pool})
 	sctx, cancel := context.WithCancel(ctx)
-	stream, err := relayv1.NewTunnelClient(conn).Open(sctx)
-	if err != nil {
-		cancel()
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: hello}}); err != nil {
-		cancel()
-		t.Fatalf("send Hello: %v", err)
-	}
-	msg, err := stream.Recv()
-	if err != nil {
-		cancel()
-		t.Fatalf("recv Ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		cancel()
-		t.Fatalf("expected Ping after Hello, got %T", msg.Body)
-	}
+	// A failed handshake fails t inside openNodeTunnel; the cleanup still ends the stream.
+	t.Cleanup(cancel)
+	openNodeTunnel(sctx, t, f.Bufconn, cert, pool, hello)
 	return cancel
 }
 
@@ -71,23 +55,9 @@ func connAuditConnect(ctx context.Context, t *testing.T, f *relayFixture, cert t
 // included, has happened when it returns.
 func connAuditSession(ctx context.Context, t *testing.T, f *relayFixture, cert tls.Certificate, pool *x509.CertPool, hello *relayv1.Hello, msgs ...*relayv1.DaemonMessage) {
 	t.Helper()
-	conn := dialTLS(t, f.Bufconn, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: pool})
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := relayv1.NewTunnelClient(conn).Open(sctx)
-	if err != nil {
-		t.Fatalf("Tunnel Open: %v", err)
-	}
-	if err := stream.Send(&relayv1.DaemonMessage{Body: &relayv1.DaemonMessage_Hello{Hello: hello}}); err != nil {
-		t.Fatalf("send Hello: %v", err)
-	}
-	msg, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv Ping: %v", err)
-	}
-	if msg.GetPing() == nil {
-		t.Fatalf("expected Ping after Hello, got %T", msg.Body)
-	}
+	stream := openNodeTunnel(sctx, t, f.Bufconn, cert, pool, hello)
 	for _, m := range msgs {
 		if err := stream.Send(m); err != nil {
 			t.Fatalf("send: %v", err)
