@@ -55,12 +55,12 @@ func LocalImportAlias(file *ast.File, importPath string) (alias string, ok bool)
 
 // SeamHandsBackUnauditedRead is the no_dispatch guards' G2: an interface
 // method declared in a non-test file whose results name registry.Node,
-// policyview.Snapshot or nodevocab.Snapshot (bare, pointer, slice, map or
-// channel) and whose parameters hold no context.Context is a violation: a
-// read no lane could have recorded (invariant 10, ADR-0025). It does not catch
-// a local alias, a type parameter or an embedding; the real bar is
-// TestSurfaceDeps_NoSurfaceIsHandedTheRegistryOrACache. fileName is used only
-// in the one message returned per offending method.
+// policyview.Snapshot or nodevocab.Snapshot, directly or through a composite,
+// struct, func result, instantiation, or a type or type parameter declared in
+// the same file, and whose parameters hold no context.Context: a read no lane
+// could have recorded (invariant 10, ADR-0025). Its accepted blind spots are
+// cases in its test; the real bar is
+// TestSurfaceDeps_NoSurfaceIsHandedTheRegistryOrACache.
 func SeamHandsBackUnauditedRead(fileName string, iface *ast.InterfaceType, file *ast.File) []string {
 	if iface.Methods == nil {
 		return nil
@@ -70,17 +70,54 @@ func SeamHandsBackUnauditedRead(fileName string, iface *ast.InterfaceType, file 
 	nvAlias, nvImported := LocalImportAlias(file, nodevocabImportPath)
 	ctxAlias, ctxImported := LocalImportAlias(file, contextImportPath)
 
+	// local holds the names in this file that stand for a banned type.
+	local := map[string]bool{}
+
 	var namesBannedType func(expr ast.Expr) bool
 	namesBannedType = func(expr ast.Expr) bool {
 		switch t := expr.(type) {
+		case *ast.Ident:
+			return local[t.Name]
+		case *ast.ParenExpr:
+			return namesBannedType(t.X)
 		case *ast.StarExpr:
 			return namesBannedType(t.X)
+		case *ast.Ellipsis:
+			return namesBannedType(t.Elt)
 		case *ast.ArrayType:
 			return namesBannedType(t.Elt)
 		case *ast.MapType:
 			return namesBannedType(t.Key) || namesBannedType(t.Value)
 		case *ast.ChanType:
 			return namesBannedType(t.Value)
+		case *ast.StructType:
+			return fieldsNameBanned(t.Fields, namesBannedType)
+		case *ast.FuncType:
+			return t.Results != nil && fieldsNameBanned(t.Results, namesBannedType)
+		case *ast.IndexExpr:
+			return namesBannedType(t.X) || namesBannedType(t.Index)
+		case *ast.IndexListExpr:
+			if namesBannedType(t.X) {
+				return true
+			}
+			for _, i := range t.Indices {
+				if namesBannedType(i) {
+					return true
+				}
+			}
+		case *ast.BinaryExpr:
+			return namesBannedType(t.X) || namesBannedType(t.Y)
+		case *ast.InterfaceType:
+			// Only embedded elements: a named method of a nested interface is
+			// visited on its own by every caller's ast.Inspect.
+			if t.Methods == nil {
+				return false
+			}
+			for _, m := range t.Methods.List {
+				if len(m.Names) == 0 && namesBannedType(m.Type) {
+					return true
+				}
+			}
 		case *ast.SelectorExpr:
 			pkg, ok := t.X.(*ast.Ident)
 			if !ok {
@@ -96,6 +133,39 @@ func SeamHandsBackUnauditedRead(fileName string, iface *ast.InterfaceType, file 
 			}
 		}
 		return false
+	}
+
+	// Every type declared in the file, scope ignored (conservative), resolved to
+	// a fixpoint so a chain of aliases and wrappers reaches the banned type.
+	var specs []*ast.TypeSpec
+	ast.Inspect(file, func(n ast.Node) bool {
+		if ts, ok := n.(*ast.TypeSpec); ok {
+			specs = append(specs, ts)
+		}
+		return true
+	})
+	for changed := true; changed; {
+		changed = false
+		for _, ts := range specs {
+			if !local[ts.Name.Name] && namesBannedType(ts.Type) {
+				local[ts.Name.Name] = true
+				changed = true
+			}
+		}
+	}
+	// Type parameters are scoped to the declaration that owns iface alone.
+	for _, ts := range specs {
+		if ts.Type != iface || ts.TypeParams == nil {
+			continue
+		}
+		for _, f := range ts.TypeParams.List {
+			if !namesBannedType(f.Type) {
+				continue
+			}
+			for _, n := range f.Names {
+				local[n.Name] = true
+			}
+		}
 	}
 
 	hasContextParam := func(ft *ast.FuncType) bool {
@@ -139,4 +209,17 @@ func SeamHandsBackUnauditedRead(fileName string, iface *ast.InterfaceType, file 
 			fileName, methodName))
 	}
 	return violations
+}
+
+// fieldsNameBanned reports whether any field's type satisfies namesBanned.
+func fieldsNameBanned(fl *ast.FieldList, namesBanned func(ast.Expr) bool) bool {
+	if fl == nil {
+		return false
+	}
+	for _, f := range fl.List {
+		if namesBanned(f.Type) {
+			return true
+		}
+	}
+	return false
 }
