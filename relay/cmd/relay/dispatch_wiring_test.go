@@ -19,7 +19,6 @@ import (
 	"github.com/Felag-Engineering/relay/relay/internal/dispatch"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 	"github.com/Felag-Engineering/relay/relay/internal/metrics"
-	"github.com/Felag-Engineering/relay/relay/internal/registry"
 	relayv1 "github.com/Felag-Engineering/relay/relay/internal/relay/v1"
 	"github.com/Felag-Engineering/relay/relay/internal/store"
 )
@@ -67,13 +66,9 @@ func TestRouterSink_ForwardsToRouter(t *testing.T) {
 
 	want := &relayv1.TaskResult{TaskId: "task-1", Outcome: relayv1.Outcome_OUTCOME_SUCCESS}
 
-	resultCh := make(chan jobs.Result, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		res, err := router.Dispatch(context.Background(), "node-1", jobs.Task{ID: "task-1", NodeID: "node-1"})
-		resultCh <- res
-		errCh <- err
-	}()
+	done := goAsync(func() (jobs.Result, error) {
+		return router.Dispatch(context.Background(), "node-1", jobs.Task{ID: "task-1", NodeID: "node-1"})
+	})
 
 	// Wait for the send to land before delivering the result, so the
 	// dispatched Task's waiter is guaranteed to be registered.
@@ -85,15 +80,11 @@ func TestRouterSink_ForwardsToRouter(t *testing.T) {
 
 	sink.deliver("node-1", want)
 
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("router.Dispatch: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for Dispatch to return after sink.deliver")
+	out := awaitAsync(t, done, time.Second, "router.Dispatch after sink.deliver")
+	if out.err != nil {
+		t.Fatalf("router.Dispatch: %v", out.err)
 	}
-	res := <-resultCh
+	res := out.val
 	if res.Outcome != jobs.OutcomeSuccess {
 		t.Errorf("Dispatch result outcome = %v, want jobs.OutcomeSuccess", res.Outcome)
 	}
@@ -127,13 +118,9 @@ func TestRouterSink_ForgedRelayOnlyOutcomeRefused(t *testing.T) {
 	unregister := sink.register("node-1", send)
 	defer unregister()
 
-	resultCh := make(chan jobs.Result, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		res, err := router.Dispatch(context.Background(), "node-1", jobs.Task{ID: "task-1", NodeID: "node-1"})
-		resultCh <- res
-		errCh <- err
-	}()
+	done := goAsync(func() (jobs.Result, error) {
+		return router.Dispatch(context.Background(), "node-1", jobs.Task{ID: "task-1", NodeID: "node-1"})
+	})
 
 	select {
 	case <-sentCh:
@@ -149,10 +136,11 @@ func TestRouterSink_ForgedRelayOnlyOutcomeRefused(t *testing.T) {
 		Stdout:  []byte("i actually ran"),
 	})
 
-	if err := <-errCh; err != nil {
-		t.Fatalf("router.Dispatch: %v", err)
+	out := awaitAsync(t, done, time.Second, "router.Dispatch after sink.deliver")
+	if out.err != nil {
+		t.Fatalf("router.Dispatch: %v", out.err)
 	}
-	res := <-resultCh
+	res := out.val
 	if res.Outcome != jobs.OutcomeFailure {
 		t.Errorf("Dispatch result Outcome = %v, want jobs.OutcomeFailure", res.Outcome)
 	}
@@ -400,6 +388,11 @@ type holdingConduit struct {
 	release chan struct{}
 }
 
+// newHoldingConduit wraps router, holding the second Task to enter Dispatch.
+func newHoldingConduit(router *dispatch.Router) *holdingConduit {
+	return &holdingConduit{Router: router, held: make(chan string, 1), release: make(chan struct{})}
+}
+
 func (h *holdingConduit) Dispatch(ctx context.Context, nodeID string, task jobs.Task) (jobs.Result, error) {
 	h.mu.Lock()
 	h.entered = append(h.entered, task.ID)
@@ -427,10 +420,7 @@ func TestDispatchWiring_ACancelDuringFanOutWithholdsUnsentTasksThroughTheRealRou
 	requested := map[string]string{} // task ID -> node ID, TaskRequests that reached a Tunnel
 	cancelRequested := map[string]bool{}
 	for _, id := range []string{"node-1", "node-2", "node-3"} {
-		if _, err := st.Registry().Upsert(linuxNode(id)); err != nil {
-			t.Fatalf("Upsert(%s): %v", id, err)
-		}
-		router.Register(id, func(msg *relayv1.RelayMessage) error {
+		upsertAndRegister(t, st, router, id, func(msg *relayv1.RelayMessage) error {
 			switch {
 			case msg.GetTask() != nil:
 				mu.Lock()
@@ -452,32 +442,14 @@ func TestDispatchWiring_ACancelDuringFanOutWithholdsUnsentTasksThroughTheRealRou
 	}
 	reads.awaitReads(t, 3)
 
-	hold := &holdingConduit{Router: router, held: make(chan string, 1), release: make(chan struct{})}
-	q := auditquery.New(st.AuditQueries(), st.JobQueries())
-	capSvc := newCapService(t, capSeams{
-		reg:         st.Registry(),
-		authz:       allowAllTestAuthorizer{},
-		settings:    blastCaps(10, 10),
-		audit:       auditsink.New(st.Audit()),
-		freeze:      st.Freeze(),
-		auditQ:      q,
-		jobQ:        q,
-		jobsRepo:    st.Jobs(),
-		tasksRepo:   tasks,
-		conduit:     hold,
-		concurrency: 2,
-	})
+	hold := newHoldingConduit(router)
+	capSvc := newStoreExecution(t, st, hold, 2)
 
-	type runOut struct {
-		results []capability.NodeResult
-		err     error
-	}
-	done := make(chan runOut, 1)
-	go func() {
-		res, err := capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, fleetSelector(t),
+	sel := fleetSelector(t)
+	done := goAsync(func() ([]capability.NodeResult, error) {
+		return capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, sel,
 			jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts"})
-		done <- runOut{res, err}
-	}()
+	})
 
 	var heldID string
 	select {
@@ -507,19 +479,14 @@ func TestDispatchWiring_ACancelDuringFanOutWithholdsUnsentTasksThroughTheRealRou
 	}
 	close(hold.release)
 
-	var out runOut
-	select {
-	case out = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return")
-	}
+	out := awaitAsync(t, done, 5*time.Second, "Run")
 	if out.err != nil {
 		t.Fatalf("Run: %v", out.err)
 	}
-	if len(out.results) != 3 {
-		t.Fatalf("results = %d, want 3", len(out.results))
+	if len(out.val) != 3 {
+		t.Fatalf("results = %d, want 3", len(out.val))
 	}
-	for _, r := range out.results {
+	for _, r := range out.val {
 		if r.Outcome != jobs.OutcomeCancelled {
 			t.Errorf("result for %s = %v, want cancelled", r.NodeID, r.Outcome)
 		}
@@ -616,48 +583,25 @@ func TestViolationRecorder_RecordProtocolViolation(t *testing.T) {
 	})
 }
 
-// capSeams is the set of collaborators a test hands to newCapService. A zero
-// concurrency takes capability.DefaultDispatchConcurrency. audit, authz,
-// freeze, both query seams, cap and the execution seams are required, as
-// capability.NewExecution requires them.
-type capSeams struct {
-	reg   registry.Repository
-	authz capability.Authorizer
-	// settings carries the blast caps; nil means the defaults.
-	settings    *capability.StaticOperatorSettings
-	audit       capability.AuditSink
-	freeze      capability.FreezeStore
-	auditQ      capability.AuditQuery
-	jobQ        capability.JobQuery
-	jobsRepo    jobs.JobRepository
-	tasksRepo   jobs.TaskRepository
-	conduit     capability.Conduit
-	concurrency int
-}
-
-// newCapService builds the capability layer for a test: a thin wrapper over
-// the capability constructors, so the layer's shape changes in one place.
-func newCapService(t *testing.T, s capSeams) *capability.Execution {
+// newStoreExecution builds the capability layer over st as the composition
+// root wires it: one settings source for the read lane, the BlastCap and the
+// Execution, blast caps of 10, and an allow-all authorizer. A test varies only
+// the conduit Tasks leave through and the dispatch bound; a zero concurrency
+// takes capability.DefaultDispatchConcurrency.
+func newStoreExecution(t *testing.T, st *store.Store, conduit capability.Conduit, concurrency int) *capability.Execution {
 	t.Helper()
-	if s.audit == nil || s.authz == nil || s.freeze == nil || s.auditQ == nil || s.jobQ == nil {
-		t.Fatalf("newCapService: audit, authz, freeze, auditQ and jobQ are required")
+	if concurrency == 0 {
+		concurrency = capability.DefaultDispatchConcurrency
 	}
-	rec := capability.NewRecorder(s.audit, nil, nil)
-	ctl := capability.NewControl(rec, s.authz, s.freeze)
-	if s.jobsRepo == nil || s.tasksRepo == nil || s.conduit == nil {
-		t.Fatalf("newCapService: jobsRepo, tasksRepo and conduit are required")
-	}
-	// One source for the read lane, the BlastCap and the Execution, as the
-	// composition root wires them.
-	settings := &capability.StaticOperatorSettings{}
-	if s.settings != nil {
-		settings.S = s.settings.S
-	}
-	settings.S.DispatchConcurrency = s.concurrency
-	if settings.S.DispatchConcurrency == 0 {
-		settings.S.DispatchConcurrency = capability.DefaultDispatchConcurrency
-	}
-	read := capability.NewReadLane(rec, s.reg, s.auditQ, s.jobQ, nil, nil, settings, nil)
+	settings := &capability.StaticOperatorSettings{S: capability.OperatorSettings{
+		ReadBlastCap:        10,
+		MutateBlastCap:      10,
+		DispatchConcurrency: concurrency,
+	}}
+	rec := capability.NewRecorder(auditsink.New(st.Audit()), nil, nil)
+	ctl := capability.NewControl(rec, allowAllTestAuthorizer{}, st.Freeze())
+	q := auditquery.New(st.AuditQueries(), st.JobQueries())
+	read := capability.NewReadLane(rec, st.Registry(), q, q, nil, nil, settings, nil)
 	// A gate with no rules: nothing parks, so the store and authorizer below it
 	// are unreachable on every path these tests drive.
 	gate, err := approval.NewGate(nil)
@@ -665,7 +609,7 @@ func newCapService(t *testing.T, s capSeams) *capability.Execution {
 		t.Fatalf("approval.NewGate: %v", err)
 	}
 	appr := capability.NewApprovals(rec, gate, unreachableApprovalStore{}, denyApprovalDecisions{}, nil, nil)
-	return capability.NewExecution(ctl, read, appr, capability.NewBlastCap(settings), nil, s.jobsRepo, s.tasksRepo, s.conduit, settings, nil, nil)
+	return capability.NewExecution(ctl, read, appr, capability.NewBlastCap(settings), nil, st.Jobs(), st.Tasks(), conduit, settings, nil, nil)
 }
 
 // unreachableApprovalStore is the approval store behind an empty gate: nothing
@@ -680,10 +624,43 @@ func (denyApprovalDecisions) AuthorizeApprovalDecision(context.Context, capabili
 	return errors.New("test: approval decisions are not wired")
 }
 
-// blastCaps is the settings a fixture hands newCapService to give the layer
-// these blast caps; zero takes the package default, as BlastCap clamps it.
-func blastCaps(readCap, mutateCap int) *capability.StaticOperatorSettings {
-	return &capability.StaticOperatorSettings{S: capability.OperatorSettings{ReadBlastCap: readCap, MutateBlastCap: mutateCap}}
+// asyncResult is what a call started by goAsync returned.
+type asyncResult[T any] struct {
+	val T
+	err error
+}
+
+// goAsync runs call on its own goroutine, so a test can act while it blocks.
+func goAsync[T any](call func() (T, error)) <-chan asyncResult[T] {
+	done := make(chan asyncResult[T], 1)
+	go func() {
+		v, err := call()
+		done <- asyncResult[T]{v, err}
+	}()
+	return done
+}
+
+// awaitAsync waits up to timeout for a goAsync call to return; what names the
+// call in the failure.
+func awaitAsync[T any](t *testing.T, done <-chan asyncResult[T], timeout time.Duration, what string) asyncResult[T] {
+	t.Helper()
+	select {
+	case out := <-done:
+		return out
+	case <-time.After(timeout):
+		t.Fatalf("%s did not return within %v", what, timeout)
+		return asyncResult[T]{}
+	}
+}
+
+// upsertAndRegister seeds id as a linux Node in st's registry and opens its
+// Tunnel on router with send as the relay-daemon's end.
+func upsertAndRegister(t *testing.T, st *store.Store, router *dispatch.Router, id string, send func(*relayv1.RelayMessage) error) {
+	t.Helper()
+	if _, err := st.Registry().Upsert(linuxNode(id)); err != nil {
+		t.Fatalf("Upsert(%s): %v", id, err)
+	}
+	router.Register(id, send)
 }
 
 // signalInFlight wraps a TaskRepository to signal each InFlight read once it
@@ -931,10 +908,7 @@ func TestDispatchWiring_AHaltedJobsUnsentTasksAreNeverSentAfterARestart(t *testi
 	var mu sync.Mutex
 	var requested []string // node IDs whose TaskRequest reached a Tunnel
 	for _, id := range nodes {
-		if _, err := st.Registry().Upsert(linuxNode(id)); err != nil {
-			t.Fatalf("Upsert(%s): %v", id, err)
-		}
-		router.Register(id, func(msg *relayv1.RelayMessage) error {
+		upsertAndRegister(t, st, router, id, func(msg *relayv1.RelayMessage) error {
 			if task := msg.GetTask(); task != nil {
 				mu.Lock()
 				requested = append(requested, id)
@@ -947,20 +921,7 @@ func TestDispatchWiring_AHaltedJobsUnsentTasksAreNeverSentAfterARestart(t *testi
 	}
 	reads.awaitReads(t, len(nodes))
 
-	q := auditquery.New(st.AuditQueries(), st.JobQueries())
-	capSvc := newCapService(t, capSeams{
-		reg:         st.Registry(),
-		authz:       allowAllTestAuthorizer{},
-		settings:    blastCaps(10, 10),
-		audit:       auditsink.New(st.Audit()),
-		freeze:      st.Freeze(),
-		auditQ:      q,
-		jobQ:        q,
-		jobsRepo:    st.Jobs(),
-		tasksRepo:   tasks,
-		conduit:     router,
-		concurrency: 1,
-	})
+	capSvc := newStoreExecution(t, st, router, 1)
 	results, err := capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, fleetSelector(t),
 		jobs.Action{Kind: jobs.ActionRawExec, RawExecArgv: []string{"/bin/true"}})
 	if err != nil {
@@ -1046,10 +1007,7 @@ func TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend(t *
 	var mu sync.Mutex
 	requested := map[string]string{} // task ID -> node ID, TaskRequests that reached a Tunnel
 	for _, id := range nodes {
-		if _, err := st.Registry().Upsert(linuxNode(id)); err != nil {
-			t.Fatalf("Upsert(%s): %v", id, err)
-		}
-		router.Register(id, func(msg *relayv1.RelayMessage) error {
+		upsertAndRegister(t, st, router, id, func(msg *relayv1.RelayMessage) error {
 			if task := msg.GetTask(); task != nil {
 				mu.Lock()
 				requested[task.GetTaskId()] = id
@@ -1064,32 +1022,14 @@ func TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend(t *
 	}
 	reads.awaitReads(t, len(nodes))
 
-	hold := &holdingConduit{Router: router, held: make(chan string, 1), release: make(chan struct{})}
-	q := auditquery.New(st.AuditQueries(), st.JobQueries())
-	capSvc := newCapService(t, capSeams{
-		reg:         st.Registry(),
-		authz:       allowAllTestAuthorizer{},
-		settings:    blastCaps(10, 10),
-		audit:       auditsink.New(st.Audit()),
-		freeze:      st.Freeze(),
-		auditQ:      q,
-		jobQ:        q,
-		jobsRepo:    st.Jobs(),
-		tasksRepo:   tasks,
-		conduit:     hold,
-		concurrency: 2,
-	})
+	hold := newHoldingConduit(router)
+	capSvc := newStoreExecution(t, st, hold, 2)
 
-	type runOut struct {
-		results []capability.NodeResult
-		err     error
-	}
-	done := make(chan runOut, 1)
-	go func() {
-		res, err := capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, fleetSelector(t),
+	sel := fleetSelector(t)
+	done := goAsync(func() ([]capability.NodeResult, error) {
+		return capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, sel,
 			jobs.Action{Kind: jobs.ActionRawExec, RawExecArgv: []string{"/bin/true"}})
-		done <- runOut{res, err}
-	}()
+	})
 
 	var heldID string
 	select {
@@ -1123,12 +1063,7 @@ func TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend(t *
 	}
 	close(hold.release)
 
-	var out runOut
-	select {
-	case out = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return")
-	}
+	out := awaitAsync(t, done, 5*time.Second, "Run")
 	if out.err != nil {
 		t.Fatalf("Run: %v", out.err)
 	}
@@ -1158,7 +1093,7 @@ func TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend(t *
 				task.ID, task.State, task.Outcome, task.DispatchedAt, task.Stderr)
 		}
 	}
-	for _, r := range out.results {
+	for _, r := range out.val {
 		if r.NodeID != held.NodeID {
 			continue
 		}
@@ -1186,10 +1121,7 @@ func TestDispatchWiring_APolicyDenyReachesTheAuditTrailAndTheChainVerifies(t *te
 	tasks := st.Tasks()
 	router, _, _ := newDispatchStack(tasks, nil, nil)
 
-	if _, err := st.Registry().Upsert(linuxNode("node-1")); err != nil {
-		t.Fatalf("Upsert: %v", err)
-	}
-	router.Register("node-1", func(msg *relayv1.RelayMessage) error {
+	upsertAndRegister(t, st, router, "node-1", func(msg *relayv1.RelayMessage) error {
 		if task := msg.GetTask(); task != nil {
 			go router.Deliver("node-1", &relayv1.TaskResult{
 				TaskId:  task.GetTaskId(),
@@ -1206,19 +1138,7 @@ func TestDispatchWiring_APolicyDenyReachesTheAuditTrailAndTheChainVerifies(t *te
 		return nil
 	})
 
-	q := auditquery.New(st.AuditQueries(), st.JobQueries())
-	capSvc := newCapService(t, capSeams{
-		reg:       st.Registry(),
-		authz:     allowAllTestAuthorizer{},
-		settings:  blastCaps(10, 10),
-		audit:     auditsink.New(st.Audit()),
-		freeze:    st.Freeze(),
-		auditQ:    q,
-		jobQ:      q,
-		jobsRepo:  st.Jobs(),
-		tasksRepo: tasks,
-		conduit:   router,
-	})
+	capSvc := newStoreExecution(t, st, router, 0)
 	results, err := capSvc.Run(context.Background(), capability.Principal{Account: "devharness"}, fleetSelector(t),
 		jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts"})
 	if err != nil {
