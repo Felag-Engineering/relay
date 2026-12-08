@@ -25,6 +25,63 @@ func recvOrTimeout(t *testing.T, sub *events.Subscription) events.Event {
 	}
 }
 
+// recvPayload reads the next event off sub and returns its payload, failing
+// the test unless the event is of kind and carries that payload.
+func recvPayload[T any](t *testing.T, sub *events.Subscription, kind events.Kind, payload func(events.Event) *T) *T {
+	t.Helper()
+	ev := recvOrTimeout(t, sub)
+	p := payload(ev)
+	if ev.Kind != kind || p == nil {
+		t.Fatalf("event = %+v, want a %s event with its payload", ev, kind)
+	}
+	return p
+}
+
+func recvRegistry(t *testing.T, sub *events.Subscription) *events.RegistryEvent {
+	t.Helper()
+	return recvPayload(t, sub, events.KindRegistry, func(ev events.Event) *events.RegistryEvent { return ev.Registry })
+}
+
+func recvJob(t *testing.T, sub *events.Subscription) *events.JobEvent {
+	t.Helper()
+	return recvPayload(t, sub, events.KindJob, func(ev events.Event) *events.JobEvent { return ev.Job })
+}
+
+func recvEnrollment(t *testing.T, sub *events.Subscription) *events.EnrollmentEvent {
+	t.Helper()
+	return recvPayload(t, sub, events.KindEnrollment, func(ev events.Event) *events.EnrollmentEvent { return ev.Enrollment })
+}
+
+func recvToolCall(t *testing.T, sub *events.Subscription) *events.ToolCallEvent {
+	t.Helper()
+	return recvPayload(t, sub, events.KindToolCall, func(ev events.Event) *events.ToolCallEvent { return ev.ToolCall })
+}
+
+// subscribe returns a fresh Bus and a live-only Subscription to kind on it,
+// closed when the test ends.
+func subscribe(t *testing.T, kind events.Kind) (*events.Bus, *events.Subscription) {
+	t.Helper()
+	bus := events.NewBus()
+	sub := bus.Subscribe([]events.Kind{kind}, "")
+	t.Cleanup(sub.Close)
+	return bus, sub
+}
+
+// observedRegistry returns ObserveRegistry over an in-memory registry and a
+// registry Subscription. The nodes in seed are upserted into the inner
+// registry, bypassing the decorator, so seeding publishes nothing.
+func observedRegistry(t *testing.T, seed ...string) (registry.Repository, *events.Subscription) {
+	t.Helper()
+	bus, sub := subscribe(t, events.KindRegistry)
+	inner := registry.NewInMemory()
+	for _, id := range seed {
+		if _, err := inner.Upsert(registry.Report{NodeID: id}); err != nil {
+			t.Fatalf("seed Upsert %s: %v", id, err)
+		}
+	}
+	return ObserveRegistry(inner, bus), sub
+}
+
 // assertNothingPublished fails the test if any event arrives on sub within
 // a short window.
 func assertNothingPublished(t *testing.T, sub *events.Subscription) {
@@ -37,68 +94,45 @@ func assertNothingPublished(t *testing.T, sub *events.Subscription) {
 }
 
 func TestObserveRegistry_SetConnected(t *testing.T) {
-	bus := events.NewBus()
-	reg := ObserveRegistry(registry.NewInMemory(), bus)
-	sub := bus.Subscribe([]events.Kind{events.KindRegistry}, "")
-	defer sub.Close()
+	reg, sub := observedRegistry(t, "node-1")
 
-	if _, err := reg.Upsert(registry.Report{NodeID: "node-1"}); err != nil {
-		t.Fatalf("Upsert: %v", err)
-	}
 	reg.SetConnected("node-1", true)
-
-	ev := recvOrTimeout(t, sub)
-	if ev.Kind != events.KindRegistry || ev.Registry == nil {
-		t.Fatalf("event = %+v, want a KindRegistry event", ev)
-	}
-	if ev.Registry.Transition != events.TransitionConnected || ev.Registry.NodeID != "node-1" {
-		t.Errorf("Registry = %+v, want TransitionConnected for node-1", ev.Registry)
+	if re := recvRegistry(t, sub); re.Transition != events.TransitionConnected || re.NodeID != "node-1" {
+		t.Errorf("Registry = %+v, want TransitionConnected for node-1", re)
 	}
 
 	reg.SetConnected("node-1", false)
-	ev = recvOrTimeout(t, sub)
-	if ev.Registry.Transition != events.TransitionDisconnected {
-		t.Errorf("Transition = %v, want TransitionDisconnected", ev.Registry.Transition)
+	if re := recvRegistry(t, sub); re.Transition != events.TransitionDisconnected {
+		t.Errorf("Transition = %v, want TransitionDisconnected", re.Transition)
 	}
 }
 
 func TestObserveRegistry_SetRelayLabels(t *testing.T) {
-	bus := events.NewBus()
-	inner := registry.NewInMemory()
-	reg := ObserveRegistry(inner, bus)
-	sub := bus.Subscribe([]events.Kind{events.KindRegistry}, "")
-	defer sub.Close()
-
-	if _, err := inner.Upsert(registry.Report{NodeID: "node-1"}); err != nil {
-		t.Fatalf("Upsert: %v", err)
-	}
+	reg, sub := observedRegistry(t, "node-1")
 
 	labels := map[string]string{"quarantine": "on"}
 	if err := reg.SetRelayLabels("node-1", labels); err != nil {
 		t.Fatalf("SetRelayLabels: %v", err)
 	}
 
-	ev := recvOrTimeout(t, sub)
-	if ev.Registry.Transition != events.TransitionLabelsChanged || ev.Registry.NodeID != "node-1" {
-		t.Fatalf("Registry = %+v, want TransitionLabelsChanged for node-1", ev.Registry)
+	re := recvRegistry(t, sub)
+	if re.Transition != events.TransitionLabelsChanged || re.NodeID != "node-1" {
+		t.Fatalf("Registry = %+v, want TransitionLabelsChanged for node-1", re)
 	}
-	if ev.Registry.RelayLabels["quarantine"] != "on" {
-		t.Errorf("RelayLabels = %v, want quarantine=on", ev.Registry.RelayLabels)
+	if re.RelayLabels["quarantine"] != "on" {
+		t.Errorf("RelayLabels = %v, want quarantine=on", re.RelayLabels)
 	}
 
 	// Mutating the map handed to SetRelayLabels afterward must not affect
 	// the published copy (copyLabels).
 	labels["quarantine"] = "mutated"
-	if ev.Registry.RelayLabels["quarantine"] != "on" {
+	if re.RelayLabels["quarantine"] != "on" {
 		t.Error("published RelayLabels aliased the caller's map")
 	}
 }
 
 func TestObserveRegistry_SetRelayLabels_ErrNotFound_PublishesNothing(t *testing.T) {
-	bus := events.NewBus()
-	reg := ObserveRegistry(registry.NewInMemory(), bus)
-	sub := bus.Subscribe([]events.Kind{events.KindRegistry}, "")
-	defer sub.Close()
+	reg, sub := observedRegistry(t)
 
 	err := reg.SetRelayLabels("no-such-node", map[string]string{"a": "b"})
 	if err == nil {
@@ -113,15 +147,7 @@ func TestObserveRegistry_SetRelayLabels_ErrNotFound_PublishesNothing(t *testing.
 // SetConnected and a successful SetRelayLabels must publish nothing —
 // RecordHeartbeat (the heartbeat) most of all.
 func TestObserveRegistry_HeartbeatAndEverythingElsePublishNothing(t *testing.T) {
-	bus := events.NewBus()
-	inner := registry.NewInMemory()
-	reg := ObserveRegistry(inner, bus)
-	sub := bus.Subscribe([]events.Kind{events.KindRegistry}, "")
-	defer sub.Close()
-
-	if _, err := inner.Upsert(registry.Report{NodeID: "node-1"}); err != nil {
-		t.Fatalf("seed Upsert: %v", err)
-	}
+	reg, sub := observedRegistry(t, "node-1")
 	assertNothingPublished(t, sub)
 
 	cases := []struct {
@@ -156,12 +182,9 @@ func TestObserveRegistry_HeartbeatAndEverythingElsePublishNothing(t *testing.T) 
 }
 
 func TestJobs_MapsFields_IncludingRawExecOperationName(t *testing.T) {
-	bus := events.NewBus()
-	sink := Jobs(bus)
-	sub := bus.Subscribe([]events.Kind{events.KindJob}, "")
-	defer sub.Close()
+	bus, sub := subscribe(t, events.KindJob)
 
-	sink.RecordJob(capability.JobEvent{
+	Jobs(bus).RecordJob(capability.JobEvent{
 		Transition: capability.JobCompleted,
 		JobID:      "job-1",
 		Principal:  capability.Principal{Account: "alice", AccountID: "acct-1"},
@@ -173,11 +196,7 @@ func TestJobs_MapsFields_IncludingRawExecOperationName(t *testing.T) {
 		},
 	})
 
-	ev := recvOrTimeout(t, sub)
-	if ev.Job == nil {
-		t.Fatal("event has no Job payload")
-	}
-	je := ev.Job
+	je := recvJob(t, sub)
 	if je.Transition != events.JobCompleted || je.JobID != "job-1" {
 		t.Errorf("Transition/JobID = %v/%q, want JobCompleted/job-1", je.Transition, je.JobID)
 	}
@@ -199,23 +218,20 @@ func TestJobs_MapsFields_IncludingRawExecOperationName(t *testing.T) {
 }
 
 func TestJobs_OperationName_FromStructuredAction(t *testing.T) {
-	bus := events.NewBus()
-	sink := Jobs(bus)
-	sub := bus.Subscribe([]events.Kind{events.KindJob}, "")
-	defer sub.Close()
+	bus, sub := subscribe(t, events.KindJob)
 
-	sink.RecordJob(capability.JobEvent{
+	Jobs(bus).RecordJob(capability.JobEvent{
 		Transition: capability.JobCreated,
 		JobID:      "job-2",
 		Action:     jobs.Action{Kind: jobs.ActionOperation, OperationName: "system.facts", RiskClass: jobs.RiskClassRead},
 	})
 
-	ev := recvOrTimeout(t, sub)
-	if ev.Job.Operation != "system.facts" {
-		t.Errorf("Operation = %q, want system.facts", ev.Job.Operation)
+	je := recvJob(t, sub)
+	if je.Operation != "system.facts" {
+		t.Errorf("Operation = %q, want system.facts", je.Operation)
 	}
-	if ev.Job.RiskClass != "read" {
-		t.Errorf("RiskClass = %q, want read", ev.Job.RiskClass)
+	if je.RiskClass != "read" {
+		t.Errorf("RiskClass = %q, want read", je.RiskClass)
 	}
 }
 
@@ -244,45 +260,37 @@ func TestEnrollment_ReasonMappingIsExhaustive(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(string(tc.in), func(t *testing.T) {
-			bus := events.NewBus()
-			obs := Enrollment(bus)
-			sub := bus.Subscribe([]events.Kind{events.KindEnrollment}, "")
-			defer sub.Close()
+			bus, sub := subscribe(t, events.KindEnrollment)
 
-			obs.Attempt(context.Background(), enroll.AttemptEvent{Reason: tc.in, TokenID: "tok-1"})
+			Enrollment(bus).Attempt(context.Background(), enroll.AttemptEvent{Reason: tc.in, TokenID: "tok-1"})
 
-			ev := recvOrTimeout(t, sub)
-			if ev.Enrollment == nil || ev.Enrollment.Reason != tc.want {
-				t.Errorf("Reason = %+v, want %q", ev.Enrollment, tc.want)
+			ee := recvEnrollment(t, sub)
+			if ee.Reason != tc.want {
+				t.Errorf("Reason = %q, want %q", ee.Reason, tc.want)
 			}
-			if ev.Enrollment.Outcome != events.EnrollmentRejected {
-				t.Errorf("Outcome = %q, want rejected (Accepted was not set)", ev.Enrollment.Outcome)
+			if ee.Outcome != events.EnrollmentRejected {
+				t.Errorf("Outcome = %q, want rejected (Accepted was not set)", ee.Outcome)
 			}
 		})
 	}
 }
 
 func TestEnrollment_Accepted(t *testing.T) {
-	bus := events.NewBus()
-	obs := Enrollment(bus)
-	sub := bus.Subscribe([]events.Kind{events.KindEnrollment}, "")
-	defer sub.Close()
+	bus, sub := subscribe(t, events.KindEnrollment)
 
-	obs.Attempt(context.Background(), enroll.AttemptEvent{Accepted: true, NodeID: "node-1", TokenID: "tok-1", Source: "10.0.0.1"})
+	Enrollment(bus).Attempt(context.Background(), enroll.AttemptEvent{Accepted: true, NodeID: "node-1", TokenID: "tok-1", Source: "10.0.0.1"})
 
-	ev := recvOrTimeout(t, sub)
-	if ev.Enrollment.Outcome != events.EnrollmentAccepted {
-		t.Errorf("Outcome = %q, want accepted", ev.Enrollment.Outcome)
+	ee := recvEnrollment(t, sub)
+	if ee.Outcome != events.EnrollmentAccepted {
+		t.Errorf("Outcome = %q, want accepted", ee.Outcome)
 	}
-	if ev.Enrollment.NodeID != "node-1" || ev.Enrollment.TokenID != "tok-1" || ev.Enrollment.Source != "10.0.0.1" {
-		t.Errorf("event = %+v, want NodeID/TokenID/Source copied through", ev.Enrollment)
+	if ee.NodeID != "node-1" || ee.TokenID != "tok-1" || ee.Source != "10.0.0.1" {
+		t.Errorf("event = %+v, want NodeID/TokenID/Source copied through", ee)
 	}
 }
 
 func TestToolCall_Publishes(t *testing.T) {
-	bus := events.NewBus()
-	sub := bus.Subscribe([]events.Kind{events.KindToolCall}, "")
-	defer sub.Close()
+	bus, sub := subscribe(t, events.KindToolCall)
 
 	ToolCall(bus, "alice", "acct-1", mcp.ToolCallEvent{
 		Tool:               "raw_exec",
@@ -290,11 +298,7 @@ func TestToolCall_Publishes(t *testing.T) {
 		ArgumentsTruncated: false,
 	})
 
-	ev := recvOrTimeout(t, sub)
-	if ev.ToolCall == nil {
-		t.Fatal("event has no ToolCall payload")
-	}
-	tc := ev.ToolCall
+	tc := recvToolCall(t, sub)
 	if tc.Tool != "raw_exec" || tc.Account != "alice" || tc.AccountID != "acct-1" {
 		t.Errorf("event = %+v, want Tool=raw_exec Account=alice AccountID=acct-1", tc)
 	}
