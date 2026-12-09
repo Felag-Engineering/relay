@@ -583,52 +583,32 @@ func getNode(ctx context.Context, q queryer, nodeID string, declined *[nLabelNam
 		return registry.Node{}, false, fmt.Errorf("node %q: %w", nodeID, err)
 	}
 
-	nodeLabels, err := fetchLabels(ctx, q, nsNode.table(), nodeID)
+	nodeLabels, err := servedLabels(ctx, q, nsNode, nodeID, declined)
 	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("node %q: %w", nodeID, err)
+		return registry.Node{}, false, err
 	}
-	nodeLabels = wellFormedLabels(nsNode, nodeLabels, declined)
-	relayLabels, err := fetchLabels(ctx, q, nsRelay.table(), nodeID)
+	relayLabels, err := servedLabels(ctx, q, nsRelay, nodeID, declined)
 	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("node %q: %w", nodeID, err)
+		return registry.Node{}, false, err
 	}
-	relayLabels = wellFormedLabels(nsRelay, relayLabels, declined)
-	tagLabels, err := fetchLabels(ctx, q, nsTag.table(), nodeID)
+	tagLabels, err := servedLabels(ctx, q, nsTag, nodeID, declined)
 	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("node %q: %w", nodeID, err)
+		return registry.Node{}, false, err
 	}
-	tagLabels = wellFormedLabels(nsTag, tagLabels, declined)
 
-	lastSeenTime, err := parseTime(sql.NullString{String: lastSeen, Valid: true})
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse last_seen for node %q: %w", nodeID, err)
-	}
-	revokedAtTime, err := parseTime(revokedAt)
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse revoked_at for node %q: %w", nodeID, err)
-	}
+	times := timeColumns{entity: "node", id: nodeID}
+	lastSeenTime := times.text("last_seen", lastSeen)
+	revokedAtTime := times.nullable("revoked_at", revokedAt)
 	// NULL parses to the zero time, which the domain defines as "not recorded"
 	// (Node.CertProvenanceKnown). Nodes that enrolled before migration 0020
 	// carry NULL here until their next renewal.
-	certNotAfterTime, err := parseTime(certNotAfter)
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse cert_not_after for node %q: %w", nodeID, err)
-	}
-	enrolledAtTime, err := parseTime(enrolledAt)
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse enrolled_at for node %q: %w", nodeID, err)
-	}
-	lastRenewedAtTime, err := parseTime(lastRenewedAt)
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse last_renewed_at for node %q: %w", nodeID, err)
-	}
-	firstConnectedAtTime, err := parseTime(firstConnectedAt)
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse first_connected_at for node %q: %w", nodeID, err)
-	}
-	clockSkewMeasuredAtTime, err := parseTime(clockSkewMeasuredAt)
-	if err != nil {
-		return registry.Node{}, false, fmt.Errorf("parse clock_skew_measured_at for node %q: %w", nodeID, err)
+	certNotAfterTime := times.nullable("cert_not_after", certNotAfter)
+	enrolledAtTime := times.nullable("enrolled_at", enrolledAt)
+	lastRenewedAtTime := times.nullable("last_renewed_at", lastRenewedAt)
+	firstConnectedAtTime := times.nullable("first_connected_at", firstConnectedAt)
+	clockSkewMeasuredAtTime := times.nullable("clock_skew_measured_at", clockSkewMeasuredAt)
+	if times.err != nil {
+		return registry.Node{}, false, times.err
 	}
 	clockSkew, clockSkewAt := skewFromColumns(clockSkewMs, clockSkewMeasuredAtTime)
 
@@ -691,6 +671,16 @@ func wellFormedLabels(ns labelNamespace, labels map[string]string, declined *[nL
 		declined[ns].Add(1)
 	}
 	return out
+}
+
+// servedLabels reads nodeID's stored Labels in ns and returns the ones the
+// read filter serves, counting each declined pair in declined[ns].
+func servedLabels(ctx context.Context, q queryer, ns labelNamespace, nodeID string, declined *[nLabelNamespaces]atomic.Int64) (map[string]string, error) {
+	labels, err := fetchLabels(ctx, q, ns.table(), nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("node %q: %w", nodeID, err)
+	}
+	return wellFormedLabels(ns, labels, declined), nil
 }
 
 func fetchLabels(ctx context.Context, q queryer, table, nodeID string) (map[string]string, error) {
@@ -829,4 +819,28 @@ func parseTime(s sql.NullString) (time.Time, error) {
 		return time.Time{}, nil
 	}
 	return time.Parse(timeLayout, s.String)
+}
+
+// timeColumns parses the timestamp columns of one stored row. It keeps the
+// first failure in err, naming the column and the row, so a decoder parses
+// every column and checks err once. A value that failed to parse is the zero
+// time, which a decoder must not return: check err before using any of them.
+type timeColumns struct {
+	// entity and id name the row in the error: "node" and its Node ID.
+	entity, id string
+	err        error
+}
+
+// nullable parses a column that may be NULL; NULL is the zero time.
+func (c *timeColumns) nullable(column string, s sql.NullString) time.Time {
+	t, err := parseTime(s)
+	if err != nil && c.err == nil {
+		c.err = fmt.Errorf("parse %s for %s %q: %w", column, c.entity, c.id, err)
+	}
+	return t
+}
+
+// text parses a NOT NULL column.
+func (c *timeColumns) text(column, s string) time.Time {
+	return c.nullable(column, sql.NullString{String: s, Valid: true})
 }

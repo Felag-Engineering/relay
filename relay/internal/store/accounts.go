@@ -123,13 +123,11 @@ func (r *sqliteAccounts) scanOne(ctx context.Context, query string, arg any) (ac
 		return accounts.Account{}, fmt.Errorf("query account: %w", err)
 	}
 
-	created, err := parseTime(sql.NullString{String: createdAt, Valid: true})
-	if err != nil {
-		return accounts.Account{}, fmt.Errorf("parse created_at for account %q: %w", id, err)
-	}
-	lastSeen, err := parseTime(lastSeenAt)
-	if err != nil {
-		return accounts.Account{}, fmt.Errorf("parse last_seen_at for account %q: %w", id, err)
+	times := timeColumns{entity: "account", id: id}
+	created := times.text("created_at", createdAt)
+	lastSeen := times.nullable("last_seen_at", lastSeenAt)
+	if times.err != nil {
+		return accounts.Account{}, times.err
 	}
 
 	return accounts.Account{

@@ -112,21 +112,13 @@ func scanToken(s rowScanner) (accounts.APIToken, error) {
 		return accounts.APIToken{}, fmt.Errorf("scan api token: %w", err)
 	}
 
-	created, err := parseTime(sql.NullString{String: createdAt, Valid: true})
-	if err != nil {
-		return accounts.APIToken{}, fmt.Errorf("parse created_at for token %q: %w", id, err)
-	}
-	expires, err := parseTime(expiresAt)
-	if err != nil {
-		return accounts.APIToken{}, fmt.Errorf("parse expires_at for token %q: %w", id, err)
-	}
-	lastUsed, err := parseTime(lastUsedAt)
-	if err != nil {
-		return accounts.APIToken{}, fmt.Errorf("parse last_used_at for token %q: %w", id, err)
-	}
-	revoked, err := parseTime(revokedAt)
-	if err != nil {
-		return accounts.APIToken{}, fmt.Errorf("parse revoked_at for token %q: %w", id, err)
+	times := timeColumns{entity: "token", id: id}
+	created := times.text("created_at", createdAt)
+	expires := times.nullable("expires_at", expiresAt)
+	lastUsed := times.nullable("last_used_at", lastUsedAt)
+	revoked := times.nullable("revoked_at", revokedAt)
+	if times.err != nil {
+		return accounts.APIToken{}, times.err
 	}
 
 	return accounts.APIToken{

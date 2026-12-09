@@ -332,17 +332,12 @@ func scanTask(row rowScanner) (jobs.Task, error) {
 	if err != nil {
 		return jobs.Task{}, err
 	}
-	createdAtTime, err := parseTime(sql.NullString{String: createdAt, Valid: true})
-	if err != nil {
-		return jobs.Task{}, fmt.Errorf("parse created_at for task %q: %w", id, err)
-	}
-	dispatchedAtTime, err := parseTime(dispatchedAt)
-	if err != nil {
-		return jobs.Task{}, fmt.Errorf("parse dispatched_at for task %q: %w", id, err)
-	}
-	resolvedAtTime, err := parseTime(resolvedAt)
-	if err != nil {
-		return jobs.Task{}, fmt.Errorf("parse resolved_at for task %q: %w", id, err)
+	times := timeColumns{entity: "task", id: id}
+	createdAtTime := times.text("created_at", createdAt)
+	dispatchedAtTime := times.nullable("dispatched_at", dispatchedAt)
+	resolvedAtTime := times.nullable("resolved_at", resolvedAt)
+	if times.err != nil {
+		return jobs.Task{}, times.err
 	}
 
 	return jobs.Task{

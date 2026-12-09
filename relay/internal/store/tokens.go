@@ -112,13 +112,11 @@ func (r *sqliteTokens) ByID(ctx context.Context, id string) (*enroll.Token, erro
 	if err != nil {
 		return nil, err
 	}
-	expiresAtTime, err := parseTime(sql.NullString{String: expiresAt, Valid: true})
-	if err != nil {
-		return nil, fmt.Errorf("parse expires_at for token %q: %w", id, err)
-	}
-	createdAtTime, err := parseTime(sql.NullString{String: createdAt, Valid: true})
-	if err != nil {
-		return nil, fmt.Errorf("parse created_at for token %q: %w", id, err)
+	times := timeColumns{entity: "token", id: id}
+	expiresAtTime := times.text("expires_at", expiresAt)
+	createdAtTime := times.text("created_at", createdAt)
+	if times.err != nil {
+		return nil, times.err
 	}
 
 	return &enroll.Token{
