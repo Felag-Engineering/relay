@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Felag-Engineering/relay/relay/internal/audit"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
@@ -232,92 +233,146 @@ const auditRecordColumnsV1 = `audit_id, ts, kind, principal, selector, job_id, n
 	       asserted_on_behalf_of, asserted_traceparent, asserted_session_ref, asserted_change_ref,
 	       approval_id, grant_id, approval_answer, decision_channel, plan_hash`
 
+// auditColumns is the scan target for the columns audit.Record and audit.Row
+// share, so both lanes decode a stored row one way. The Record's three output
+// columns sit between head and tail in auditRecordColumns; the query lane
+// selects head and tail alone.
+type auditColumns struct {
+	id, ts, kind, principal, selector, jobID, actionKind string
+	nodeID                                               sql.NullString
+	operationName                                        sql.NullString
+	argsJSON, argvJSON                                   sql.NullString
+	outcome                                              int
+	reason                                               sql.NullString
+	accountID, accountName, accountRole, tokenID         sql.NullString
+	authMethod, verifiedSource                           sql.NullString
+	onBehalfOf, traceparent, sessionRef, changeRef       sql.NullString
+	approvalID, grantID                                  sql.NullString
+	approvalAnswer, decisionChannel, planHash            sql.NullString
+	policyPass, policyRuleSection                        sql.NullString
+	policyRuleIndex, policyRuleLine                      sql.NullInt64
+}
+
+// head is the scan destinations for audit_id through reason, in column order.
+func (c *auditColumns) head() []any {
+	return []any{&c.id, &c.ts, &c.kind, &c.principal, &c.selector, &c.jobID, &c.nodeID, &c.actionKind,
+		&c.operationName, &c.argsJSON, &c.argvJSON, &c.outcome, &c.reason}
+}
+
+// tail is the scan destinations for account_id through policy_rule_line, in
+// column order.
+func (c *auditColumns) tail() []any {
+	return []any{&c.accountID, &c.accountName, &c.accountRole, &c.tokenID, &c.authMethod, &c.verifiedSource,
+		&c.onBehalfOf, &c.traceparent, &c.sessionRef, &c.changeRef,
+		&c.approvalID, &c.grantID, &c.approvalAnswer, &c.decisionChannel, &c.planHash,
+		&c.policyPass, &c.policyRuleSection, &c.policyRuleIndex, &c.policyRuleLine}
+}
+
+// row decodes the scanned columns. An error names the record by its ID.
+func (c *auditColumns) row() (audit.Row, error) {
+	ts, err := parseTime(sql.NullString{String: c.ts, Valid: true})
+	if err != nil {
+		return audit.Row{}, fmt.Errorf("parse ts for audit record %q: %w", c.id, err)
+	}
+	args, err := decodeStringMap(c.argsJSON)
+	if err != nil {
+		return audit.Row{}, fmt.Errorf("audit record %q: %w", c.id, err)
+	}
+	argv, err := decodeStringSlice(c.argvJSON)
+	if err != nil {
+		return audit.Row{}, fmt.Errorf("audit record %q: %w", c.id, err)
+	}
+	return audit.Row{
+		ID:        c.id,
+		Timestamp: ts,
+		Kind:      c.kind,
+		Principal: c.principal,
+		Attribution: audit.Attribution{
+			Verified: audit.Verified{
+				AccountID:   c.accountID.String,
+				AccountName: c.accountName.String,
+				Role:        c.accountRole.String,
+				TokenID:     c.tokenID.String,
+				Method:      c.authMethod.String,
+				Source:      c.verifiedSource.String,
+			},
+			Asserted: audit.Asserted{
+				OnBehalfOf:  c.onBehalfOf.String,
+				Traceparent: c.traceparent.String,
+				SessionRef:  c.sessionRef.String,
+				ChangeRef:   c.changeRef.String,
+			},
+		},
+		Selector:        c.selector,
+		JobID:           c.jobID,
+		NodeID:          c.nodeID.String,
+		ActionKind:      c.actionKind,
+		OperationName:   c.operationName.String,
+		Args:            args,
+		RawExecArgv:     argv,
+		Outcome:         jobs.Outcome(c.outcome),
+		Reason:          c.reason.String,
+		ApprovalID:      c.approvalID.String,
+		GrantID:         c.grantID.String,
+		ApprovalAnswer:  c.approvalAnswer.String,
+		DecisionChannel: c.decisionChannel.String,
+		PlanHash:        c.planHash.String,
+		PolicyRule: jobs.PolicyRuleRef{
+			Pass:        c.policyPass.String,
+			RuleSection: c.policyRuleSection.String,
+			RuleIndex:   int(c.policyRuleIndex.Int64),
+			RuleLine:    int(c.policyRuleLine.Int64),
+		},
+	}, nil
+}
+
 // scanAuditRecord decodes one row selected with auditRecordColumns. lead are
 // extra scan destinations for columns the caller selected before the record
 // columns. A row that scanned but did not decode still returns its ID, so the
 // caller can name it.
-func scanAuditRecord(sc interface{ Scan(...any) error }, lead ...any) (audit.Record, error) {
+func scanAuditRecord(sc rowScanner, lead ...any) (audit.Record, error) {
 	var (
-		id, ts, kind, principal, selector, jobID, actionKind string
-		nodeID                                               sql.NullString
-		operationName                                        sql.NullString
-		argsJSON, argvJSON                                   sql.NullString
-		outcome                                              int
-		reason                                               sql.NullString
-		stdout, stderr                                       []byte
-		truncated                                            int
-		accountID, accountName, accountRole, tokenID         sql.NullString
-		authMethod, verifiedSource                           sql.NullString
-		onBehalfOf, traceparent, sessionRef, changeRef       sql.NullString
-		approvalID, grantID                                  sql.NullString
-		approvalAnswer, decisionChannel, planHash            sql.NullString
-		policyPass, policyRuleSection                        sql.NullString
-		policyRuleIndex, policyRuleLine                      sql.NullInt64
+		c              auditColumns
+		stdout, stderr []byte
+		truncated      int
 	)
-	dest := append(lead, &id, &ts, &kind, &principal, &selector, &jobID, &nodeID, &actionKind,
-		&operationName, &argsJSON, &argvJSON, &outcome, &reason, &stdout, &stderr, &truncated,
-		&accountID, &accountName, &accountRole, &tokenID, &authMethod, &verifiedSource,
-		&onBehalfOf, &traceparent, &sessionRef, &changeRef,
-		&approvalID, &grantID, &approvalAnswer, &decisionChannel, &planHash,
-		&policyPass, &policyRuleSection, &policyRuleIndex, &policyRuleLine)
+	dest := slices.Concat(lead, c.head(), []any{&stdout, &stderr, &truncated}, c.tail())
 	if err := sc.Scan(dest...); err != nil {
 		return audit.Record{}, fmt.Errorf("scan audit row: %w", err)
 	}
-	tsTime, err := parseTime(sql.NullString{String: ts, Valid: true})
+	row, err := c.row()
 	if err != nil {
-		return audit.Record{ID: id}, fmt.Errorf("parse ts for audit record %q: %w", id, err)
+		return audit.Record{ID: c.id}, err
 	}
-	args, err := decodeStringMap(argsJSON)
-	if err != nil {
-		return audit.Record{ID: id}, fmt.Errorf("audit record %q: %w", id, err)
-	}
-	argv, err := decodeStringSlice(argvJSON)
-	if err != nil {
-		return audit.Record{ID: id}, fmt.Errorf("audit record %q: %w", id, err)
-	}
+	return recordWithOutput(row, stdout, stderr, truncated != 0), nil
+}
+
+// recordWithOutput is the Record a decoded Row and its output columns make.
+// TestAuditScan_EveryColumnReadsBackOnBothLanes fails on a Row field it drops.
+func recordWithOutput(row audit.Row, stdout, stderr []byte, truncated bool) audit.Record {
 	return audit.Record{
-		ID:        id,
-		Timestamp: tsTime,
-		Kind:      kind,
-		Principal: principal,
-		Attribution: audit.Attribution{
-			Verified: audit.Verified{
-				AccountID:   accountID.String,
-				AccountName: accountName.String,
-				Role:        accountRole.String,
-				TokenID:     tokenID.String,
-				Method:      authMethod.String,
-				Source:      verifiedSource.String,
-			},
-			Asserted: audit.Asserted{
-				OnBehalfOf:  onBehalfOf.String,
-				Traceparent: traceparent.String,
-				SessionRef:  sessionRef.String,
-				ChangeRef:   changeRef.String,
-			},
-		},
-		Selector:        selector,
-		JobID:           jobID,
-		NodeID:          nodeID.String,
-		ActionKind:      actionKind,
-		OperationName:   operationName.String,
-		Args:            args,
-		RawExecArgv:     argv,
-		Outcome:         jobs.Outcome(outcome),
-		Reason:          reason.String,
+		ID:              row.ID,
+		Timestamp:       row.Timestamp,
+		Kind:            row.Kind,
+		Principal:       row.Principal,
+		Attribution:     row.Attribution,
+		Selector:        row.Selector,
+		JobID:           row.JobID,
+		NodeID:          row.NodeID,
+		ActionKind:      row.ActionKind,
+		OperationName:   row.OperationName,
+		Args:            row.Args,
+		RawExecArgv:     row.RawExecArgv,
+		Outcome:         row.Outcome,
+		Reason:          row.Reason,
 		Stdout:          stdout,
 		Stderr:          stderr,
-		Truncated:       truncated != 0,
-		ApprovalID:      approvalID.String,
-		GrantID:         grantID.String,
-		ApprovalAnswer:  approvalAnswer.String,
-		DecisionChannel: decisionChannel.String,
-		PlanHash:        planHash.String,
-		PolicyRule: jobs.PolicyRuleRef{
-			Pass:        policyPass.String,
-			RuleSection: policyRuleSection.String,
-			RuleIndex:   int(policyRuleIndex.Int64),
-			RuleLine:    int(policyRuleLine.Int64),
-		},
-	}, nil
+		Truncated:       truncated,
+		ApprovalID:      row.ApprovalID,
+		GrantID:         row.GrantID,
+		ApprovalAnswer:  row.ApprovalAnswer,
+		DecisionChannel: row.DecisionChannel,
+		PlanHash:        row.PlanHash,
+		PolicyRule:      row.PolicyRule,
+	}
 }
