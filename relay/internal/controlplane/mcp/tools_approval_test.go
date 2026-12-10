@@ -115,6 +115,47 @@ func sealWith(t *testing.T, sealer *requeststate.Sealer, base requeststate.State
 	return out
 }
 
+// mintSealer returns a fresh requeststate.Sealer, failing the test on a Mint
+// error.
+func mintSealer(t *testing.T) *requeststate.Sealer {
+	t.Helper()
+	sealer, err := requeststate.Mint()
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	return sealer
+}
+
+// answerFixture is the well-bound answered retry the answer-path tests share:
+// a fresh Sealer, the sealState baseline for one Account, and that baseline
+// sealed under the Sealer.
+type answerFixture struct {
+	sealer *requeststate.Sealer
+	base   requeststate.State
+	sealed string
+}
+
+func newAnswerFixture(t *testing.T, accountID string) answerFixture {
+	t.Helper()
+	sealer := mintSealer(t)
+	base := sealState(t, accountID)
+	return answerFixture{sealer: sealer, base: base, sealed: sealWith(t, sealer, base, nil)}
+}
+
+// answer runs acceptElicitedAnswer at fixedNow over the retry that matches the
+// sealed state: answerTool with the baseline's own digest. Only the responses
+// and the call's _meta vary; a test of a mismatched tool, digest or state
+// builds its elicitedAnswer itself.
+func (f answerFixture) answer(ctx context.Context, answerer ApprovalAnswerer, p capability.Principal, responses sdkmcp.InputResponseMap, callMeta sdkmcp.Meta) elicitedAnswerResult {
+	return acceptElicitedAnswer(ctx, answerer, openerOf(f.sealer), fixedNow, p, elicitedAnswer{
+		RequestState:   f.sealed,
+		InputResponses: responses,
+		CallMeta:       callMeta,
+		Tool:           answerTool,
+		ArgsDigest:     f.base.ArgsDigest,
+	})
+}
+
 // flipMiddleChar flips a single character in the middle of s, so the result
 // still decodes structurally (it is not the LAST character, whose
 // strict-base64 trailing bits would instead yield ErrMalformed) but fails
@@ -299,21 +340,11 @@ func principalAs(p capability.Principal, method capability.AuthMethod, kind stri
 func TestElicitedAnswer_RecordsTheSealedRequestAndTheAssertedResponder(t *testing.T) {
 	principal := capturedPrincipal(t)
 
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, principal.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, principal.AccountID)
 
 	rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
 	ctx := capability.WithAssertions(context.Background(), capability.Assertions{Traceparent: "tp-1", SessionRef: "sess-1"})
-	result := acceptElicitedAnswer(ctx, rec, openerOf(sealer), fixedNow, principal, elicitedAnswer{
-		RequestState:   sealed,
-		InputResponses: elicit("accept", permissionResponder("alice")),
-		Tool:           answerTool,
-		ArgsDigest:     base.ArgsDigest,
-	})
+	result := f.answer(ctx, rec, principal, elicit("accept", permissionResponder("alice")), nil)
 	if result.Err != nil {
 		t.Fatalf("acceptElicitedAnswer: Err = %v, want nil", result.Err)
 	}
@@ -348,20 +379,10 @@ func TestElicitedAnswer_RecordsTheSealedRequestAndTheAssertedResponder(t *testin
 
 func TestElicitedAnswer_DeclineRecordsADenial(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateDenied, PlanHash: answerPlanHash}}
-	result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-		RequestState:   sealed,
-		InputResponses: elicit("decline", permissionResponder("bob")),
-		Tool:           answerTool,
-		ArgsDigest:     base.ArgsDigest,
-	})
+	result := f.answer(context.Background(), rec, p, elicit("decline", permissionResponder("bob")), nil)
 	if result.Err != nil {
 		t.Fatalf("Err = %v, want nil", result.Err)
 	}
@@ -386,14 +407,8 @@ func TestElicitedAnswer_DeclineRecordsADenial(t *testing.T) {
 
 func TestElicitedAnswer_RefusesAnUnboundOrTamperedState(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	otherSealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint (other): %v", err)
-	}
+	sealer := mintSealer(t)
+	otherSealer := mintSealer(t)
 	base := sealState(t, p.AccountID)
 
 	otherArgsDigest := digestOf(t, `{"operation":"service.restart","args":{"unit":"php-fpm"}}`)
@@ -530,12 +545,7 @@ func TestElicitedAnswer_RefusesAnUnboundOrTamperedState(t *testing.T) {
 
 func TestElicitedAnswer_RequiresExactlyOneResponseForTheSealedRequest(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	cases := []struct {
 		name        string
@@ -580,12 +590,7 @@ func TestElicitedAnswer_RequiresExactlyOneResponseForTheSealedRequest(t *testing
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recordingAnswerer{}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: tc.responses,
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, tc.responses, nil)
 			if result.Outcome != elicitedRefused {
 				t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 			}
@@ -617,10 +622,7 @@ func TestElicitedAnswer_ArgsDigestMatchesEmissionOverTheTypedInput(t *testing.T)
 
 	t.Run("run_operation", func(t *testing.T) {
 		typedIn := runOperationInput{Operation: "service.restart", Args: map[string]string{"unit": "nginx"}}
-		sealer, err := requeststate.Mint()
-		if err != nil {
-			t.Fatalf("Mint: %v", err)
-		}
+		sealer := mintSealer(t)
 		base := requeststate.State{
 			AccountID:  p.AccountID,
 			RequestID:  answerRequestID,
@@ -680,10 +682,7 @@ func TestElicitedAnswer_ArgsDigestMatchesEmissionOverTheTypedInput(t *testing.T)
 	t.Run("raw_exec: an omitted-vs-zero field diverges from the typed re-marshal", func(t *testing.T) {
 		const rawExecTool = "raw_exec"
 		typedIn := rawExecInput{Argv: []string{"systemctl", "restart", "nginx"}}
-		sealer, err := requeststate.Mint()
-		if err != nil {
-			t.Fatalf("Mint: %v", err)
-		}
+		sealer := mintSealer(t)
 		base := requeststate.State{
 			AccountID:  p.AccountID,
 			RequestID:  answerRequestID,
@@ -727,20 +726,10 @@ func TestElicitedAnswer_ArgsDigestMatchesEmissionOverTheTypedInput(t *testing.T)
 
 func TestElicitedAnswer_RefusesUpFrontWithoutADeciderOrAStoredAccount(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	t.Run("nil decider", func(t *testing.T) {
-		result := acceptElicitedAnswer(context.Background(), nil, openerOf(sealer), fixedNow, p, elicitedAnswer{
-			RequestState:   sealed,
-			InputResponses: elicit("accept", permissionResponder("alice")),
-			Tool:           answerTool,
-			ArgsDigest:     base.ArgsDigest,
-		})
+		result := f.answer(context.Background(), nil, p, elicit("accept", permissionResponder("alice")), nil)
 		if result.Outcome != elicitedRefused {
 			t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 		}
@@ -756,12 +745,7 @@ func TestElicitedAnswer_RefusesUpFrontWithoutADeciderOrAStoredAccount(t *testing
 		noAccount := p
 		noAccount.AccountID = ""
 		rec := &recordingAnswerer{}
-		result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, noAccount, elicitedAnswer{
-			RequestState:   sealed,
-			InputResponses: elicit("accept", permissionResponder("alice")),
-			Tool:           answerTool,
-			ArgsDigest:     base.ArgsDigest,
-		})
+		result := f.answer(context.Background(), rec, noAccount, elicit("accept", permissionResponder("alice")), nil)
 		if result.Outcome != elicitedRefused {
 			t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 		}
@@ -820,12 +804,7 @@ func unusableAnswerRows() []struct {
 // Proves AP-87, AP-48.
 func TestElicitedAnswer_OnAnotherSessionAnUnusableAnswerIsAMachineSelfDecision(t *testing.T) {
 	p := principalAs(capturedPrincipal(t), capability.AuthMethodOAuth, "machine")
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 	wantText := errNoNamedApprover.Error()
 
 	rows := append(unusableAnswerRows(), struct {
@@ -837,12 +816,7 @@ func TestElicitedAnswer_OnAnotherSessionAnUnusableAnswerIsAMachineSelfDecision(t
 	for _, tc := range rows {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recordingAnswerer{}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit(tc.action, tc.meta),
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, elicit(tc.action, tc.meta), nil)
 			if result.Outcome != elicitedRefused {
 				t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 			}
@@ -860,13 +834,7 @@ func TestElicitedAnswer_OnAnotherSessionAnUnusableAnswerIsAMachineSelfDecision(t
 
 	t.Run("a valid permission responder with replayed-from in CallMeta only", func(t *testing.T) {
 		rec := &recordingAnswerer{}
-		result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-			RequestState:   sealed,
-			InputResponses: elicit("accept", permissionResponder("alice")),
-			CallMeta:       sdkmcp.Meta{replayedFromMetaKey: "req-earlier"},
-			Tool:           answerTool,
-			ArgsDigest:     base.ArgsDigest,
-		})
+		result := f.answer(context.Background(), rec, p, elicit("accept", permissionResponder("alice")), sdkmcp.Meta{replayedFromMetaKey: "req-earlier"})
 		if result.Outcome != elicitedRefused {
 			t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 		}
@@ -888,19 +856,13 @@ func TestElicitedAnswer_OnAnotherSessionAnUnusableAnswerIsAMachineSelfDecision(t
 func TestElicitedAnswer_OnATokenSessionAnUnusableAnswerIsRefusedAccurately(t *testing.T) {
 	human := principalAs(capturedPrincipal(t), capability.AuthMethodAPIToken, capability.PrincipalKindHuman)
 	machine := principalAs(capturedPrincipal(t), capability.AuthMethodAPIToken, "machine")
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, human.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, human.AccountID)
 	wantText := errUnusableAnswer.Error()
 
 	check := func(t *testing.T, p capability.Principal, in elicitedAnswer) {
 		t.Helper()
 		rec := &recordingAnswerer{}
-		in.RequestState, in.Tool, in.ArgsDigest = sealed, answerTool, base.ArgsDigest
-		result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, in)
+		result := f.answer(context.Background(), rec, p, in.InputResponses, in.CallMeta)
 		if result.Outcome != elicitedRefused {
 			t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 		}
@@ -949,22 +911,12 @@ func TestElicitedAnswer_OnATokenSessionAnUnusableAnswerIsRefusedAccurately(t *te
 // Proves AP-10.
 func TestElicitedAnswer_RefusesRatherThanTruncatesAMalformedResponder(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	call := func(t *testing.T, username string) (elicitedAnswerResult, *recordingAnswerer) {
 		t.Helper()
 		rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
-		result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-			RequestState:   sealed,
-			InputResponses: elicit("accept", permissionResponder(username)),
-			Tool:           answerTool,
-			ArgsDigest:     base.ArgsDigest,
-		})
+		result := f.answer(context.Background(), rec, p, elicit("accept", permissionResponder(username)), nil)
 		return result, rec
 	}
 
@@ -1086,10 +1038,6 @@ func callMetaNamed(name string) sdkmcp.Meta {
 // never the name, decides this (AP-86).
 func TestElicitedAnswer_OAuthHumanSessionAnswerIsTheHumansVerifiedDecision(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
 
 	cases := []struct {
 		name     string
@@ -1100,8 +1048,7 @@ func TestElicitedAnswer_OAuthHumanSessionAnswerIsTheHumansVerifiedDecision(t *te
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			base := sealState(t, p.AccountID)
-			sealed := sealWith(t, sealer, base, nil)
+			f := newAnswerFixture(t, p.AccountID)
 
 			const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 			ctx := capability.WithAssertions(context.Background(), capability.Assertions{
@@ -1110,13 +1057,7 @@ func TestElicitedAnswer_OAuthHumanSessionAnswerIsTheHumansVerifiedDecision(t *te
 			})
 
 			rec := &recordingAnswerer{resp: inBandDecisionBy(approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash, JobID: "job-verified-1"}, p.AccountID, true)}
-			result := acceptElicitedAnswer(ctx, rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit("accept", nil),
-				CallMeta:       tc.callMeta,
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(ctx, rec, p, elicit("accept", nil), tc.callMeta)
 			if result.Err != nil {
 				t.Fatalf("Err = %v, want nil", result.Err)
 			}
@@ -1161,10 +1102,6 @@ func TestElicitedAnswer_OAuthHumanSessionAnswerIsTheHumansVerifiedDecision(t *te
 // declared client name.
 func TestElicitedAnswer_OAuthHumanSessionDeclineIsADenial(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
 
 	cases := []struct {
 		name     string
@@ -1175,17 +1112,10 @@ func TestElicitedAnswer_OAuthHumanSessionDeclineIsADenial(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			base := sealState(t, p.AccountID)
-			sealed := sealWith(t, sealer, base, nil)
+			f := newAnswerFixture(t, p.AccountID)
 
 			rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateDenied, PlanHash: answerPlanHash}}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit("decline", nil),
-				CallMeta:       tc.callMeta,
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, elicit("decline", nil), tc.callMeta)
 			if result.Err != nil {
 				t.Fatalf("Err = %v, want nil", result.Err)
 			}
@@ -1212,21 +1142,10 @@ func TestElicitedAnswer_OAuthHumanSessionDeclineIsADenial(t *testing.T) {
 // even on a qualifying OAuth human session.
 func TestElicitedAnswer_OAuthHumanSessionCancelIsRefusedAsToday(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	rec := &recordingAnswerer{}
-	result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-		RequestState:   sealed,
-		InputResponses: elicit("cancel", nil),
-		CallMeta:       claudeCodeCallMeta(),
-		Tool:           answerTool,
-		ArgsDigest:     base.ArgsDigest,
-	})
+	result := f.answer(context.Background(), rec, p, elicit("cancel", nil), claudeCodeCallMeta())
 	if result.Outcome != elicitedRefused {
 		t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 	}
@@ -1247,10 +1166,6 @@ func TestElicitedAnswer_OAuthHumanSessionCancelIsRefusedAsToday(t *testing.T) {
 // Proves AP-10.
 func TestElicitedAnswer_ResponderOnAnOAuthHumanSessionIsIgnored(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
 
 	responderShapes := []struct {
 		name string
@@ -1274,17 +1189,10 @@ func TestElicitedAnswer_ResponderOnAnOAuthHumanSessionIsIgnored(t *testing.T) {
 		t.Run(cm.name, func(t *testing.T) {
 			for _, rs := range responderShapes {
 				t.Run(rs.name, func(t *testing.T) {
-					base := sealState(t, p.AccountID)
-					sealed := sealWith(t, sealer, base, nil)
+					f := newAnswerFixture(t, p.AccountID)
 
 					rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
-					result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-						RequestState:   sealed,
-						InputResponses: elicit("accept", rs.meta),
-						CallMeta:       cm.callMeta,
-						Tool:           answerTool,
-						ArgsDigest:     base.ArgsDigest,
-					})
+					result := f.answer(context.Background(), rec, p, elicit("accept", rs.meta), cm.callMeta)
 					if result.Err != nil {
 						t.Fatalf("Err = %v, want nil", result.Err)
 					}
@@ -1317,10 +1225,6 @@ func TestElicitedAnswer_ResponderOnAnOAuthHumanSessionIsIgnored(t *testing.T) {
 // varies.
 func TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
 
 	cases := []struct {
 		name     string
@@ -1334,17 +1238,10 @@ func TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			base := sealState(t, p.AccountID)
-			sealed := sealWith(t, sealer, base, nil)
+			f := newAnswerFixture(t, p.AccountID)
 
 			rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit("accept", nil),
-				CallMeta:       tc.callMeta,
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, elicit("accept", nil), tc.callMeta)
 			if result.Err != nil {
 				t.Fatalf("Err = %v, want nil", result.Err)
 			}
@@ -1365,18 +1262,11 @@ func TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName(t *testing.T) {
 	}
 
 	t.Run(`"claude-code" present only in the ElicitResult's own _meta is still verified`, func(t *testing.T) {
-		base := sealState(t, p.AccountID)
-		sealed := sealWith(t, sealer, base, nil)
+		f := newAnswerFixture(t, p.AccountID)
 
 		rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
 		resultMeta := sdkmcp.Meta{sdkmcp.MetaKeyClientInfo: map[string]any{"name": "claude-code", "version": "1"}}
-		result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-			RequestState:   sealed,
-			InputResponses: elicit("accept", resultMeta),
-			CallMeta:       nil,
-			Tool:           answerTool,
-			ArgsDigest:     base.ArgsDigest,
-		})
+		result := f.answer(context.Background(), rec, p, elicit("accept", resultMeta), nil)
 		if result.Err != nil {
 			t.Fatalf("Err = %v, want nil", result.Err)
 		}
@@ -1390,8 +1280,7 @@ func TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName(t *testing.T) {
 	})
 
 	t.Run("a replay marker is refused", func(t *testing.T) {
-		base := sealState(t, p.AccountID)
-		sealed := sealWith(t, sealer, base, nil)
+		f := newAnswerFixture(t, p.AccountID)
 
 		cases := []struct {
 			name     string
@@ -1405,13 +1294,7 @@ func TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName(t *testing.T) {
 				rec := &recordingAnswerer{}
 				callMeta := tc.callMeta
 				callMeta[replayedFromMetaKey] = "req-earlier"
-				result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-					RequestState:   sealed,
-					InputResponses: elicit("accept", nil),
-					CallMeta:       callMeta,
-					Tool:           answerTool,
-					ArgsDigest:     base.ArgsDigest,
-				})
+				result := f.answer(context.Background(), rec, p, elicit("accept", nil), callMeta)
 				if result.Outcome != elicitedRefused {
 					t.Errorf("Outcome = %v, want elicitedRefused", result.Outcome)
 				}
@@ -1435,10 +1318,6 @@ func TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName(t *testing.T) {
 // Proves AP-87, AP-79, AP-86.
 func TestElicitedAnswer_TheSessionDecidesWhatAResponderIsFor(t *testing.T) {
 	base0 := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
 	infoGate := sdkmcp.Meta{responderMetaKey: map[string]any{"gate": "information", "username": "alice"}}
 
 	cases := []struct {
@@ -1472,17 +1351,10 @@ func TestElicitedAnswer_TheSessionDecidesWhatAResponderIsFor(t *testing.T) {
 	for _, tc := range cases {
 		for _, cm := range callMetaCases {
 			t.Run(tc.name+", "+cm.name, func(t *testing.T) {
-				base := sealState(t, base0.AccountID)
-				sealed := sealWith(t, sealer, base, nil)
+				f := newAnswerFixture(t, base0.AccountID)
 
 				rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
-				result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, tc.p, elicitedAnswer{
-					RequestState:   sealed,
-					InputResponses: elicit("accept", tc.meta),
-					CallMeta:       cm.callMeta,
-					Tool:           answerTool,
-					ArgsDigest:     base.ArgsDigest,
-				})
+				result := f.answer(context.Background(), rec, tc.p, elicit("accept", tc.meta), cm.callMeta)
 				calls := rec.calls()
 				if tc.wantErr != nil {
 					if !errors.Is(result.Err, tc.wantErr) {
@@ -1518,21 +1390,11 @@ func TestElicitedAnswer_TheSessionDecidesWhatAResponderIsFor(t *testing.T) {
 // Proves AP-87.
 func TestElicitedAnswer_AStrayOnBehalfOfHeaderNeverReachesTheAssertedLane(t *testing.T) {
 	p := principalAs(capturedPrincipal(t), capability.AuthMethodAPIToken, capability.PrincipalKindHuman)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	rec := &recordingAnswerer{resp: approval.Request{ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash}}
 	ctx := capability.WithAssertions(context.Background(), capability.Assertions{OnBehalfOf: "mallory", SessionRef: "keep"})
-	result := acceptElicitedAnswer(ctx, rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-		RequestState:   sealed,
-		InputResponses: elicit("accept", nil),
-		Tool:           answerTool,
-		ArgsDigest:     base.ArgsDigest,
-	})
+	result := f.answer(ctx, rec, p, elicit("accept", nil), nil)
 	if result.Err != nil {
 		t.Fatalf("Err = %v, want nil", result.Err)
 	}
@@ -1558,10 +1420,6 @@ func TestElicitedAnswer_AStrayOnBehalfOfHeaderNeverReachesTheAssertedLane(t *tes
 // (TestDecideApproval_InBandHumanWithNoAssertedApproverIsVerified).
 func TestElicitedAnswer_VerifiedFormMeetsTheSameRefusals(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
 
 	cases := []struct {
 		name         string
@@ -1594,17 +1452,10 @@ func TestElicitedAnswer_VerifiedFormMeetsTheSameRefusals(t *testing.T) {
 		t.Run(cm.name, func(t *testing.T) {
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					base := sealState(t, p.AccountID)
-					sealed := sealWith(t, sealer, base, nil)
+					f := newAnswerFixture(t, p.AccountID)
 
 					rec := &recordingAnswerer{resp: tc.resp, err: tc.err}
-					result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-						RequestState:   sealed,
-						InputResponses: elicit(tc.action, nil),
-						CallMeta:       cm.callMeta,
-						Tool:           answerTool,
-						ArgsDigest:     base.ArgsDigest,
-					})
+					result := f.answer(context.Background(), rec, p, elicit(tc.action, nil), cm.callMeta)
 					if result.Outcome != tc.wantOutcome {
 						t.Errorf("Outcome = %v, want %v", result.Outcome, tc.wantOutcome)
 					}
@@ -1632,21 +1483,10 @@ func TestElicitedAnswer_VerifiedFormMeetsTheSameRefusals(t *testing.T) {
 // OnBehalfOf for the first time under AP-79.
 func TestElicitedAnswer_FailureAfterAVerifiedDecisionMayHaveBeenRecorded(t *testing.T) {
 	p := oauthHumanPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	rec := &recordingAnswerer{err: errors.New("audit write failed")}
-	result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-		RequestState:   sealed,
-		InputResponses: elicit("accept", nil),
-		CallMeta:       gleipnirCallMeta(),
-		Tool:           answerTool,
-		ArgsDigest:     base.ArgsDigest,
-	})
+	result := f.answer(context.Background(), rec, p, elicit("accept", nil), gleipnirCallMeta())
 	if !result.answererReached {
 		t.Fatal("answererReached = false, want true — the decider WAS called")
 	}
@@ -1665,12 +1505,7 @@ func TestElicitedAnswer_FailureAfterAVerifiedDecisionMayHaveBeenRecorded(t *test
 
 func TestElicitedAnswer_ClassifiesEveryOutcome(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	future := fixedNow.Add(time.Hour)
 	past := fixedNow.Add(-time.Hour)
@@ -1862,12 +1697,7 @@ func TestElicitedAnswer_ClassifiesEveryOutcome(t *testing.T) {
 			if tc.decline {
 				action = "decline"
 			}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit(action, permissionResponder("alice")),
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, elicit(action, permissionResponder("alice")), nil)
 
 			if result.Outcome != tc.wantOutcome {
 				t.Errorf("Outcome = %v, want %v (Err = %v)", result.Outcome, tc.wantOutcome, result.Err)
@@ -1942,12 +1772,7 @@ func TestElicitedAnswer_ARefusedDecisionExposesOnlyStateJobAndDeadline(t *testin
 
 	t.Run("behavioural: another approver's detail never renders", func(t *testing.T) {
 		p := capturedPrincipal(t)
-		sealer, err := requeststate.Mint()
-		if err != nil {
-			t.Fatalf("Mint: %v", err)
-		}
-		base := sealState(t, p.AccountID)
-		sealed := sealWith(t, sealer, base, nil)
+		f := newAnswerFixture(t, p.AccountID)
 
 		expiresAt := fixedNow.Add(time.Hour)
 		leaky := approval.Request{
@@ -1963,12 +1788,7 @@ func TestElicitedAnswer_ARefusedDecisionExposesOnlyStateJobAndDeadline(t *testin
 		}
 		rec := scriptedAnswerer{resp: leaky, err: approval.ErrNotPending}
 
-		result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-			RequestState:   sealed,
-			InputResponses: elicit("decline", permissionResponder("alice")),
-			Tool:           answerTool,
-			ArgsDigest:     base.ArgsDigest,
-		})
+		result := f.answer(context.Background(), rec, p, elicit("decline", permissionResponder("alice")), nil)
 
 		rendered := fmt.Sprintf("%+v", result)
 		for _, secret := range []string{"carol", "Carol Private", "private note", "dana", "secret-summary"} {
@@ -2403,12 +2223,7 @@ func TestNextStepConstants_CarryNoReviewerReferences(t *testing.T) {
 
 func TestElicitedAnswer_RendersTheChannelTheCapabilityLayerRecorded(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	decisionBy := func(accountID string, ch approval.Channel) approval.Decision {
 		return approval.Decision{AccountID: accountID, Approve: true, Channel: ch}
@@ -2430,12 +2245,7 @@ func TestElicitedAnswer_RendersTheChannelTheCapabilityLayerRecorded(t *testing.T
 			rec := &recordingAnswerer{resp: approval.Request{
 				ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash, Decisions: tc.decisions,
 			}}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit("accept", permissionResponder("alice")),
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, elicit("accept", permissionResponder("alice")), nil)
 			if result.Err != nil {
 				t.Fatalf("Err = %v, want nil", result.Err)
 			}
@@ -2453,12 +2263,7 @@ func TestElicitedAnswer_RendersTheChannelTheCapabilityLayerRecorded(t *testing.T
 // Proves AP-88.
 func TestElicitedAnswer_DecisionOutputNamesHowTheDeciderWasIdentified(t *testing.T) {
 	p := capturedPrincipal(t)
-	sealer, err := requeststate.Mint()
-	if err != nil {
-		t.Fatalf("Mint: %v", err)
-	}
-	base := sealState(t, p.AccountID)
-	sealed := sealWith(t, sealer, base, nil)
+	f := newAnswerFixture(t, p.AccountID)
 
 	for _, by := range []approval.IdentifiedBy{
 		approval.IdentifiedByOAuthSession, approval.IdentifiedByAPITokenSession,
@@ -2469,12 +2274,7 @@ func TestElicitedAnswer_DecisionOutputNamesHowTheDeciderWasIdentified(t *testing
 				ID: answerRequestID, State: approval.StateApproved, PlanHash: answerPlanHash,
 				Decisions: []approval.Decision{{AccountID: p.AccountID, Approve: true, Channel: approval.ChannelInBand, IdentifiedBy: by}},
 			}}
-			result := acceptElicitedAnswer(context.Background(), rec, openerOf(sealer), fixedNow, p, elicitedAnswer{
-				RequestState:   sealed,
-				InputResponses: elicit("accept", nil),
-				Tool:           answerTool,
-				ArgsDigest:     base.ArgsDigest,
-			})
+			result := f.answer(context.Background(), rec, p, elicit("accept", nil), nil)
 			if result.Err != nil {
 				t.Fatalf("Err = %v, want nil", result.Err)
 			}
