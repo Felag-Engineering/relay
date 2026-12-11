@@ -45,12 +45,33 @@ import (
 // OAuth JWT — whichever the calling test needs.
 func connectClaudeCode(t *testing.T, f *relayFixture, credential string) *sdkmcp.ClientSession {
 	t.Helper()
+	return connectClaudeCodeOver(t, f, f.ClientFor(credential))
+}
+
+// connectClaudeCodeOver is connectClaudeCode over httpClient, for a test that
+// alters the transport the session's requests travel.
+func connectClaudeCodeOver(t *testing.T, f *relayFixture, httpClient *http.Client) *sdkmcp.ClientSession {
+	t.Helper()
 	opts := relaytest.ElicitingClientOptions()
 	opts.Capabilities.Elicitation.URL = &sdkmcp.URLElicitationCapabilities{}
-	return relaytest.ConnectWithOptions(t, f.ControlBase, f.ClientFor(credential), relaytest.ConnectOptions{
+	return relaytest.ConnectWithOptions(t, f.ControlBase, httpClient, relaytest.ConnectOptions{
 		Client:     opts,
 		ClientName: relaytest.ClaudeCodeClientName,
 	})
+}
+
+// connectFunc opens an eliciting session for credential, as connectClaudeCode
+// and connectEliciting do.
+type connectFunc func(t *testing.T, f *relayFixture, credential string) *sdkmcp.ClientSession
+
+// startOAuthRelayAs starts the OAuth elicitation fixture, gating every mutate,
+// with one admin Account of kind. It returns the Account's stored ID and an
+// IdP-issued token for it.
+func startOAuthRelayAs(t *testing.T, name string, kind accounts.Kind) (f *relayFixture, accountID, token string) {
+	t.Helper()
+	f, idp := startOAuthElicitingRelay(t, gateAllMutates)
+	accountID = createAccount(t, f, name, kind, accounts.RoleAdmin)
+	return f, accountID, idp.token(t, name)
 }
 
 // answerWithNoResponder retries the parked call with action and NO
@@ -142,9 +163,8 @@ func TestMCPElicitation_AnyElicitingClientIsAskedOnAnySession(t *testing.T) {
 	})
 
 	t.Run("OAuth session of a human Account", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-		askApproval(t, connectNamed(t, f, idp.token(t, "hana"), ""), restartNginxArgs())
+		f, _, token := startOAuthRelayAs(t, "hana", accounts.KindHuman)
+		askApproval(t, connectNamed(t, f, token, ""), restartNginxArgs())
 	})
 
 	t.Run("a client advertising no elicitation is not asked", func(t *testing.T) {
@@ -172,9 +192,7 @@ func TestMCPElicitation_ClaudeCodeOnAnAPITokenSessionIsAskedAndItsAnswerCounts(t
 
 	q, qid, _, _ := askApproval(t, session, restartNginxArgs())
 	res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "accept")
-	if res.NeedsInput() || res.IsError {
-		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-	}
+	requireAnswered(t, res)
 	var out mcp.RunOrPlanOutput
 	relaytest.DecodeToolJSON(t, res, &out)
 	if out.JobID == "" {
@@ -193,9 +211,7 @@ func TestMCPElicitation_ClaudeCodeOnAnAPITokenSessionIsAskedAndItsAnswerCounts(t
 //
 // Proves AP-86, AP-87, AP-79.
 func TestMCPElicitation_ClaudeCodeOnAMachineOAuthSessionIsAskedButNeedsAResponder(t *testing.T) {
-	f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-	createAccount(t, f, "bot", accounts.KindMachine, accounts.RoleAdmin)
-	token := idp.token(t, "bot")
+	f, _, token := startOAuthRelayAs(t, "bot", accounts.KindMachine)
 	session := connectClaudeCode(t, f, token)
 
 	q, qid, requestID, _ := askApproval(t, session, sshdRestartArgs())
@@ -208,9 +224,7 @@ func TestMCPElicitation_ClaudeCodeOnAMachineOAuthSessionIsAskedButNeedsAResponde
 	}
 
 	res := answerAsResponder(t, session, sshdRestartArgs(), q, qid, "accept")
-	if res.NeedsInput() || res.IsError {
-		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-	}
+	requireAnswered(t, res)
 	decisions := decisionRecordsFor(t, f, requestID)
 	if len(decisions) != 1 || decisions[0].Attribution.Asserted.OnBehalfOf != elicitResponderUsername {
 		t.Fatalf("decision records = %+v, want one asserting %q", decisions, elicitResponderUsername)
@@ -220,27 +234,19 @@ func TestMCPElicitation_ClaudeCodeOnAMachineOAuthSessionIsAskedButNeedsAResponde
 	}
 }
 
-// TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecision
-// is AP-79's headline e2e proof: a claude-code accept/decline with no
-// responder assertion, on an OAuth session of a human Account, is recorded
-// as that human's own verified in-band decision — approved dispatches, a
-// denial is terminal, and nothing lands in the asserted lane either way,
-// even when the caller sends a stray X-Relay-On-Behalf-Of header. The human
-// answers the park their own session created, which a human may do (AP-11).
-//
-// Proves AP-79, AP-11.
-func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecision(t *testing.T) {
+// verifiedHumanDecisionSubtests runs AP-79's accept and decline proofs on an
+// OAuth session of a human Account opened by connect, each on a fresh fixture:
+// an answer with no responder is the human's own verified in-band decision,
+// with nothing in the asserted lane.
+func verifiedHumanDecisionSubtests(t *testing.T, connect connectFunc) {
+	t.Helper()
 	t.Run("accept dispatches, verified as the human, nothing asserted", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		accountID := createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-		token := idp.token(t, "hana")
-		session := connectClaudeCode(t, f, token)
+		f, accountID, token := startOAuthRelayAs(t, "hana", accounts.KindHuman)
+		session := connect(t, f, token)
 
 		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 		res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "accept")
-		if res.NeedsInput() || res.IsError {
-			t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-		}
+		requireAnswered(t, res)
 
 		var out mcp.RunOrPlanOutput
 		relaytest.DecodeToolJSON(t, res, &out)
@@ -254,11 +260,7 @@ func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecisi
 			t.Errorf("Decision = %+v, want approved/in-band/empty on_behalf_of", out.Decision)
 		}
 
-		decisions := decisionRecordsFor(t, f, requestID)
-		if len(decisions) != 1 {
-			t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-		}
-		d := decisions[0]
+		d := decisionRecordFor(t, f, requestID)
 		if d.DecisionChannel != "in-band" {
 			t.Errorf("DecisionChannel = %q, want in-band", d.DecisionChannel)
 		}
@@ -285,19 +287,12 @@ func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecisi
 	})
 
 	t.Run("decline is a terminal denial, nothing asserted", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		accountID := createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-		token := idp.token(t, "hana")
-		session := connectClaudeCode(t, f, token)
+		f, accountID, token := startOAuthRelayAs(t, "hana", accounts.KindHuman)
+		session := connect(t, f, token)
 
 		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 		res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "decline")
-		if res.IsError {
-			t.Fatalf("decline: IsError = true, content=%+v", res.Content)
-		}
-		if res.NeedsInput() {
-			t.Fatalf("decline: NeedsInput() = true, want false")
-		}
+		requireAnswered(t, res)
 
 		var out mcp.RunOrPlanOutput
 		relaytest.DecodeToolJSON(t, res, &out)
@@ -311,11 +306,7 @@ func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecisi
 			t.Errorf("JobID = %q, want empty", out.JobID)
 		}
 
-		decisions := decisionRecordsFor(t, f, requestID)
-		if len(decisions) != 1 {
-			t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-		}
-		d := decisions[0]
+		d := decisionRecordFor(t, f, requestID)
 		if d.ApprovalAnswer != audit.ApprovalAnswerDenied {
 			t.Errorf("ApprovalAnswer = %q, want %q", d.ApprovalAnswer, audit.ApprovalAnswerDenied)
 		}
@@ -333,26 +324,30 @@ func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecisi
 			t.Errorf("approval state = %q, want denied", got.State)
 		}
 	})
+}
+
+// TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecision
+// is AP-79's headline e2e proof: a claude-code accept/decline with no
+// responder assertion, on an OAuth session of a human Account, is recorded
+// as that human's own verified in-band decision — approved dispatches, a
+// denial is terminal, and nothing lands in the asserted lane either way,
+// even when the caller sends a stray X-Relay-On-Behalf-Of header. The human
+// answers the park their own session created, which a human may do (AP-11).
+//
+// Proves AP-79, AP-11.
+func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecision(t *testing.T) {
+	verifiedHumanDecisionSubtests(t, connectClaudeCode)
 
 	t.Run("a stray X-Relay-On-Behalf-Of header still records nothing asserted", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		accountID := createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-		token := idp.token(t, "hana")
+		f, accountID, token := startOAuthRelayAs(t, "hana", accounts.KindHuman)
 
 		headerClient := f.ClientFor(token)
 		headerClient.Transport = onBehalfOfRoundTripper{base: headerClient.Transport, value: "mallory"}
-		opts := relaytest.ElicitingClientOptions()
-		opts.Capabilities.Elicitation.URL = &sdkmcp.URLElicitationCapabilities{}
-		session := relaytest.ConnectWithOptions(t, f.ControlBase, headerClient, relaytest.ConnectOptions{
-			Client:     opts,
-			ClientName: relaytest.ClaudeCodeClientName,
-		})
+		session := connectClaudeCodeOver(t, f, headerClient)
 
 		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 		res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "accept")
-		if res.NeedsInput() || res.IsError {
-			t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-		}
+		requireAnswered(t, res)
 
 		var out mcp.RunOrPlanOutput
 		relaytest.DecodeToolJSON(t, res, &out)
@@ -360,15 +355,12 @@ func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecisi
 			t.Errorf("Decision = %+v, want empty on_behalf_of despite the stray header", out.Decision)
 		}
 
-		decisions := decisionRecordsFor(t, f, requestID)
-		if len(decisions) != 1 {
-			t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
+		d := decisionRecordFor(t, f, requestID)
+		if d.Attribution.Asserted.OnBehalfOf != "" {
+			t.Errorf("Asserted.OnBehalfOf = %q, want empty — the header must be cleared, not recorded", d.Attribution.Asserted.OnBehalfOf)
 		}
-		if decisions[0].Attribution.Asserted.OnBehalfOf != "" {
-			t.Errorf("Asserted.OnBehalfOf = %q, want empty — the header must be cleared, not recorded", decisions[0].Attribution.Asserted.OnBehalfOf)
-		}
-		if decisions[0].Attribution.Verified.AccountID != accountID {
-			t.Errorf("Verified.AccountID = %q, want %q", decisions[0].Attribution.Verified.AccountID, accountID)
+		if d.Attribution.Verified.AccountID != accountID {
+			t.Errorf("Verified.AccountID = %q, want %q", d.Attribution.Verified.AccountID, accountID)
 		}
 	})
 }
@@ -384,9 +376,8 @@ func TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecisi
 func TestMCPElicitation_SpoofedClientNamesEarnNothingBeyondBeingAsked(t *testing.T) {
 	for _, name := range []string{relaytest.ClaudeCodeClientName, relaytest.GleipnirClientName, ""} {
 		t.Run("machine OAuth session, name "+name, func(t *testing.T) {
-			f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-			createAccount(t, f, "bot", accounts.KindMachine, accounts.RoleAdmin)
-			session := connectNamed(t, f, idp.token(t, "bot"), name)
+			f, _, token := startOAuthRelayAs(t, "bot", accounts.KindMachine)
+			session := connectNamed(t, f, token, name)
 
 			q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 			before := auditLen(t, f)
@@ -445,26 +436,20 @@ func TestMCPElicitation_SpoofedClientNamesEarnNothingBeyondBeingAsked(t *testing
 func TestMCPElicitation_ResponderOnAnOAuthHumanSessionIsIgnored(t *testing.T) {
 	connectors := []struct {
 		name    string
-		connect func(t *testing.T, f *relayFixture, token string) *sdkmcp.ClientSession
+		connect connectFunc
 	}{
-		{"claude-code session", func(t *testing.T, f *relayFixture, token string) *sdkmcp.ClientSession {
-			return connectClaudeCode(t, f, token)
-		}},
+		{"claude-code session", connectClaudeCode},
 		{"gleipnir session", connectEliciting},
 	}
 
 	for _, c := range connectors {
 		t.Run(c.name, func(t *testing.T) {
-			f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-			accountID := createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-			token := idp.token(t, "hana")
+			f, accountID, token := startOAuthRelayAs(t, "hana", accounts.KindHuman)
 			session := c.connect(t, f, token)
 
 			q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 			res := answerAsResponder(t, session, restartNginxArgs(), q, qid, "accept")
-			if res.NeedsInput() || res.IsError {
-				t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-			}
+			requireAnswered(t, res)
 
 			var out mcp.RunOrPlanOutput
 			relaytest.DecodeToolJSON(t, res, &out)
@@ -475,20 +460,17 @@ func TestMCPElicitation_ResponderOnAnOAuthHumanSessionIsIgnored(t *testing.T) {
 				t.Errorf("Decision = %+v, want empty on_behalf_of — the responder is ignored on this session (AP-79)", out.Decision)
 			}
 
-			decisions := decisionRecordsFor(t, f, requestID)
-			if len(decisions) != 1 {
-				t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-			}
-			if decisions[0].Attribution.Verified.AccountID != accountID {
+			d := decisionRecordFor(t, f, requestID)
+			if d.Attribution.Verified.AccountID != accountID {
 				t.Errorf("Verified.AccountID = %q, want %q — the human's own verified Account, never the responder's",
-					decisions[0].Attribution.Verified.AccountID, accountID)
+					d.Attribution.Verified.AccountID, accountID)
 			}
-			if decisions[0].Attribution.Verified.TokenID != "" {
-				t.Errorf("Verified.TokenID = %q, want empty — this session is OAuth, not an API Token", decisions[0].Attribution.Verified.TokenID)
+			if d.Attribution.Verified.TokenID != "" {
+				t.Errorf("Verified.TokenID = %q, want empty — this session is OAuth, not an API Token", d.Attribution.Verified.TokenID)
 			}
-			if decisions[0].Attribution.Asserted.OnBehalfOf != "" {
+			if d.Attribution.Asserted.OnBehalfOf != "" {
 				t.Errorf("Asserted.OnBehalfOf = %q, want empty — never %q, the ignored responder's identity",
-					decisions[0].Attribution.Asserted.OnBehalfOf, elicitResponderUsername)
+					d.Attribution.Asserted.OnBehalfOf, elicitResponderUsername)
 			}
 		})
 	}
@@ -499,115 +481,16 @@ func TestMCPElicitation_ResponderOnAnOAuthHumanSessionIsIgnored(t *testing.T) {
 // verified too (AP-86/AP-79: the session decides, never the name) — and it
 // is FEASIBLE end to end: connectEliciting declares "gleipnir" and accepts
 // any credential, and any eliciting client is asked on any session, so an
-// OAuth human token gets a real question. Mirrors
-// TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecision's
-// assertions, with connectEliciting in place of connectClaudeCode and
-// answerWithNoResponder for the retry.
+// OAuth human token gets a real question. Runs the accept and decline subtests
+// TestMCPElicitation_ClaudeCodeOnAnOAuthHumanSessionIsTheHumansVerifiedDecision
+// runs, with connectEliciting in place of connectClaudeCode.
 //
 // Arbitrary names such as "some-other-client" are proven at the acceptance
 // seam (TestElicitedAnswer_VerifiedFormIgnoresTheDeclaredName) and, for what
 // a name earns on a token session, in
 // TestMCPElicitation_SpoofedClientNamesEarnNothingBeyondBeingAsked.
 func TestMCPElicitation_GleipnirOnAnOAuthHumanSessionIsTheHumansVerifiedDecision(t *testing.T) {
-	t.Run("accept dispatches, verified as the human, nothing asserted", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		accountID := createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-		token := idp.token(t, "hana")
-		session := connectEliciting(t, f, token)
-
-		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
-		res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "accept")
-		if res.NeedsInput() || res.IsError {
-			t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-		}
-
-		var out mcp.RunOrPlanOutput
-		relaytest.DecodeToolJSON(t, res, &out)
-		if out.JobID == "" {
-			t.Fatal("job_id is empty, want a real Job — a verified decision dispatches exactly as a named answer would")
-		}
-		if out.Decision == nil {
-			t.Fatalf("Decision is nil: %+v", out)
-		}
-		if out.Decision.State != "approved" || out.Decision.Channel != "in-band" || out.Decision.OnBehalfOf != "" {
-			t.Errorf("Decision = %+v, want approved/in-band/empty on_behalf_of", out.Decision)
-		}
-
-		decisions := decisionRecordsFor(t, f, requestID)
-		if len(decisions) != 1 {
-			t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-		}
-		d := decisions[0]
-		if d.DecisionChannel != "in-band" {
-			t.Errorf("DecisionChannel = %q, want in-band", d.DecisionChannel)
-		}
-		if d.ApprovalAnswer != audit.ApprovalAnswerApproved {
-			t.Errorf("ApprovalAnswer = %q, want %q", d.ApprovalAnswer, audit.ApprovalAnswerApproved)
-		}
-		if d.Attribution.Verified.AccountID != accountID {
-			t.Errorf("Verified.AccountID = %q, want %q — the human's own verified Account", d.Attribution.Verified.AccountID, accountID)
-		}
-		if d.Attribution.Verified.TokenID != "" {
-			t.Errorf("Verified.TokenID = %q, want empty — this session is OAuth, not an API Token", d.Attribution.Verified.TokenID)
-		}
-		if d.Attribution.Asserted.OnBehalfOf != "" {
-			t.Errorf("Asserted.OnBehalfOf = %q, want empty — nothing is written to the asserted lane", d.Attribution.Asserted.OnBehalfOf)
-		}
-
-		if got := fetchApproval(t, f, requestID); got.State != "approved" {
-			t.Errorf("approval state = %q, want approved", got.State)
-		}
-	})
-
-	t.Run("decline is a terminal denial, nothing asserted", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		accountID := createAccount(t, f, "hana", accounts.KindHuman, accounts.RoleAdmin)
-		token := idp.token(t, "hana")
-		session := connectEliciting(t, f, token)
-
-		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
-		res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "decline")
-		if res.IsError {
-			t.Fatalf("decline: IsError = true, content=%+v", res.Content)
-		}
-		if res.NeedsInput() {
-			t.Fatalf("decline: NeedsInput() = true, want false")
-		}
-
-		var out mcp.RunOrPlanOutput
-		relaytest.DecodeToolJSON(t, res, &out)
-		if out.Decision == nil {
-			t.Fatalf("Decision is nil: %+v", out)
-		}
-		if out.Decision.State != "denied" || out.Decision.Channel != "in-band" || out.Decision.OnBehalfOf != "" {
-			t.Errorf("Decision = %+v, want denied/in-band/empty on_behalf_of", out.Decision)
-		}
-		if out.JobID != "" {
-			t.Errorf("JobID = %q, want empty", out.JobID)
-		}
-
-		decisions := decisionRecordsFor(t, f, requestID)
-		if len(decisions) != 1 {
-			t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-		}
-		d := decisions[0]
-		if d.ApprovalAnswer != audit.ApprovalAnswerDenied {
-			t.Errorf("ApprovalAnswer = %q, want %q", d.ApprovalAnswer, audit.ApprovalAnswerDenied)
-		}
-		if d.Attribution.Verified.AccountID != accountID {
-			t.Errorf("Verified.AccountID = %q, want %q", d.Attribution.Verified.AccountID, accountID)
-		}
-		if d.Attribution.Asserted.OnBehalfOf != "" {
-			t.Errorf("Asserted.OnBehalfOf = %q, want empty", d.Attribution.Asserted.OnBehalfOf)
-		}
-
-		if got := len(allJobs(t, f)); got != 0 {
-			t.Errorf("Jobs = %d, want 0", got)
-		}
-		if got := fetchApproval(t, f, requestID); got.State != "denied" {
-			t.Errorf("approval state = %q, want denied", got.State)
-		}
-	})
+	verifiedHumanDecisionSubtests(t, connectEliciting)
 }
 
 // TestMCPElicitation_MachineOAuthSessionNeverTakesTheVerifiedPath is
@@ -618,9 +501,7 @@ func TestMCPElicitation_GleipnirOnAnOAuthHumanSessionIsTheHumansVerifiedDecision
 // acceptElicitedAnswer for real.
 func TestMCPElicitation_MachineOAuthSessionNeverTakesTheVerifiedPath(t *testing.T) {
 	t.Run("no responder is a machine self-decision", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		createAccount(t, f, "bot", accounts.KindMachine, accounts.RoleAdmin)
-		token := idp.token(t, "bot")
+		f, _, token := startOAuthRelayAs(t, "bot", accounts.KindMachine)
 		session := connectEliciting(t, f, token)
 
 		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
@@ -640,26 +521,19 @@ func TestMCPElicitation_MachineOAuthSessionNeverTakesTheVerifiedPath(t *testing.
 	})
 
 	t.Run("a valid responder still takes the named path (AP-87)", func(t *testing.T) {
-		f, idp := startOAuthElicitingRelay(t, gateAllMutates)
-		accountID := createAccount(t, f, "bot", accounts.KindMachine, accounts.RoleAdmin)
-		token := idp.token(t, "bot")
+		f, accountID, token := startOAuthRelayAs(t, "bot", accounts.KindMachine)
 		session := connectEliciting(t, f, token)
 
 		q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 		res := answerAsResponder(t, session, restartNginxArgs(), q, qid, "accept")
-		if res.NeedsInput() || res.IsError {
-			t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-		}
+		requireAnswered(t, res)
 
-		decisions := decisionRecordsFor(t, f, requestID)
-		if len(decisions) != 1 {
-			t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
+		d := decisionRecordFor(t, f, requestID)
+		if d.Attribution.Asserted.OnBehalfOf != elicitResponderUsername {
+			t.Errorf("Asserted.OnBehalfOf = %q, want %q — the named path", d.Attribution.Asserted.OnBehalfOf, elicitResponderUsername)
 		}
-		if decisions[0].Attribution.Asserted.OnBehalfOf != elicitResponderUsername {
-			t.Errorf("Asserted.OnBehalfOf = %q, want %q — the named path", decisions[0].Attribution.Asserted.OnBehalfOf, elicitResponderUsername)
-		}
-		if decisions[0].Attribution.Verified.AccountID != accountID {
-			t.Errorf("Verified.AccountID = %q, want %q", decisions[0].Attribution.Verified.AccountID, accountID)
+		if d.Attribution.Verified.AccountID != accountID {
+			t.Errorf("Verified.AccountID = %q, want %q", d.Attribution.Verified.AccountID, accountID)
 		}
 	})
 }
@@ -684,9 +558,7 @@ func TestMCPElicitation_HumanAPITokenSessionAnswerIsTheHumansTokenSessionDecisio
 	// asked about its own request.
 	q, qid, requestID, _ := askApproval(t, session, restartNginxArgs())
 	res := answerWithNoResponder(t, session, restartNginxArgs(), q, qid, "accept")
-	if res.NeedsInput() || res.IsError {
-		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-	}
+	requireAnswered(t, res)
 
 	var out mcp.RunOrPlanOutput
 	relaytest.DecodeToolJSON(t, res, &out)
@@ -701,15 +573,12 @@ func TestMCPElicitation_HumanAPITokenSessionAnswerIsTheHumansTokenSessionDecisio
 		t.Errorf("Decision = %+v, want approved/in-band/no on_behalf_of/api_token_session", out.Decision)
 	}
 
-	decisions := decisionRecordsFor(t, f, requestID)
-	if len(decisions) != 1 {
-		t.Fatalf("decision records = %d, want exactly 1", len(decisions))
-	}
-	if decisions[0].Attribution.Verified.TokenID == "" {
+	d := decisionRecordFor(t, f, requestID)
+	if d.Attribution.Verified.TokenID == "" {
 		t.Error("Verified.TokenID is empty, want the API Token the session used")
 	}
-	if decisions[0].Attribution.Asserted.OnBehalfOf != "" {
-		t.Errorf("Asserted.OnBehalfOf = %q, want empty", decisions[0].Attribution.Asserted.OnBehalfOf)
+	if d.Attribution.Asserted.OnBehalfOf != "" {
+		t.Errorf("Asserted.OnBehalfOf = %q, want empty", d.Attribution.Asserted.OnBehalfOf)
 	}
 	got := fetchApproval(t, f, requestID)
 	if len(got.Decisions) != 1 || !got.Decisions[0].Human || got.Decisions[0].IdentifiedBy != "api_token_session" {

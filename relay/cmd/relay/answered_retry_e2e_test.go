@@ -94,9 +94,7 @@ func TestAnsweredRetry_ApproveRunsTheJobOnce(t *testing.T) {
 	}
 
 	res := answerRetry(t, session, "run_operation", restartNginxArgs(), q.RequestState, requestID, "accept")
-	if res.NeedsInput() || res.IsError {
-		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-	}
+	requireAnswered(t, res)
 
 	var out mcp.RunOrPlanOutput
 	relaytest.DecodeToolJSON(t, res, &out)
