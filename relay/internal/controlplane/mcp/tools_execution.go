@@ -397,6 +397,94 @@ const (
 	toolRawExec      = "raw_exec"
 )
 
+// execTools holds the collaborators run_operation and raw_exec share, so the
+// two handlers run one body and neither can be handed a different seam.
+type execTools struct {
+	exec     Executor
+	results  JobResultReader
+	ask      *questioner
+	reads    ReadAuditor
+	answerer ApprovalAnswerer
+	now      func() time.Time
+}
+
+// execCall is one run_operation or raw_exec call once its own arguments are
+// read: the attributed caller, the parsed Selector and the Action. tool and in
+// are the values sealed into a question and digested on its answered retry, so
+// they are carried together and never rebuilt.
+type execCall struct {
+	tool           string
+	in             any
+	p              capability.Principal
+	sel            capability.Selector
+	act            jobs.Action
+	plan           bool
+	waitSeconds    int32
+	idempotencyKey string
+}
+
+// callerAndSelector is the opening both execution tools share: the attributed
+// Principal, refused when absent (requirePrincipal), then the parsed Selector.
+func callerAndSelector(ctx context.Context, tool, selector string) (capability.Principal, capability.Selector, error) {
+	logPrincipal(ctx, tool)
+	p, err := requirePrincipal(ctx)
+	if err != nil {
+		return capability.Principal{}, capability.Selector{}, err
+	}
+	sel, err := capability.ParseSelector(selector)
+	if err != nil {
+		return capability.Principal{}, capability.Selector{}, fmt.Errorf("invalid selector: %w", err)
+	}
+	return p, sel, nil
+}
+
+// planOrDispatch is the one body of run_operation and raw_exec past building
+// the Action, so the plan, answered-retry and park branches cannot drift
+// between the two tools.
+func (t execTools) planOrDispatch(ctx context.Context, req *sdkmcp.CallToolRequest, c execCall) (*sdkmcp.CallToolResult, RunOrPlanOutput, error) {
+	if c.plan {
+		// idempotency_key and wait_seconds are deliberately ignored here: a
+		// preflight creates nothing, no dedup entry (PF-8).
+		plan, err := planAndRender(ctx, t.exec, c.p, c.sel, c.act)
+		if err != nil {
+			return nil, RunOrPlanOutput{}, err
+		}
+		// JobID stays absent (a Plan creates no Job) and Results stays an
+		// empty array, never null — see RunOrPlanOutput.
+		return nil, RunOrPlanOutput{Results: []PerNodeResult{}, Plan: &plan}, nil
+	}
+
+	wait, err := controlplane.ResolveWaitSeconds(c.waitSeconds)
+	if err != nil {
+		return nil, RunOrPlanOutput{}, err
+	}
+	o := dispatchOpts{wait: wait, key: c.idempotencyKey}
+
+	// An answered retry decides before anything dispatches, then
+	// re-enters the pipeline at most once itself — it never falls
+	// through to the plain dispatch() call that follows. A plan=true
+	// call never reaches here (it returned above), so a retry carrying
+	// plan=true is handled as an ordinary call regardless of this
+	// check (a plan is not a park).
+	if isAnsweredRetry(t.ask, req) {
+		return t.answerThenDispatch(ctx, req, c, o)
+	}
+
+	out, parked, err := dispatch(ctx, t.exec, t.results, c.p, c.sel, c.act, o)
+	if err != nil {
+		return nil, RunOrPlanOutput{}, err
+	}
+	// A question replaces pending_approval outright: the returned
+	// CallToolResult carries InputRequests and no structuredContent, and
+	// nothing renders a park as an MCP task handle (AP-85).
+	if parked != nil {
+		if q, ok := t.ask.question(req, c.p, parked, c.tool, c.in); ok {
+			return q, RunOrPlanOutput{}, nil
+		}
+	}
+	return nil, out, nil
+}
+
 // isAnsweredRetry reports whether req is a retried tool call carrying an
 // answer to a parked approval. True only when ask is non-nil (a server that
 // never asks never accepts an answer), clientCanBeAsked(req) holds (otherwise
@@ -410,31 +498,26 @@ func isAnsweredRetry(ask *questioner, req *sdkmcp.CallToolRequest) bool {
 	return req.Params.RequestState != "" || len(req.Params.InputResponses) > 0
 }
 
-// answerThenDispatch is the one function run_operation and raw_exec both call
-// for an answered retry, so the branch cannot drift between them: it decides
-// the answer first, then re-enters the dispatch pipeline at most once. Every
-// branch returns a tool result with a decision or refusal block, never a tool
-// error, except a dispatch error after the answer was taken and the Job-bound
-// branch's unauditable read. tool and in are the same values passed to
-// dispatch and ask.question, so the checked digest cannot drift from the seal.
-func answerThenDispatch(
-	ctx context.Context, req *sdkmcp.CallToolRequest, p capability.Principal,
-	exec Executor, results JobResultReader, reads ReadAuditor, answerer ApprovalAnswerer,
-	ask *questioner, now func() time.Time, tool string, in any, sel capability.Selector, act jobs.Action, o dispatchOpts,
-) (*sdkmcp.CallToolResult, RunOrPlanOutput, error) {
-	digest, err := callArgsDigest(in)
+// answerThenDispatch is planOrDispatch's branch for an answered retry: it
+// decides the answer first, then re-enters the dispatch pipeline at most once.
+// Every branch returns a tool result with a decision or refusal block, never a
+// tool error, except a dispatch error after the answer was taken and the
+// Job-bound branch's unauditable read. c.tool and c.in are the values
+// ask.question seals, so the checked digest cannot drift from the seal.
+func (t execTools) answerThenDispatch(ctx context.Context, req *sdkmcp.CallToolRequest, c execCall, o dispatchOpts) (*sdkmcp.CallToolResult, RunOrPlanOutput, error) {
+	digest, err := callArgsDigest(c.in)
 	if err != nil {
 		return nil, RunOrPlanOutput{Results: []PerNodeResult{}, AnswerRefused: answerStateRefusedOutput()}, nil //nolint:nilerr // the refusal is the tool result; a protocol error would hide it from the AI-agent
 	}
 
-	r := acceptElicitedAnswer(ctx, answerer, ask.opener(), now(), p, elicitedAnswer{
+	r := acceptElicitedAnswer(ctx, t.answerer, t.ask.opener(), t.now(), c.p, elicitedAnswer{
 		RequestState:   req.Params.RequestState,
 		InputResponses: req.Params.InputResponses,
 		CallMeta:       req.Params.GetMeta(),
-		Tool:           tool,
+		Tool:           c.tool,
 		ArgsDigest:     digest,
 	})
-	slog.Debug("mcp: answered retry", "tool", tool, "request_id", r.RequestID, "outcome", r.Outcome)
+	slog.Debug("mcp: answered retry", "tool", c.tool, "request_id", r.RequestID, "outcome", r.Outcome)
 
 	switch r.Outcome {
 	case elicitedApproved, elicitedLapsed:
@@ -444,7 +527,7 @@ func answerThenDispatch(
 		// the winner's Job, so this branch cannot mint a second Job. Unlike the
 		// elicitedApprovedJobBound re-attach (AP-67), which trusts the sealed state,
 		// this claim is bounded by the deadline; past it a re-drive parks afresh (AP-25).
-		out, parked, err := dispatch(ctx, exec, results, p, sel, act, o)
+		out, parked, err := dispatch(ctx, t.exec, t.results, c.p, c.sel, c.act, o)
 		if err != nil {
 			return nil, RunOrPlanOutput{}, r.dispatchError(err)
 		}
@@ -456,7 +539,7 @@ func answerThenDispatch(
 			// decision block either way — the SDK forbids structured content
 			// alongside InputRequests — but the decision it answers is still
 			// audited and readable on the Control API.
-			if q, ok := ask.question(req, p, parked, tool, in); ok {
+			if q, ok := t.ask.question(req, c.p, parked, c.tool, c.in); ok {
 				return q, RunOrPlanOutput{}, nil
 			}
 		}
@@ -464,10 +547,10 @@ func answerThenDispatch(
 		return nil, out, nil
 
 	case elicitedApprovedJobBound:
-		if err := auditRead(ctx, reads, tool, ReadEvent{JobID: r.JobID}); err != nil {
+		if err := auditRead(ctx, t.reads, c.tool, ReadEvent{JobID: r.JobID}); err != nil {
 			return nil, RunOrPlanOutput{}, r.reattachError(err)
 		}
-		job, err := renderJob(ctx, results, r.JobID)
+		job, err := renderJob(ctx, t.results, r.JobID)
 		if err != nil {
 			return nil, RunOrPlanOutput{}, r.reattachError(err)
 		}
@@ -493,6 +576,7 @@ func answerThenDispatch(
 // so a park renders pending_approval; reads serves only the Job-bound re-attach
 // (auditRead, ADR-0025).
 func registerExecutionTools(srv *sdkmcp.Server, exec Executor, results JobResultReader, ask *questioner, reads ReadAuditor, answerer ApprovalAnswerer, now func() time.Time) {
+	t := execTools{exec: exec, results: results, ask: ask, reads: reads, answerer: answerer, now: now}
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "run_operation", // keep in sync with toolRunOperation (PF-1, see the const doc above)
 		Description: "The default way to act on Nodes. Run a structured Operation (ADR-0001's typed, " +
@@ -506,63 +590,18 @@ func registerExecutionTools(srv *sdkmcp.Server, exec Executor, results JobResult
 			jobReturnClause + " " + resultShapeClause,
 		InputSchema: tightenExecInputSchema[runOperationInput](),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in runOperationInput) (*sdkmcp.CallToolResult, RunOrPlanOutput, error) {
-		logPrincipal(ctx, "run_operation")
-		p, err := requirePrincipal(ctx)
+		p, sel, err := callerAndSelector(ctx, toolRunOperation, in.Selector)
 		if err != nil {
 			return nil, RunOrPlanOutput{}, err
 		}
-
-		sel, err := capability.ParseSelector(in.Selector)
-		if err != nil {
-			return nil, RunOrPlanOutput{}, fmt.Errorf("invalid selector: %w", err)
-		}
-
 		act, err := buildOperationAction(in.Operation, in.Args, in.TimeoutSeconds)
 		if err != nil {
 			return nil, RunOrPlanOutput{}, err
 		}
-
-		if in.Plan {
-			// idempotency_key and wait_seconds are deliberately ignored here: a
-			// preflight creates nothing, no dedup entry (PF-8).
-			plan, err := planAndRender(ctx, exec, p, sel, act)
-			if err != nil {
-				return nil, RunOrPlanOutput{}, err
-			}
-			// JobID stays absent (a Plan creates no Job) and Results stays an
-			// empty array, never null — see RunOrPlanOutput.
-			return nil, RunOrPlanOutput{Results: []PerNodeResult{}, Plan: &plan}, nil
-		}
-
-		wait, err := controlplane.ResolveWaitSeconds(in.WaitSeconds)
-		if err != nil {
-			return nil, RunOrPlanOutput{}, err
-		}
-		o := dispatchOpts{wait: wait, key: in.IdempotencyKey}
-
-		// An answered retry decides before anything dispatches, then
-		// re-enters the pipeline below at most once itself — it never falls
-		// through to the plain dispatch() call that follows. A plan=true
-		// call never reaches here (it returned above), so a retry carrying
-		// plan=true is handled as an ordinary call regardless of this
-		// check (a plan is not a park).
-		if isAnsweredRetry(ask, req) {
-			return answerThenDispatch(ctx, req, p, exec, results, reads, answerer, ask, now, toolRunOperation, in, sel, act, o)
-		}
-
-		out, parked, err := dispatch(ctx, exec, results, p, sel, act, o)
-		if err != nil {
-			return nil, RunOrPlanOutput{}, err
-		}
-		// A question replaces pending_approval outright: the returned
-		// CallToolResult carries InputRequests and no structuredContent, and
-		// nothing renders a park as an MCP task handle (AP-85).
-		if parked != nil {
-			if q, ok := ask.question(req, p, parked, toolRunOperation, in); ok {
-				return q, RunOrPlanOutput{}, nil
-			}
-		}
-		return nil, out, nil
+		return t.planOrDispatch(ctx, req, execCall{
+			tool: toolRunOperation, in: in, p: p, sel: sel, act: act,
+			plan: in.Plan, waitSeconds: in.WaitSeconds, idempotencyKey: in.IdempotencyKey,
+		})
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -577,55 +616,17 @@ func registerExecutionTools(srv *sdkmcp.Server, exec Executor, results JobResult
 			"outcome=denied_by_policy). " + planModeClause + " " + jobReturnClause + " " + resultShapeClause,
 		InputSchema: tightenExecInputSchema[rawExecInput](),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in rawExecInput) (*sdkmcp.CallToolResult, RunOrPlanOutput, error) {
-		logPrincipal(ctx, "raw_exec")
-		p, err := requirePrincipal(ctx)
+		p, sel, err := callerAndSelector(ctx, toolRawExec, in.Selector)
 		if err != nil {
 			return nil, RunOrPlanOutput{}, err
 		}
-
-		sel, err := capability.ParseSelector(in.Selector)
-		if err != nil {
-			return nil, RunOrPlanOutput{}, fmt.Errorf("invalid selector: %w", err)
-		}
-
 		// Raw Exec always takes mutate (ADR-0012, invariant 13). The
 		// capability layer fixes it, and no client field and no adapter can
 		// change that, plan mode included.
 		act := jobs.Action{Kind: jobs.ActionRawExec, RawExecArgv: in.Argv, TimeoutSeconds: in.TimeoutSeconds}
-
-		if in.Plan {
-			// See run_operation's identical branch: the key is ignored (PF-8).
-			plan, err := planAndRender(ctx, exec, p, sel, act)
-			if err != nil {
-				return nil, RunOrPlanOutput{}, err
-			}
-			// JobID stays absent (a Plan creates no Job) and Results stays an
-			// empty array, never null — see RunOrPlanOutput.
-			return nil, RunOrPlanOutput{Results: []PerNodeResult{}, Plan: &plan}, nil
-		}
-
-		wait, err := controlplane.ResolveWaitSeconds(in.WaitSeconds)
-		if err != nil {
-			return nil, RunOrPlanOutput{}, err
-		}
-		o := dispatchOpts{wait: wait, key: in.IdempotencyKey}
-
-		// See run_operation's identical branch above.
-		if isAnsweredRetry(ask, req) {
-			return answerThenDispatch(ctx, req, p, exec, results, reads, answerer, ask, now, toolRawExec, in, sel, act, o)
-		}
-
-		out, parked, err := dispatch(ctx, exec, results, p, sel, act, o)
-		if err != nil {
-			return nil, RunOrPlanOutput{}, err
-		}
-		// See run_operation's identical branch above: a question replaces
-		// pending_approval outright (AP-85).
-		if parked != nil {
-			if q, ok := ask.question(req, p, parked, toolRawExec, in); ok {
-				return q, RunOrPlanOutput{}, nil
-			}
-		}
-		return nil, out, nil
+		return t.planOrDispatch(ctx, req, execCall{
+			tool: toolRawExec, in: in, p: p, sel: sel, act: act,
+			plan: in.Plan, waitSeconds: in.WaitSeconds, idempotencyKey: in.IdempotencyKey,
+		})
 	})
 }
