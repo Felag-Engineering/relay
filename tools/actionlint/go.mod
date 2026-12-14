@@ -1,6 +1,6 @@
 module github.com/Felag-Engineering/relay/tools/actionlint
 
-go 1.26.11
+go 1.26.12
 
 tool github.com/rhysd/actionlint/cmd/actionlint
 
