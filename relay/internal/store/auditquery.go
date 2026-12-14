@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Felag-Engineering/relay/relay/internal/audit"
-	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
 // This file is *sqliteAudit's audit.QueryRepository, the trail's filtered,
@@ -364,83 +364,9 @@ func decodeAuditCursor(cursor string) (ts, id string, err error) {
 // scanned ts is the driver's re-rendering, not the stored bytes, so Query
 // builds the cursor from Timestamp.
 func scanAuditQueryRow(row rowScanner) (audit.Row, error) {
-	var (
-		id, ts, kind, principal, selector, jobID, actionKind string
-		nodeID                                               sql.NullString
-		operationName                                        sql.NullString
-		argsJSON, argvJSON                                   sql.NullString
-		outcome                                              int
-		reason                                               sql.NullString
-		accountID, accountName, accountRole, tokenID         sql.NullString
-		authMethod, verifiedSource                           sql.NullString
-		onBehalfOf, traceparent, sessionRef, changeRef       sql.NullString
-		approvalID, grantID                                  sql.NullString
-		approvalAnswer, decisionChannel, planHash            sql.NullString
-		policyPass, policyRuleSection                        sql.NullString
-		policyRuleIndex, policyRuleLine                      sql.NullInt64
-	)
-	if err := row.Scan(&id, &ts, &kind, &principal, &selector, &jobID, &nodeID, &actionKind,
-		&operationName, &argsJSON, &argvJSON, &outcome, &reason,
-		&accountID, &accountName, &accountRole, &tokenID, &authMethod, &verifiedSource,
-		&onBehalfOf, &traceparent, &sessionRef, &changeRef,
-		&approvalID, &grantID, &approvalAnswer, &decisionChannel, &planHash,
-		&policyPass, &policyRuleSection, &policyRuleIndex, &policyRuleLine); err != nil {
+	var c auditColumns
+	if err := row.Scan(slices.Concat(c.head(), c.tail())...); err != nil {
 		return audit.Row{}, fmt.Errorf("scan audit query row: %w", err)
 	}
-
-	tsTime, err := parseTime(sql.NullString{String: ts, Valid: true})
-	if err != nil {
-		return audit.Row{}, fmt.Errorf("parse ts for audit record %q: %w", id, err)
-	}
-	argsMap, err := decodeStringMap(argsJSON)
-	if err != nil {
-		return audit.Row{}, err
-	}
-	argv, err := decodeStringSlice(argvJSON)
-	if err != nil {
-		return audit.Row{}, err
-	}
-
-	return audit.Row{
-		ID:        id,
-		Timestamp: tsTime,
-		Kind:      kind,
-		Principal: principal,
-		Attribution: audit.Attribution{
-			Verified: audit.Verified{
-				AccountID:   accountID.String,
-				AccountName: accountName.String,
-				Role:        accountRole.String,
-				TokenID:     tokenID.String,
-				Method:      authMethod.String,
-				Source:      verifiedSource.String,
-			},
-			Asserted: audit.Asserted{
-				OnBehalfOf:  onBehalfOf.String,
-				Traceparent: traceparent.String,
-				SessionRef:  sessionRef.String,
-				ChangeRef:   changeRef.String,
-			},
-		},
-		Selector:        selector,
-		JobID:           jobID,
-		NodeID:          nodeID.String,
-		ActionKind:      actionKind,
-		OperationName:   operationName.String,
-		Args:            argsMap,
-		RawExecArgv:     argv,
-		Outcome:         jobs.Outcome(outcome),
-		Reason:          reason.String,
-		ApprovalID:      approvalID.String,
-		GrantID:         grantID.String,
-		ApprovalAnswer:  approvalAnswer.String,
-		DecisionChannel: decisionChannel.String,
-		PlanHash:        planHash.String,
-		PolicyRule: jobs.PolicyRuleRef{
-			Pass:        policyPass.String,
-			RuleSection: policyRuleSection.String,
-			RuleIndex:   int(policyRuleIndex.Int64),
-			RuleLine:    int(policyRuleLine.Int64),
-		},
-	}, nil
+	return c.row()
 }
