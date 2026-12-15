@@ -168,22 +168,8 @@ func auditAccountPageRead(ctx context.Context, d Deps, caller capability.Princip
 // handleAccount implements GET /console/accounts/{account_name}.
 func handleAccount(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		caller, ok := principal(w, r)
+		caller, p, ok := accountsReadPrelude(d, w, r)
 		if !ok {
-			return
-		}
-		p, ok := page(d, w, r, "Accounts")
-		if !ok {
-			return
-		}
-		p.Banner = banner(d, r)
-
-		if d.Queries == nil {
-			unavailable(w, queryLaneName)
-			return
-		}
-		if d.Accounts == nil {
-			unavailable(w, accountAdminName)
 			return
 		}
 
@@ -206,14 +192,7 @@ func handleAccount(d Deps) http.HandlerFunc {
 			accountsReadFailed(w, p, err)
 			return
 		}
-		var a accounts.Account
-		found := false
-		for _, candidate := range accts {
-			if candidate.Name == name {
-				a, found = candidate, true
-				break
-			}
-		}
+		a, found := accountNamed(accts, name)
 		if !found {
 			accountMissing(w, p, name)
 			return
@@ -229,6 +208,16 @@ func handleAccount(d Deps) http.HandlerFunc {
 
 		renderScreen(w, p, accountPageTmpl, v)
 	}
+}
+
+// accountNamed returns the first Account in accts whose name is exactly name.
+func accountNamed(accts []accounts.Account, name string) (accounts.Account, bool) {
+	for _, a := range accts {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	return accounts.Account{}, false
 }
 
 // accountPageFor builds the Account page for a, reading its password status and
