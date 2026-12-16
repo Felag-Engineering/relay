@@ -313,7 +313,7 @@ type jobDecider struct {
 
 // jobApproval is the approval that released this Job, rendered on the Job
 // screen itself rather than requiring a second one. Built from the same
-// approval.Request read buildJobView already made for the plan hash.
+// approval.Request read readApproval already made for the plan hash.
 type jobApproval struct {
 	// Rules is Request.MatchedRules — which gate rule parked this dispatch.
 	Rules []string
@@ -464,7 +464,48 @@ func renderMissingJob(w http.ResponseWriter, pg Page, jobID string) {
 	renderScreen(w, pg, jobTmpl, jobView{ID: jobID})
 }
 
+// buildJobView assembles the Job screen from the aggregate row and three
+// bounded reads, in a fixed order: the cancel record, the dispatch record, the
+// approval, then one page of Tasks per outcome group.
 func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capability.Principal, role accounts.Role, csrfToken string, sum capability.JobSummary) jobView {
+	v := newJobView(sum)
+
+	if sum.Unresolved > 0 && cancelOffered(d, role) {
+		v.Cancel = &JobCancel{Action: cancelJobAction(sum.JobID), CSRFToken: csrfToken}
+	}
+	// Only when something is cancelled or in flight: otherwise there is
+	// nothing to explain (TestJob_TenThousandNodesRendersNoList).
+	if v.CancelledCount > 0 || sum.Unresolved > 0 {
+		row, ok, err := cancelRecord(ctx, d, caller, sum.JobID)
+		v.CancelRequest, v.CancelTrailError = cancelRequestFrom(row, ok, err)
+	}
+
+	// The dispatch record, as one bounded row. Every per-Node dispatch row
+	// in a Job comes from the same base record; asking for dispatch rows only
+	// keeps a later re-drive from changing the Operation shown.
+	record, ok, err := dispatchRecord(ctx, d, caller, sum.JobID)
+	switch {
+	case err != nil:
+		v.TrailError = true
+	case ok:
+		v.applyDispatchRecord(sum, record)
+	default:
+		v.Principal = cmp.Or(v.Principal, "unattributed")
+	}
+
+	v.Plan = jobPlan(sum)
+	if v.ApprovalID != "" {
+		// record is the zero row unless the dispatch record was found.
+		v.readApproval(ctx, d.Approvals, sum.RequesterAccountID, cmp.Or(sum.Requester, record.Principal))
+	}
+
+	v.Groups = jobGroups(ctx, d, caller, sum, r.URL.Query().Get("show"), v.Operation)
+	return v
+}
+
+// newJobView projects the Job's aggregate row onto the screen: everything the
+// page shows that needs no read beyond the one that found the Job.
+func newJobView(sum capability.JobSummary) jobView {
 	v := jobView{
 		Found:   true,
 		ID:      sum.JobID,
@@ -494,53 +535,52 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 		// name the Job row did not supply.
 		v.RequesterKind = ""
 	}
+	return v
+}
 
-	if sum.Unresolved > 0 && cancelOffered(d, role) {
-		v.Cancel = &JobCancel{Action: cancelJobAction(sum.JobID), CSRFToken: csrfToken}
+// cancelRequestFrom turns the outcome of the job_cancel record read into the
+// page's two fields: who asked and when, or that the read failed. An absent
+// record yields neither.
+func cancelRequestFrom(row capability.AuditRow, found bool, err error) (req *cancelRequest, trailError bool) {
+	if err != nil {
+		return nil, true
 	}
-	// Only when something is cancelled or in flight: otherwise there is
-	// nothing to explain (TestJob_TenThousandNodesRendersNoList).
-	if v.CancelledCount > 0 || sum.Unresolved > 0 {
-		if row, ok, err := cancelRecord(ctx, d, caller, sum.JobID); err != nil {
-			v.CancelTrailError = true
-		} else if ok {
-			v.CancelRequest = &cancelRequest{Principal: row.Principal, Verified: row.Verified.AccountID != "", At: row.Timestamp}
-		}
+	if !found {
+		return nil, false
 	}
+	return &cancelRequest{Principal: row.Principal, Verified: row.Verified.AccountID != "", At: row.Timestamp}, false
+}
 
-	// The dispatch record, as one bounded row. Every per-Node dispatch row
-	// in a Job comes from the same base record; asking for dispatch rows only
-	// keeps a later re-drive from changing the Operation shown.
-	var dispatchPrincipal string
-	if row, ok, err := dispatchRecord(ctx, d, caller, sum.JobID); err != nil {
-		v.TrailError = true
-	} else if ok {
-		v.DispatchFound = true
-		dispatchPrincipal = row.Principal
-		v.Args = argsSummary(row.Args, row.RawExecArgv)
-		v.OnBehalfOf = row.Asserted.OnBehalfOf
-		v.ApprovalID = row.ApprovalID
-		v.GrantID = row.GrantID
-		if v.Operation == "" {
-			// Not Raw Exec: that would already have filled v.Operation.
-			fb := sum
-			fb.OperationName = row.OperationName
-			v.Operation, v.RawExecTier = jobRowName(fb)
-		}
-		// JobSummary.Requester is the verified lane only; fall back to the
-		// trail's principal, as principalText does elsewhere.
-		v.Principal = cmp.Or(v.Principal, row.Principal, "unattributed")
-	} else {
-		v.Principal = cmp.Or(v.Principal, "unattributed")
+// applyDispatchRecord fills in what only the Job's dispatch record carries:
+// the arguments, the asserted human, the approval and grant ids, and, where the
+// Job row left them empty, the Operation and the requester's name.
+func (v *jobView) applyDispatchRecord(sum capability.JobSummary, row capability.AuditRow) {
+	v.DispatchFound = true
+	v.Args = argsSummary(row.Args, row.RawExecArgv)
+	v.OnBehalfOf = row.Asserted.OnBehalfOf
+	v.ApprovalID = row.ApprovalID
+	v.GrantID = row.GrantID
+	if v.Operation == "" {
+		// Not Raw Exec: that would already have filled v.Operation.
+		fb := sum
+		fb.OperationName = row.OperationName
+		v.Operation, v.RawExecTier = jobRowName(fb)
 	}
+	// JobSummary.Requester is the verified lane only; fall back to the
+	// trail's principal, as principalText does elsewhere.
+	v.Principal = cmp.Or(v.Principal, row.Principal, "unattributed")
+}
 
+// jobPlan is the Plan block for a dispatched Job. It carries no hash: only a
+// readable approval can supply one (applyApproval).
+func jobPlan(sum capability.JobSummary) Plan {
 	selectorNote := "the Selector is recorded in the audit trail when the dispatch completes"
-	if v.OutcomeUnrecorded {
+	if sum.OutcomeUnrecorded() {
 		// A finished Job whose outcome rows never landed: the note above
 		// would promise a record that is not coming.
 		selectorNote = "no dispatch outcome was recorded"
 	}
-	v.Plan = Plan{
+	return Plan{
 		Selector: sum.Selector,
 		// The Selector lives in the dispatch audit record, written after the
 		// dispatch returns, so the slot holds a note until then.
@@ -551,25 +591,34 @@ func buildJobView(ctx context.Context, d Deps, r *http.Request, caller capabilit
 		RiskClass: sum.RiskClass,
 		// No Cap: the Console is never told a blast cap (invariant 11).
 	}
-	if v.ApprovalID != "" {
-		if d.Approvals == nil {
-			// Distinct from a failed read: no approval seam was wired.
-			v.ApprovalReaderMissing = true
-		} else if req, err := d.Approvals.Approval(ctx, v.ApprovalID); err != nil {
-			v.ApprovalError = true
-		} else {
-			// A grant Request's PlanHash hashes the grant's Scope, not this
-			// Job's Plan (approval.md AP-84), so it never fills the slot.
-			if v.GrantID == "" && req.PlanHash != "" {
-				v.Plan.Hash = req.PlanHash
-				v.PlanHashKnown = true
-			}
-			v.Approval = newJobApproval(req, v.GrantID != "", sum.RequesterAccountID, cmp.Or(sum.Requester, dispatchPrincipal))
-		}
-	}
+}
 
-	v.Groups = jobGroups(ctx, d, caller, sum, r.URL.Query().Get("show"), v.Operation)
-	return v
+// readApproval reads the approval v.ApprovalID names and applies it. A seam
+// that was never wired and a read that failed are stated distinctly, and
+// neither leaves the Job looking ungated.
+func (v *jobView) readApproval(ctx context.Context, approvals ApprovalReader, jobRequesterID, jobRequesterName string) {
+	if approvals == nil {
+		v.ApprovalReaderMissing = true
+		return
+	}
+	req, err := approvals.Approval(ctx, v.ApprovalID)
+	if err != nil {
+		v.ApprovalError = true
+		return
+	}
+	v.applyApproval(req, jobRequesterID, jobRequesterName)
+}
+
+// applyApproval fills the plan hash and the attribution section from the
+// approval that released this Job.
+func (v *jobView) applyApproval(req approval.Request, jobRequesterID, jobRequesterName string) {
+	// A grant Request's PlanHash hashes the grant's Scope, not this
+	// Job's Plan (approval.md AP-84), so it never fills the slot.
+	if v.GrantID == "" && req.PlanHash != "" {
+		v.Plan.Hash = req.PlanHash
+		v.PlanHashKnown = true
+	}
+	v.Approval = newJobApproval(req, v.GrantID != "", jobRequesterID, jobRequesterName)
 }
 
 // dispatchRecord reads the Job's dispatch record: one row, filtered by the
