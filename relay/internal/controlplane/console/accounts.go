@@ -186,22 +186,8 @@ type tokenRow struct {
 
 func handleAccounts(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		caller, ok := principal(w, r)
+		caller, p, ok := accountsReadPrelude(d, w, r)
 		if !ok {
-			return
-		}
-		p, ok := page(d, w, r, "Accounts")
-		if !ok {
-			return
-		}
-		p.Banner = banner(d, r)
-
-		if d.Queries == nil {
-			unavailable(w, queryLaneName)
-			return
-		}
-		if d.Accounts == nil {
-			unavailable(w, accountAdminName)
 			return
 		}
 		d, lane := latched(d)
@@ -220,22 +206,7 @@ func handleAccounts(d Deps) http.HandlerFunc {
 		if refusedUnaudited(w, lane, "the AI-agent call trail") {
 			return
 		}
-
-		// Keyed on the verified Account id, which is the join the trail
-		// supports. The link below carries the same id, which is what
-		// /console/activity?account= filters on (D18). The page is
-		// newest-first by contract (capability.AuditPage), and this takes the
-		// maximum anyway so the cell cannot come to depend on that ordering.
-		lastCallByAccountID := map[string]time.Time{}
-		for _, row := range pg.Rows {
-			f := factsOfRow(row)
-			if f.VerifiedAccountID == "" {
-				continue
-			}
-			if at, seen := lastCallByAccountID[f.VerifiedAccountID]; !seen || f.Timestamp.After(at) {
-				lastCallByAccountID[f.VerifiedAccountID] = f.Timestamp
-			}
-		}
+		lastCallByAccountID := lastCallByAccount(pg.Rows)
 
 		accts, err := d.Accounts.Accounts(r.Context(), caller)
 		if err != nil {
@@ -254,43 +225,95 @@ func handleAccounts(d Deps) http.HandlerFunc {
 			}
 			v.NewAccountHref = newAccountPath
 		}
-
 		for _, a := range accts {
-			row := accountRow{
-				Name: a.Name,
-				Kind: string(a.Kind),
-				Role: string(a.Role),
-				// In words, never a bare boolean: "false" in a Status column is
-				// a sentence nobody can read at a glance during an incident.
-				State:      accountState(a.Enabled),
-				LastAuthAt: a.LastSeenAt,
-				Machine:    a.Kind == accounts.KindMachine,
-				Self:       capability.SelfTargeted(caller, a.ID),
-				// PathEscape, never concatenation: an Account name is not
-				// constrained to be URL-safe by this package.
-				EditHref:     accountPagePath(a.Name),
-				EditLabel:    "Edit " + a.Name,
-				DisableLabel: "Disable " + a.Name,
-				EnableLabel:  "Enable " + a.Name,
-				LastCallHref: "/console/activity?" + url.Values{"account": {a.ID}}.Encode(),
-			}
-			if v.Write != nil {
-				switch {
-				case !a.Enabled:
-					row.EnableHref = row.EditHref + "#state"
-				case !row.Self:
-					row.DisableAction = confirmDisableAction(a.ID)
-				}
-			}
-			if row.Machine {
-				row.LastCallAt = lastCallByAccountID[a.ID]
-			}
-			v.Accounts = append(v.Accounts, row)
+			v.Accounts = append(v.Accounts, newAccountRow(caller, a, v.Write != nil, lastCallByAccountID[a.ID]))
 		}
 
 		p.Scripts = []string{accountsScript}
 		renderScreen(w, p, accountsTmpl, v)
 	}
+}
+
+// accountsReadPrelude is the opening the Accounts list and the Account page
+// share: principal, page, banner, then the two seams both screens read. It
+// returns ok=false having already written the response.
+func accountsReadPrelude(d Deps, w http.ResponseWriter, r *http.Request) (capability.Principal, Page, bool) {
+	caller, ok := principal(w, r)
+	if !ok {
+		return capability.Principal{}, Page{}, false
+	}
+	p, ok := page(d, w, r, "Accounts")
+	if !ok {
+		return capability.Principal{}, Page{}, false
+	}
+	p.Banner = banner(d, r)
+
+	if d.Queries == nil {
+		unavailable(w, queryLaneName)
+		return capability.Principal{}, Page{}, false
+	}
+	if d.Accounts == nil {
+		unavailable(w, accountAdminName)
+		return capability.Principal{}, Page{}, false
+	}
+	return caller, p, true
+}
+
+// lastCallByAccount folds a page of AI-agent call records into each verified
+// Account id's newest call. A row with no verified Account id is skipped: the
+// id is the only join the trail supports. The page is newest-first by contract
+// (capability.AuditPage); this takes the maximum anyway so the cell cannot
+// come to depend on that ordering.
+func lastCallByAccount(rows []capability.AuditRow) map[string]time.Time {
+	last := map[string]time.Time{}
+	for _, row := range rows {
+		f := factsOfRow(row)
+		if f.VerifiedAccountID == "" {
+			continue
+		}
+		if at, seen := last[f.VerifiedAccountID]; !seen || f.Timestamp.After(at) {
+			last[f.VerifiedAccountID] = f.Timestamp
+		}
+	}
+	return last
+}
+
+// newAccountRow is a's row as caller sees it. writable is whether the write
+// half is wired; no action renders without it. lastCall is a's newest recorded
+// tool call, zero for none, and is kept for a machine Account only.
+func newAccountRow(caller capability.Principal, a accounts.Account, writable bool, lastCall time.Time) accountRow {
+	row := accountRow{
+		Name: a.Name,
+		Kind: string(a.Kind),
+		Role: string(a.Role),
+		// In words, never a bare boolean: "false" in a Status column is
+		// a sentence nobody can read at a glance during an incident.
+		State:      accountState(a.Enabled),
+		LastAuthAt: a.LastSeenAt,
+		Machine:    a.Kind == accounts.KindMachine,
+		Self:       capability.SelfTargeted(caller, a.ID),
+		// PathEscape, never concatenation: an Account name is not
+		// constrained to be URL-safe by this package.
+		EditHref:     accountPagePath(a.Name),
+		EditLabel:    "Edit " + a.Name,
+		DisableLabel: "Disable " + a.Name,
+		EnableLabel:  "Enable " + a.Name,
+		// The verified Account id, which is what /console/activity?account=
+		// filters on (D18).
+		LastCallHref: "/console/activity?" + url.Values{"account": {a.ID}}.Encode(),
+	}
+	if writable {
+		switch {
+		case !a.Enabled:
+			row.EnableHref = row.EditHref + "#state"
+		case !row.Self:
+			row.DisableAction = confirmDisableAction(a.ID)
+		}
+	}
+	if row.Machine {
+		row.LastCallAt = lastCall
+	}
+	return row
 }
 
 // accountsScript opens New account and Edit in a dialog; see accounts.js.
