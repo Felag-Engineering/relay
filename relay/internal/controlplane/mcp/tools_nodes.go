@@ -125,6 +125,82 @@ type describeNodeInput struct {
 	NodeID string `json:"node_id" jsonschema:"exact Node ID to describe"`
 }
 
+// selectorRefusal rewords the lane's refusal of selector for the caller. The
+// lane's own text doubles the internal package prefix, so an invalid Selector
+// is re-parsed to recover ParseSelector's own text, worded as run_operation
+// and raw_exec word it. Any other error passes through unchanged.
+func selectorRefusal(err error, selector string) error {
+	if !errors.Is(err, capability.ErrInvalidFilter) {
+		return err
+	}
+	if _, perr := capability.ParseSelector(selector); perr != nil {
+		return fmt.Errorf("invalid selector: %w", perr)
+	}
+	return err
+}
+
+// nodeIDRefusal rewords the lane's refusal of nodeID for the caller: an
+// unknown Node and a missing or oversized id (QRY-27) both carry an internal
+// package prefix that must not reach a model-facing tool. Any other error
+// passes through unchanged.
+func nodeIDRefusal(err error, nodeID string) error {
+	switch {
+	case errors.Is(err, capability.ErrNodeNotFound):
+		return fmt.Errorf("node %q not found", nodeID)
+	case errors.Is(err, capability.ErrInvalidFilter):
+		return errors.New("invalid node_id: must be 1-256 bytes")
+	}
+	return err
+}
+
+// listNodesOutput renders listing as list_nodes' result. Nodes is always an
+// array, never null: a Selector that matched nothing resolves to a nil slice.
+func listNodesOutput(listing NodeListing) ListNodesOutput {
+	items := make([]NodeItem, 0, len(listing.Nodes))
+	for _, n := range listing.Nodes {
+		items = append(items, nodeItemFromNode(n, listing.Eval))
+	}
+	return ListNodesOutput{Nodes: items}
+}
+
+// effectivePolicyOutput renders the Policy desc's Node reported, display-only
+// (ADR-0002). With no snapshot captured it still carries the registry's Policy
+// fingerprint, the Hello-reported drift signal, and reported=false, so a
+// caller never mistakes "nothing captured yet" for "no restrictions".
+// OperationRules and DenyRules are always arrays, never null.
+func effectivePolicyOutput(desc NodeDescription) EffectivePolicyOutput {
+	if !desc.PolicyReported {
+		return EffectivePolicyOutput{
+			PolicyFingerprint: desc.Node.PolicyFingerprint,
+			Reported:          false,
+			OperationRules:    []OperationRuleOutput{},
+			DenyRules:         []DenyRuleOutput{},
+		}
+	}
+	return EffectivePolicyOutput{
+		RawExecEnabled:    desc.Policy.RawExecEnabled,
+		RawAllowPatterns:  desc.Policy.RawAllowPatterns,
+		RawDenyPatterns:   desc.Policy.RawDenyPatterns,
+		AllowedOperations: desc.Policy.AllowedOperations,
+		PolicyFingerprint: desc.Policy.PolicyFingerprint,
+		Reported:          true,
+		OperationRules:    operationRuleOutputsFromSnapshot(desc.Policy.OperationRules),
+		DenyRules:         denyRuleOutputsFromSnapshot(desc.Policy.DenyRules),
+	}
+}
+
+// describeNodeOutput renders desc as describe_node's result.
+func describeNodeOutput(desc NodeDescription) DescribeNodeOutput {
+	return DescribeNodeOutput{
+		NodeItem:           nodeItemFromNode(desc.Node, desc.Eval),
+		Certificate:        CertificateOutput(controlplane.RenderCertificate(desc.Node)),
+		ClockSkew:          ClockSkewOutput(controlplane.RenderClockSkew(desc.Node)),
+		FirstConnect:       FirstConnectOutput(controlplane.RenderFirstConnect(desc.Node)),
+		TemplateVocabulary: templateVocabularyOutput(desc.Templates, desc.TemplatesReported),
+		EffectivePolicy:    effectivePolicyOutput(desc),
+	}
+}
+
 // registerNodeTools registers list_nodes and describe_node on srv, both
 // backed by lane — the capability read lane (QRY-28): the record and
 // the read are the same call, so neither tool can reach the registry without
@@ -141,29 +217,9 @@ func registerNodeTools(srv *sdkmcp.Server, lane ReadLane) {
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in listNodesInput) (*sdkmcp.CallToolResult, ListNodesOutput, error) {
 		listing, err := lane.ListNodes(ctx, in.Selector)
 		if err != nil {
-			if errors.Is(err, capability.ErrInvalidFilter) {
-				// The lane's own error renders "capability: invalid query
-				// filter: capability: selector …", doubling the internal
-				// package prefix. Re-parse to recover ParseSelector's own
-				// text and wrap it the way run_operation/raw_exec already do
-				// (tools_execution.go's "invalid selector: %w").
-				if _, perr := capability.ParseSelector(in.Selector); perr != nil {
-					return nil, ListNodesOutput{}, fmt.Errorf("invalid selector: %w", perr)
-				}
-			}
-			return nil, ListNodesOutput{}, err
+			return nil, ListNodesOutput{}, selectorRefusal(err, in.Selector)
 		}
-
-		// listing.Nodes may be a NIL slice when the Selector matched nothing
-		// (capability.Selector.Resolve never returns an empty non-nil slice) —
-		// an explicit zero-length, pre-sized make keeps the response an empty
-		// JSON array rather than null.
-		items := make([]NodeItem, 0, len(listing.Nodes))
-		for _, n := range listing.Nodes {
-			items = append(items, nodeItemFromNode(n, listing.Eval))
-		}
-
-		return nil, ListNodesOutput{Nodes: items}, nil
+		return nil, listNodesOutput(listing), nil
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -192,54 +248,8 @@ func registerNodeTools(srv *sdkmcp.Server, lane ReadLane) {
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in describeNodeInput) (*sdkmcp.CallToolResult, DescribeNodeOutput, error) {
 		desc, err := lane.DescribeNode(ctx, in.NodeID)
 		if err != nil {
-			switch {
-			case errors.Is(err, capability.ErrNodeNotFound):
-				// The lane's own error renders "capability: node not found:
-				// <id>", which would leak an internal package prefix into a
-				// model-facing tool — map it to the tool's own wording
-				// instead.
-				return nil, DescribeNodeOutput{}, fmt.Errorf("node %q not found", in.NodeID)
-			case errors.Is(err, capability.ErrInvalidFilter):
-				// The lane's bound on a missing or oversized id (QRY-27) carries an internal
-				// package prefix that must not reach the caller, so it is mapped here.
-				return nil, DescribeNodeOutput{}, errors.New("invalid node_id: must be 1-256 bytes")
-			}
-			return nil, DescribeNodeOutput{}, err
+			return nil, DescribeNodeOutput{}, nodeIDRefusal(err, in.NodeID)
 		}
-
-		out := DescribeNodeOutput{
-			NodeItem:     nodeItemFromNode(desc.Node, desc.Eval),
-			Certificate:  CertificateOutput(controlplane.RenderCertificate(desc.Node)),
-			ClockSkew:    ClockSkewOutput(controlplane.RenderClockSkew(desc.Node)),
-			FirstConnect: FirstConnectOutput(controlplane.RenderFirstConnect(desc.Node)),
-		}
-		out.TemplateVocabulary = templateVocabularyOutput(desc.Templates, desc.TemplatesReported)
-		if desc.PolicyReported {
-			out.EffectivePolicy = EffectivePolicyOutput{
-				RawExecEnabled:    desc.Policy.RawExecEnabled,
-				RawAllowPatterns:  desc.Policy.RawAllowPatterns,
-				RawDenyPatterns:   desc.Policy.RawDenyPatterns,
-				AllowedOperations: desc.Policy.AllowedOperations,
-				PolicyFingerprint: desc.Policy.PolicyFingerprint,
-				Reported:          true,
-				OperationRules:    operationRuleOutputsFromSnapshot(desc.Policy.OperationRules),
-				DenyRules:         denyRuleOutputsFromSnapshot(desc.Policy.DenyRules),
-			}
-		} else {
-			// No snapshot captured yet: still surface the registry's Policy
-			// fingerprint (the Hello-reported drift signal) but mark
-			// reported=false so a caller never mistakes "nothing captured
-			// yet" for "no restrictions". OperationRules/DenyRules stay
-			// empty arrays, never null — reported=false is the
-			// only "no data yet" signal.
-			out.EffectivePolicy = EffectivePolicyOutput{
-				PolicyFingerprint: desc.Node.PolicyFingerprint,
-				Reported:          false,
-				OperationRules:    []OperationRuleOutput{},
-				DenyRules:         []DenyRuleOutput{},
-			}
-		}
-
-		return nil, out, nil
+		return nil, describeNodeOutput(desc), nil
 	})
 }
