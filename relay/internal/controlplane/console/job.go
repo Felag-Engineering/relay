@@ -657,29 +657,12 @@ func newestJobAuditRecord(ctx context.Context, d Deps, caller capability.Princip
 // It is driven by the count map, never by the rows: a group whose rows were
 // not fetched still renders its heading and exact count.
 func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum capability.JobSummary, show, operation string) []outcomeGroup {
-	outcomes := make([]jobs.Outcome, 0, len(sum.Counts))
-	for o := range sum.Counts {
-		outcomes = append(outcomes, o)
-	}
-	sort.Slice(outcomes, func(i, j int) bool {
-		return outcomeInterest[outcomes[i]] < outcomeInterest[outcomes[j]]
-	})
-
+	outcomes := outcomesByInterest(sum.Counts)
 	readClass := sum.RiskClass != jobs.RiskClassMutate
 	groups := make([]outcomeGroup, 0, len(outcomes))
 	for _, o := range outcomes {
-		label := jobs.OutcomeName(o)
-		expanded := show == label
-		g := outcomeGroup{
-			Outcome: o,
-			Label:   label,
-			Count:   sum.Counts[o],
-			// Everything interesting opens; success is the mode and does not.
-			Open:         o != jobs.OutcomeSuccess || expanded,
-			ShowAllCount: jobGroupExpanded,
-		}
-
-		limit := jobRowLimit(o, sum.Total, expanded)
+		g := newOutcomeGroup(o, sum.Counts[o], show)
+		limit := jobRowLimit(o, sum.Total, show == g.Label)
 		var rows []taskRow
 		if limit > 0 {
 			var err error
@@ -687,45 +670,84 @@ func jobGroups(ctx context.Context, d Deps, caller capability.Principal, sum cap
 				g.RowsError = true
 			}
 		}
-
 		g.Listed = len(rows)
-		// Elision describes rows this page chose not to list. A failed fetch
-		// elides nothing, and offering to list more would re-run the query
-		// that just failed.
-		if !g.RowsError {
-			if g.Elided = g.Count - g.Listed; g.Elided < 0 {
-				g.Elided = 0
-			}
-			g.Sampled = g.Elided > 0
-			if g.Sampled && limit < jobGroupExpanded {
-				g.ShowAllHref = "?show=" + label
-			}
-		}
-
-		switch o {
-		case jobs.OutcomeDeniedByPolicy:
-			// One shared rule is shown once, but only when the rules are known:
-			// on a read-class Job every "rule" is denyText's identical
-			// explanation, and collapsing on it would claim N Nodes fired one rule.
-			known := rulesAreKnown(rows)
-			g.Clusters = clusterRows(rows, denyRuleKey, known)
-			if known && len(g.Clusters) == 1 && !g.Sampled && g.Listed > 1 {
-				g.SharedRule = g.Clusters[0].Key
-			}
-		case jobs.OutcomeCancelled:
-			// Never-sent and sent-then-stopped are different facts and never
-			// merge; on the sent side the key includes Output, since a stopped
-			// Task carries captured output. A read-class Job has none to cluster.
-			g.Clusters = clusterRows(rows, cancelKey, !readClass)
-		default:
-			// A read Job retains no output, so "N reported identical output"
-			// would describe retention policy as a fact about the fleet.
-			g.Clusters = clusterRows(rows, func(r taskRow) string { return r.Output }, !readClass)
-		}
+		g.applyElision(limit)
+		g.applyClusters(rows, readClass)
 		groups = append(groups, g)
 	}
 	return groups
 }
+
+// outcomesByInterest lists the outcomes counts holds, most interesting first.
+func outcomesByInterest(counts map[jobs.Outcome]int) []jobs.Outcome {
+	outcomes := make([]jobs.Outcome, 0, len(counts))
+	for o := range counts {
+		outcomes = append(outcomes, o)
+	}
+	sort.Slice(outcomes, func(i, j int) bool {
+		return outcomeInterest[outcomes[i]] < outcomeInterest[outcomes[j]]
+	})
+	return outcomes
+}
+
+// newOutcomeGroup is the half of a group the Job aggregate alone decides: its
+// heading, its exact count and whether it opens. show is the ?show= label.
+func newOutcomeGroup(o jobs.Outcome, count int, show string) outcomeGroup {
+	label := jobs.OutcomeName(o)
+	return outcomeGroup{
+		Outcome: o,
+		Label:   label,
+		Count:   count,
+		// Everything interesting opens; success is the mode and does not.
+		Open:         o != jobs.OutcomeSuccess || show == label,
+		ShowAllCount: jobGroupExpanded,
+	}
+}
+
+// applyElision records how many of the group's Tasks the page chose not to
+// list, and offers the expansion when a larger page exists. limit is the page
+// size the rows were fetched with; Listed and RowsError are already set.
+//
+// A failed fetch elides nothing, and offering to list more would re-run the
+// query that just failed.
+func (g *outcomeGroup) applyElision(limit int) {
+	if g.RowsError {
+		return
+	}
+	g.Elided = max(g.Count-g.Listed, 0)
+	g.Sampled = g.Elided > 0
+	if g.Sampled && limit < jobGroupExpanded {
+		g.ShowAllHref = "?show=" + g.Label
+	}
+}
+
+// applyClusters clusters the listed rows by what the group's outcome makes
+// comparable. Sampled is already set.
+func (g *outcomeGroup) applyClusters(rows []taskRow, readClass bool) {
+	switch g.Outcome {
+	case jobs.OutcomeDeniedByPolicy:
+		// One shared rule is shown once, but only when the rules are known:
+		// on a read-class Job every "rule" is denyText's identical
+		// explanation, and collapsing on it would claim N Nodes fired one rule.
+		known := rulesAreKnown(rows)
+		g.Clusters = clusterRows(rows, denyRuleKey, known)
+		if known && len(g.Clusters) == 1 && !g.Sampled && g.Listed > 1 {
+			g.SharedRule = g.Clusters[0].Key
+		}
+	case jobs.OutcomeCancelled:
+		// Never-sent and sent-then-stopped are different facts and never
+		// merge; on the sent side the key includes Output, since a stopped
+		// Task carries captured output. A read-class Job has none to cluster.
+		g.Clusters = clusterRows(rows, cancelKey, !readClass)
+	default:
+		// A read Job retains no output, so "N reported identical output"
+		// would describe retention policy as a fact about the fleet.
+		g.Clusters = clusterRows(rows, outputKey, !readClass)
+	}
+}
+
+// outputKey clusters a group by the output its Tasks captured.
+func outputKey(r taskRow) string { return r.Output }
 
 // denyRuleKey clusters the denied group by the rule that fired. The nil check
 // guards against a store returning a row whose outcome does not match the
