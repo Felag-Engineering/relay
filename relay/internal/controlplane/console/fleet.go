@@ -497,7 +497,8 @@ func fleetAliasEdit(v fleetView, csrfToken string) *policyAliasForm {
 
 // fleetTagSelectionFor is the bulk-tag form over the page's matched set, or
 // nil when there is no selection to tag: no filter, a filter that did not
-// parse, or one that matched nothing.
+// parse, or one that matched nothing. It checks no role: the caller offers it
+// only behind tagsOffered.
 func fleetTagSelectionFor(v fleetView) *fleetTagSelection {
 	if !v.FilterOK || strings.TrimSpace(v.Filter) == "" || v.Matched == 0 {
 		return nil
