@@ -19,6 +19,7 @@ ban-probe = []
 relay-proto = { workspace = true }
 relay-log = { workspace = true }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 ring = { workspace = true }

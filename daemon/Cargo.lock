@@ -1077,6 +1077,7 @@ dependencies = [
  "libc",
  "proptest",
  "regex",
+ "regex-syntax",
  "relay-log",
  "relay-proto",
  "relay-test-support",

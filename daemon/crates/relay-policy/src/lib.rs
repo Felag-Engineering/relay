@@ -1000,8 +1000,8 @@ impl LintReport {
 /// Test-only shorthand for [`lint_with_vocabulary`] with no template vocabulary.
 /// Unlike the fail-closed [`from_toml_str`], linting collects every finding: parse
 /// errors, invalid regexes (`Error`), unknown names, allows shadowed by a single
-/// deny, deny no-ops ([`lint_deny_arg_noops`]) and unanchored allows
-/// ([`lint_raw_exec_allow_anchoring`]). Shadowing by a union of denies, and regex
+/// deny, deny no-ops ([`lint_deny_arg_noops`]) and unanchored or ungrouped-alternation
+/// allows ([`lint_raw_exec_allow_anchoring`]). Shadowing by a union of denies, and regex
 /// allow-vs-deny shadowing, are not attempted.
 #[cfg(test)]
 pub fn lint(toml: &str) -> LintReport {
@@ -1263,8 +1263,9 @@ fn lint_raw_exec_regexes(
 /// Warns on a compiling `[raw_exec]` allow pattern not anchored at both ends:
 /// allow patterns match the whole command (ADR-0019), so an unanchored one may not
 /// mean what its author thinks. A leading flag group is skipped
-/// ([`strip_leading_flag_group`]). Limit: a textually anchored top-level
-/// alternation (`^a|b$`) does not warn, though it parses as `(^a)|(b$)`.
+/// ([`strip_leading_flag_group`]). An ungrouped top-level alternation with a
+/// branch not anchored at both ends warns instead, with its own message
+/// ([`allow_pattern_has_ungrouped_alternation`]).
 fn lint_raw_exec_allow_anchoring(
     patterns: &[toml::Spanned<String>],
     findings: &mut Vec<LintFinding>,
@@ -1272,6 +1273,21 @@ fn lint_raw_exec_allow_anchoring(
     for (i, pattern) in patterns.iter().map(|s| s.get_ref()).enumerate() {
         if compile_allow_regex(pattern).is_err() {
             // Already an Error from lint_raw_exec_regexes; don't pile on.
+            continue;
+        }
+        if allow_pattern_has_ungrouped_alternation(pattern) {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warning,
+                location: format!("[raw_exec].allow[{i}]"),
+                message: format!(
+                    "allow pattern {pattern:?} has a top-level alternation that is not \
+                     grouped, so ^ and $ bind to single branches, not the whole pattern; \
+                     allow patterns match the WHOLE command (ADR-0019, amended 2026-09-16), \
+                     so it matches only a command that is exactly one of its alternatives; \
+                     write ^(?:...|...)$ so it says what it matches, or escape the | as \\| \
+                     if it is meant literally"
+                ),
+            });
             continue;
         }
         if !allow_pattern_is_anchored(pattern) {
@@ -1312,6 +1328,43 @@ fn allow_pattern_is_anchored(pattern: &str) -> bool {
     };
 
     starts_anchored && ends_anchored
+}
+
+/// `true` if the pattern's top level is an alternation not wrapped in a group and
+/// at least one branch is not anchored at both ends, read from the regex parser's
+/// syntax tree, so escapes, classes, groups and verbose comments never count.
+fn allow_pattern_has_ungrouped_alternation(pattern: &str) -> bool {
+    use regex_syntax::ast::{parse::Parser, Ast};
+    // A pattern that reaches here already compiled, so a parse error is unreachable.
+    let Ok(ast) = Parser::new().parse(pattern) else {
+        return false;
+    };
+    let Ast::Alternation(alt) = &ast else {
+        return false;
+    };
+    !alt.asts.iter().all(branch_is_anchored)
+}
+
+/// `true` if the branch starts with `^` or `\A` and ends with `$` or `\z`, ignoring
+/// leading bare flag groups.
+fn branch_is_anchored(ast: &regex_syntax::ast::Ast) -> bool {
+    use regex_syntax::ast::{AssertionKind, Ast};
+    let Ast::Concat(concat) = ast else {
+        return false;
+    };
+    let mut items = concat
+        .asts
+        .iter()
+        .skip_while(|a| matches!(a, Ast::Flags(_)));
+    let starts = matches!(
+        items.next(),
+        Some(Ast::Assertion(a)) if matches!(a.kind, AssertionKind::StartLine | AssertionKind::StartText)
+    );
+    let ends = matches!(
+        concat.asts.last(),
+        Some(Ast::Assertion(a)) if matches!(a.kind, AssertionKind::EndLine | AssertionKind::EndText)
+    );
+    starts && ends
 }
 
 /// Strips a single leading inline flag group (`(?i)`, `(?-s)`, ...) so
