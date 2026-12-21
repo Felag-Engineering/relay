@@ -19,7 +19,7 @@ export PATH := $(HOME)/.cargo/bin:$(HOME)/go/bin:$(HOME)/.local/bin:/usr/local/g
 # `+auto` rather than a bare name: this repo's modules get the pinned toolchain,
 # but a tools/<name> module whose go line needs a NEWER one still upgrades instead
 # of hard-failing. That is also the one residual path by which a newer toolchain
-# runs anything here — every tool module under tools/ asks for 1.26.x or older
+# runs anything here — every tool module under tools/ asks for 1.27.x or older
 # today, so none of them takes it, and the relay module never does either way.
 #
 # Reach, stated so it is not over-read: GOTOOLCHAIN only re-execs the `go`
