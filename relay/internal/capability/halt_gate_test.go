@@ -252,6 +252,7 @@ func TestJobEngine_HaltOnAWorkerPanicStopsSending(t *testing.T) {
 // TestJobEngine_AWorkerPanicBeforeMarkDispatchedHaltsWithARecordedUnsentFailure: when the
 // halting Task panicked before MarkDispatched, its failure is recorded as never sent and
 // the halt is recorded as resolved.
+// Proves EX-74.
 func TestJobEngine_AWorkerPanicBeforeMarkDispatchedHaltsWithARecordedUnsentFailure(t *testing.T) {
 	jobsRepo, tasksRepo := testEngineStore(t)
 	var log []string
@@ -288,6 +289,7 @@ func TestJobEngine_AWorkerPanicBeforeMarkDispatchedHaltsWithARecordedUnsentFailu
 // TestJobEngine_AWorkerPanicAfterAnotherTaskHaltedTheJobIsHaltCancelled: a Task whose
 // worker panics before MarkDispatched, after a sibling halted the Job, resolves cancelled
 // with that halt as its reason (EX-26), not as a failure that never ran.
+// Proves EX-74.
 func TestJobEngine_AWorkerPanicAfterAnotherTaskHaltedTheJobIsHaltCancelled(t *testing.T) {
 	halted := make(chan struct{})
 	node2Connecting := make(chan struct{})

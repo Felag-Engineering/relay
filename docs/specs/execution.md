@@ -1,6 +1,6 @@
 # Execution
 
-**Status:** current as of `2026-11-24`.
+**Status:** designed, not built, as of `2026-11-24`.
 **Claim prefix:** `EX`
 **Governed by:** ADR-0054, ADR-0001, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0021, ADR-0025,
 ADR-0027, ADR-0042, ADR-0047, ADR-0049, ADR-0052; invariants 1, 4, 5, 10, 11, 12, 13, 14.
@@ -129,10 +129,9 @@ server, by rules kept there (its Policy), after everything here has passed.
   `version_refused` Tasks are terminal and never reconciled.
 - **EX-33** A Task for a disconnected Node is never sent, queued or retried: it resolves
   `unreachable` at once, and a reconnecting Node never runs it.
-- **EX-34** A Task moves `Pending` → `Dispatched` → `Resolved`. It resolves without ever being
-  sent when it is `unreachable`, `version_refused`, excluded under EX-6, cancelled before its send
-  (EX-37), or left unsent by a halt (except a `Dispatched` one across a restart, EX-28): straight
-  from `Pending`, or from `Dispatched` before its send began.
+- **EX-72** A Task moves `Pending` → `Dispatched` → `Resolved`. While the Relay runs, it resolves without ever being sent when it is `unreachable`, `version_refused`, excluded under EX-6, cancelled before its send (EX-37), left unsent by a halt (EX-26), resolved under EX-62 or EX-71 with no send begun, or its dispatch crashed (EX-74): straight from `Pending`, or from `Dispatched` before its send began.
+- **EX-74** A Task whose dispatch crashes inside the Relay before the Task is marked `Dispatched` is never sent. It resolves `cancelled` if its Job is already cancelled or halted, and otherwise `failure` (EX-26), exit code -1, with stderr saying it was never sent and did not run.
+- **EX-75** Whichever claim resolves it, a `Pending` Task whose `Dispatched` mark or resolution the store cannot write stays `Pending` while the Relay runs, and cancelling its Job resolves it.
 - **EX-62** A `Dispatched` Task whose Node disconnects while the Relay is serving, before its
   result arrives, resolves `failure`, exit code -1, with stderr saying whether it ran is unknown
   (R56). It is never re-sent, and it halts a `mutate` Job.
@@ -219,6 +218,12 @@ differs from an outcome, where a Job ran and a Node failed; a cancel refusal lea
   cancel of a Job it did not request, or of one with no verified requester, is refused and
   audited, and the Job continues.
 
+## Designed, not built
+
+| Claim | Statement | Milestone |
+|---|---|---|
+| EX-73 | Before the Relay serves after a restart, each `Pending` Task of a Job that is not halted resolves `cancelled`, with stderr saying the Relay restarted before sending it and it did not run. This halts no Job, and each outcome is audited; where a resolution or its audit record cannot be written, the Relay refuses to start. | v0.3.0 |
+
 ## Out of scope
 
 - **Policy and Raw Exec's gate**: `policy.md`; **the vocabulary and Templates**: `operations-and-templates.md`.
@@ -269,7 +274,6 @@ differs from an outcome, where a Job ran and a Node failed; a cancel refusal lea
 | EX-30 | `TestInvariant4_ASendErrorLeavesTheTaskInFlightNeverResolved`, `TestInvariant4_ATaskIsMarkedDispatchedBeforeItIsSent` | capability |
 | EX-32 | `TestDispatchWiring_ARestartSendsNoPendingUnreachableOrVersionRefusedTask`, `TestInFlightResolve`, `TestMarkUnreachable_FromPending`, `TestMarkVersionRefused_FromPending`, `TestTaskTransition_Table` | Relay, jobs, store |
 | EX-33 | `TestDispatchWiring_ARestartSendsNoPendingUnreachableOrVersionRefusedTask`, `TestEngineOfflineNodeUnreachable` | Relay, capability |
-| EX-34 | `TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend`, `TestJobEngine_CancelAfterAdmitWithholdsThroughTheGuard`, `TestTaskTransition_Table` | Relay, capability, jobs |
 | EX-35 | `TestMCP_ExecutionToolsInputSchemaConstraints`, `TestMCP_RunOperation_LapsedWaitReturnsTheRunningJob`, `TestMCP_RunOperation_SilentNodeReturnsTheJobOncePersisted`, `TestMCP_RunOperation_WaitSecondsReturnsFullResults`, `TestStart_ReturnsOnceTasksArePersistedBeforeAnyResolves` | MCP, capability |
 | EX-37 | `TestCancelJobStopsPendingSendsCancelToDispatchedLeavesResolved`, `TestDispatchWiring_ACancelDuringFanOutWithholdsUnsentTasksThroughTheRealRouter`, `TestJobEngine_CancelAfterAdmitWithholdsThroughTheGuard`, `TestJobEngine_CancelGateClosesTheSnapshotToMarkCancelledWindow`, `TestMCP_CancelJob_InFlightAndPendingSibling`, `TestRouter_CancelOfflineNodeIsBestEffort`, `TestRouter_CancelSendsTaskCancel` | MCP, Relay, capability, dispatch |
 | EX-38 | `TestCancelJobStopsPendingSendsCancelToDispatchedLeavesResolved`, `TestJobEngine_ATaskWhoseSendBeganKeepsTheOutcomeItResolvesWith`, `TestJobEngine_CancelToleratesAWorkerThatResolvedThePendingTaskFirst` | capability |
@@ -303,12 +307,16 @@ differs from an outcome, where a Job ran and a Node failed; a cancel refusal lea
 | EX-69 | `TestDispatch_MoreThanOneIdempotencyKeyIsABadRequest`, `TestMCP_ExecutionToolsInputSchemaConstraints`, `TestPlanMode_WaitSecondsOutsideItsRangeIsABadRequest` | API, MCP |
 | EX-70 | `TestAudit_PolicyRuleRoundTrips`, `TestDispatchWiring_APolicyDenyReachesTheAuditTrailAndTheChainVerifies`, `TestDispatch_ADeniedTaskCarriesTheDaemonsRuleReferenceToItsOutcomeRecord`, `TestDispatch_NoDecisionReadsThePolicyRule`, `TestMapping_AuditRowCarriesThePolicyRule`, `TestPolicyRuleRef_IsReadOnlyWhereItIsRecorded`, `TestRecordDispatch_ADeniedTaskRecordsTheRuleReferenceOnEveryRiskClass`, `TestRecordDispatch_NoRuleReferenceOnAnOutcomeThatIsNotAPolicyDeny`, `TestResult_APolicyDenyCarriesTheDaemonsRuleReference`, `TestResult_ARuleReferenceOnAnyOtherOutcomeIsDropped`, `TestResult_UnrecognisedPassAndSectionAreDropped`, `TestVerifyAuditChain_AStoreWithoutThePolicyRuleColumnsVerifies`, `TestVerifyAuditChain_ATrailMixingRowsWrittenBeforeAndAfterThePolicyRuleVerifies`, `TestVerifyAuditChain_AnEditedRuleReferenceIsNamed`, `allowed_unsupported_and_refused_results_carry_no_policy_rule`, `an_unresolvable_path_denial_carries_no_policy_rule`, `denied_task_result_carries_the_deciding_rule_reference`, `policy_query_verdict_matches_execution`, `resolved_path_recheck_deny_carries_the_rule_reference`, `resolved_target_recheck_denies_symlinked_deny_target` | Relay, auditquery, auditsink, capability, daemon, dispatch, jobs, store |
 | EX-71 | `TestDispatchClass_TakesTheMostRestrictiveClass`, `TestDispatchWiring_ARestartResendsInsideTheLimitAndResolvesAMutateTaskPastItWithAHalt`, `TestFleetE2E_Invariant4_ARelayAndDaemonRestartNeverRunsATaskTwice`, `TestFleetE2E_Invariant4_ARelayRestartNeverRunsATaskTwice`, `TestInvariant4_ARestartResendsAnInFlightTaskUnderItsOwnIDForItsResult`, `TestReconciler_ADispatchTimeInTheFutureIsPastTheResendLimit`, `TestReconciler_AFailedResolveOfAPastLimitTaskLeavesItDispatchedAndIsReported`, `TestReconciler_APastLimitTaskOfAMutateJobHaltsIt`, `TestReconciler_APastLimitTaskOfAReadJobDoesNotHaltIt`, `TestReconciler_APastLimitTaskOfATemplateJobHaltsOnItsMostRestrictiveClass`, `TestReconciler_APastLimitTaskWhoseNodeHasNotConnectedStaysDispatched`, `TestReconciler_AReconnectAndAReplacedStreamNeverSendAPastLimitTask`, `TestReconciler_AResendPastTheLimitIsWithheldWhileTheOriginalSendStillHoldsTheSlot`, `TestReconciler_ARestartResendsATaskDispatchedInsideTheResendLimit`, `TestReconciler_ATaskPastTheResendLimitIsResolvedAndNothingReachesTheNode`, `TestReconciler_ATaskThatCrossesTheLimitWhileQueuedIsNotSent`, `TestReconciler_ATaskWithNoDispatchTimeIsPastTheResendLimit`, `TestReconciler_AnAlreadyHaltedJobIsNotHaltedOrAuditedTwice`, `TestSink_RecordResendLimitHaltWritesAJobHaltRow`, `TestSink_RecordResendLimitSettlementWritesAnOutcomeRowWithNoPrincipal`, `TestWithinResendLimit` | Relay, auditsink, dispatch, jobs |
+| EX-72 | `TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend`, `TestJobEngine_CancelAfterAdmitWithholdsThroughTheGuard`, `TestTaskTransition_Table` | Relay, capability, jobs |
+| EX-74 | `TestJobEngine_AWorkerPanicAfterAnotherTaskHaltedTheJobIsHaltCancelled`, `TestJobEngine_AWorkerPanicBeforeMarkDispatchedHaltsWithARecordedUnsentFailure`, `TestJobEngine_DispatchPanicBeforeMarkDispatchedResolvesTheTaskUnsent`, `TestMarkFailedUnsent_FromPending`, `TestMarkFailedUnsent_RefusesADispatchedTask` | capability, store |
+| EX-75 | `TestJobEngine_APanicRecordingAnUnsentTaskLeavesItPendingAndTheRelayUp` | capability |
 
 Unproven: none.
 <!-- proof:end -->
 
 ## Retired
 
+- **EX-34** — `2026-12-21` — its list of Tasks never sent omitted one whose dispatch crashed; replaced by EX-72 and EX-74.
 - **EX-31** — `2026-11-24` — restart re-sends every `Dispatched` Task with no age limit; replaced by EX-71.
 - **EX-68** — `2026-11-17` — a failed outcome write after the Job ID returned is only logged; replaced by EX-66.
 - **EX-36** — `2026-11-17` — a Control API dispatch returns when every Task is resolved; replaced by EX-57.
