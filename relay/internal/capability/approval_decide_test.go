@@ -1095,12 +1095,12 @@ func TestDecideApproval_OtherRefusalsAreUnchanged(t *testing.T) {
 				s, store, audit := decideFixture(t, &spyApprovalAuthorizer{err: errRoleFloorDenied})
 				parked := park(t, s, machineRequester)
 				return s, humanApprover("acct-viewer", "vi"), ApprovalDecision{
-						RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
-					}, audit, func(t *testing.T) {
-						if got := store.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
-							t.Errorf("stored record changed: %+v", got)
-						}
+					RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
+				}, audit, func(t *testing.T) {
+					if got := store.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
+						t.Errorf("stored record changed: %+v", got)
 					}
+				}
 			},
 		},
 		{
@@ -1112,12 +1112,12 @@ func TestDecideApproval_OtherRefusalsAreUnchanged(t *testing.T) {
 				s, audit := decideFixtureWithRequirement(t, req, store, &spyApprovalAuthorizer{}, func() time.Time { return apNow })
 				parked := park(t, s, machineRequester)
 				return s, machineRequester, ApprovalDecision{
-						RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
-					}, audit, func(t *testing.T) {
-						if got := store.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
-							t.Errorf("stored record changed: %+v", got)
-						}
+					RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
+				}, audit, func(t *testing.T) {
+					if got := store.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
+						t.Errorf("stored record changed: %+v", got)
 					}
+				}
 			},
 		},
 		{
@@ -1127,12 +1127,12 @@ func TestDecideApproval_OtherRefusalsAreUnchanged(t *testing.T) {
 				s, store, audit := decideFixture(t, &spyApprovalAuthorizer{})
 				parked := park(t, s, machineRequester)
 				return s, humanApprover("acct-ana", "ana"), ApprovalDecision{
-						RequestID: parked.RequestID, PlanHash: "some-other-plan", Approve: true, Channel: approval.ChannelOutOfBand,
-					}, audit, func(t *testing.T) {
-						if got := store.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
-							t.Errorf("stored record changed: %+v", got)
-						}
+					RequestID: parked.RequestID, PlanHash: "some-other-plan", Approve: true, Channel: approval.ChannelOutOfBand,
+				}, audit, func(t *testing.T) {
+					if got := store.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
+						t.Errorf("stored record changed: %+v", got)
 					}
+				}
 			},
 		},
 		{
@@ -1183,12 +1183,12 @@ func TestDecideApproval_OtherRefusalsAreUnchanged(t *testing.T) {
 				s, audit := decideFixtureWithRequirement(t, req, failing, &spyApprovalAuthorizer{}, func() time.Time { return apNow })
 				parked := park(t, s, machineRequester)
 				return s, humanApprover("acct-ana", "ana"), ApprovalDecision{
-						RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
-					}, audit, func(t *testing.T) {
-						if got := inner.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
-							t.Errorf("stored record changed: %+v", got)
-						}
+					RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
+				}, audit, func(t *testing.T) {
+					if got := inner.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
+						t.Errorf("stored record changed: %+v", got)
 					}
+				}
 			},
 		},
 		{
@@ -1202,12 +1202,12 @@ func TestDecideApproval_OtherRefusalsAreUnchanged(t *testing.T) {
 				parked := park(t, s, machineRequester)
 				failing.armed = true
 				return s, humanApprover("acct-ana", "ana"), ApprovalDecision{
-						RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
-					}, audit, func(t *testing.T) {
-						if got := inner.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
-							t.Errorf("stored record changed: %+v", got)
-						}
+					RequestID: parked.RequestID, PlanHash: parked.PlanHash, Approve: true, Channel: approval.ChannelOutOfBand,
+				}, audit, func(t *testing.T) {
+					if got := inner.byID[parked.RequestID]; len(got.Decisions) != 0 || got.State != approval.StatePending {
+						t.Errorf("stored record changed: %+v", got)
 					}
+				}
 			},
 		},
 	}
