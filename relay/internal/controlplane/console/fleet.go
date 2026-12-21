@@ -472,26 +472,43 @@ func handleFleet(d Deps) http.HandlerFunc {
 		pinRows(v.Groups, pins)
 		var edit *policyAliasForm
 		if aliasesAvailable && policyAliasesOffered(d, caller) {
-			edit = &policyAliasForm{
-				Action:    policyAliasesAction,
-				CSRFToken: p.CSRFToken,
-				Filter:    v.Filter,
-				Group:     v.GroupParam(),
-				Pin:       v.Pin.Raw,
-			}
+			edit = fleetAliasEdit(v, p.CSRFToken)
 		}
 		nameFleetFingerprints(&v, newFPNamer(aliases), edit)
-		if v.FilterOK && strings.TrimSpace(v.Filter) != "" && v.Matched > 0 &&
-			tagsOffered(d, accounts.Role(caller.Role), confirmTagsPattern) {
-			v.TagSelection = &fleetTagSelection{
-				Action:  confirmTagsPath,
-				Filter:  v.Filter,
-				Group:   v.GroupParam(),
-				Pin:     v.Pin.Raw,
-				Matched: v.Matched,
-			}
+		if tagsOffered(d, accounts.Role(caller.Role), confirmTagsPattern) {
+			v.TagSelection = fleetTagSelectionFor(v)
 		}
 		renderScreen(w, p, fleetTmpl, v)
+	}
+}
+
+// fleetAliasEdit is the Edit alias form every Policy fingerprint facet value
+// on the page copies. It carries the view's filter, grouping and pin, so a
+// save returns to the same page.
+func fleetAliasEdit(v fleetView, csrfToken string) *policyAliasForm {
+	return &policyAliasForm{
+		Action:    policyAliasesAction,
+		CSRFToken: csrfToken,
+		Filter:    v.Filter,
+		Group:     v.GroupParam(),
+		Pin:       v.Pin.Raw,
+	}
+}
+
+// fleetTagSelectionFor is the bulk-tag form over the page's matched set, or
+// nil when there is no selection to tag: no filter, a filter that did not
+// parse, or one that matched nothing. It checks no role: the caller offers it
+// only behind tagsOffered.
+func fleetTagSelectionFor(v fleetView) *fleetTagSelection {
+	if !v.FilterOK || strings.TrimSpace(v.Filter) == "" || v.Matched == 0 {
+		return nil
+	}
+	return &fleetTagSelection{
+		Action:  confirmTagsPath,
+		Filter:  v.Filter,
+		Group:   v.GroupParam(),
+		Pin:     v.Pin.Raw,
+		Matched: v.Matched,
 	}
 }
 
@@ -511,28 +528,35 @@ func nameFleetFingerprints(v *fleetView, n *fpNamer, edit *policyAliasForm) {
 				continue
 			}
 			for vi := range g.Facets[fi].Values {
-				val := &g.Facets[fi].Values[vi]
-				hash, ok := strings.CutPrefix(val.key, facetValuePrefix)
-				if !ok {
-					continue
-				}
-				fp := n.name(hash)
-				if !fp.Valid {
-					continue
-				}
-				val.FP = &fp
-				if edit != nil {
-					form := *edit
-					form.Fingerprint = hash
-					form.Alias = fp.Alias
-					val.AliasEdit = &form
-				}
+				nameFacetValue(&g.Facets[fi].Values[vi], n, edit)
 			}
 		}
 		for di := range g.Deviations {
 			g.Deviations[di].PolicyFP = n.name(g.Deviations[di].PolicyFingerprint)
 		}
 	}
+}
+
+// nameFacetValue names one Policy fingerprint facet value, and gives it its
+// own copy of edit when edit is non-nil. A sentinel value, or a fingerprint
+// that is not well-formed, is left unnamed and takes no form.
+func nameFacetValue(val *facetValue, n *fpNamer, edit *policyAliasForm) {
+	hash, ok := strings.CutPrefix(val.key, facetValuePrefix)
+	if !ok {
+		return
+	}
+	fp := n.name(hash)
+	if !fp.Valid {
+		return
+	}
+	val.FP = &fp
+	if edit == nil {
+		return
+	}
+	form := *edit
+	form.Fingerprint = hash
+	form.Alias = fp.Alias
+	val.AliasEdit = &form
 }
 
 // freshnessScript advances the page's "rendered ... ago" words; see
@@ -808,42 +832,54 @@ func newFleetNode(d Deps, n registry.Node, certExpiringWithin time.Duration) fle
 		fn.RevokedAt = utcStamp(n.RevokedAt)
 	}
 
-	// Selector terms for the three self-reported facts come from
-	// nodestate.Facts, the only place permitted to turn one into Selector
-	// syntax. A key it refused is absent, leaving the term field empty.
-	for _, l := range nodestate.Facts(in) {
+	fn.setFactTerms(nodestate.Facts(in))
+	fn.Bucket = wallBucketFor(fn, n, nodestate.Attention(in))
+	fn.BucketLabel = bucketLabel(fn.Bucket)
+	fn.signature = deviationSignature(fn)
+	return fn
+}
+
+// setFactTerms records the Selector term of each self-reported fact. The terms
+// come from nodestate.Facts, the only place permitted to turn one into Selector
+// syntax. A key it refused is absent, leaving the term field empty.
+func (n *fleetNode) setFactTerms(facts []nodestate.Label) {
+	for _, l := range facts {
 		switch l.Key {
 		case string(nodestate.FactPolicyFingerprint):
-			fn.policyTerm = l.String()
+			n.policyTerm = l.String()
 		case string(nodestate.FactTemplateFingerprint):
-			fn.templateTerm = l.String()
+			n.templateTerm = l.String()
 		case string(nodestate.FactDaemonVersion):
-			fn.versionTerm = l.String()
+			n.versionTerm = l.String()
 		}
 	}
+}
 
+// wallBucketFor is the one wall bucket a row lands in, worst first. attention
+// is nodestate.Attention for the same record.
+func wallBucketFor(fn fleetNode, n registry.Node, attention bool) wallBucket {
 	switch {
 	// Revoke outranks quarantine: the higher rung, and irreversible.
 	case fn.Revoked, fn.Quarantined:
-		fn.Bucket = wallFenced
-	case nodestate.Attention(in):
-		fn.Bucket = wallAttention
+		return wallFenced
+	case attention:
+		return wallAttention
 	// Unreported sits below attention, because offline and cert-expiring do
 	// not depend on Hello and the hollow cell must never mask a live alarm,
 	// and above drift, because no Hello is the larger unknown.
 	case fn.Unreported:
-		fn.Bucket = wallUnreported
+		return wallUnreported
 	case n.TemplateSetFingerprint == nodestate.TemplateUnloadable:
-		fn.Bucket = wallDrift
+		return wallDrift
 	default:
-		fn.Bucket = wallNormal
+		return wallNormal
 	}
+}
 
-	fn.BucketLabel = bucketLabel(fn.Bucket)
-
-	// The signature is what "deviates the same way" means. Fingerprint is not
-	// part of it: drift is an observation, and folding it in would make every
-	// rollout look like an incident.
+// deviationSignature is what "deviates the same way" means. Fingerprint is not
+// part of it: drift is an observation, and folding it in would make every
+// rollout look like an incident.
+func deviationSignature(fn fleetNode) string {
 	var sig []string
 	for _, s := range fn.States {
 		sig = append(sig, s.Key)
@@ -857,8 +893,7 @@ func newFleetNode(d Deps, n registry.Node, certExpiringWithin time.Duration) fle
 	if fn.Unreported {
 		sig = append(sig, "unreported")
 	}
-	fn.signature = strings.Join(sig, "+")
-	return fn
+	return strings.Join(sig, "+")
 }
 
 // bucketLabel is the single source of the operator-facing word for a bucket,
