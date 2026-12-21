@@ -1233,6 +1233,7 @@ fn pinned_dependency_keys(krate: &str) -> BTreeSet<&'static str> {
             "relay-proto",
             "relay-log",
             "regex",
+            "regex-syntax",
             "serde",
             "toml",
             "ring",

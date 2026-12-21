@@ -53,7 +53,8 @@ Parses and lints a Policy file: invalid regex, unknown Operation names, allow
 rules that are fully shadowed by a deny rule and can therefore never fire,
 deny rules with a \"*\" or empty argument clause that (deny args being
 exact-match) can never fire either, and a Raw Exec allow pattern not anchored
-^...$ (its meaning changed: allow patterns now match the whole command).
+^...$ (its meaning changed: allow patterns now match the whole command) or
+with an ungrouped top-level alternation (^a|b$).
 Always runs the self-reference lint (ADR-0021): a warning when the Policy
 allows reading this daemon's identity private key, the temporary file it
 writes a new identity key to, or its environment file, or writing its trust
@@ -91,7 +92,8 @@ Options:
                          no fragments: a mistyped path should not pass a gate.
   --strict               Treat lint warnings (a shadowed allow rule, a deny
                          rule that can never fire, an unresolvable Operation
-                         name, an unanchored Raw Exec allow pattern, a
+                         name, an unanchored or ungrouped-alternation
+                         Raw Exec allow pattern, a
                          self-reference finding) as failures.
   --templates <dir>      Lint the template root at <dir> alongside the Policy
                          and resolve Operation names against it.
@@ -1302,6 +1304,20 @@ args = [["*"]]
             r#"
 [raw_exec]
 allow = ["/bin/echo hi"]
+"#,
+        );
+
+        assert_eq!(run(&argv(&tmp.path_str(), &[])), EXIT_VALID);
+        assert_eq!(run(&argv(&tmp.path_str(), &["--strict"])), EXIT_INVALID);
+    }
+
+    #[test]
+    fn ungrouped_alternation_raw_exec_allow_warns_and_fails_under_strict() {
+        let tmp = TempFile::new(
+            "ungrouped-alternation-raw-exec-allow",
+            r#"
+[raw_exec]
+allow = ['^/bin/echo hi|/bin/ls$']
 "#,
         );
 

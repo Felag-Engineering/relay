@@ -112,6 +112,10 @@ toml = { version = "1.1", default-features = false, features = ["parse", "serde"
 # Already transitive (regex 1.12.4 via the dependency tree); promoting to a
 # direct dep makes the Raw Exec gate explicit without adding a new crate.
 regex = "1"
+# The regex parser the `regex` crate itself uses, already in the tree transitively;
+# a direct dependency only so the Raw Exec allow lint can read a pattern's syntax
+# tree. It adds no new crate.
+regex-syntax = "0.8"
 # Safe geteuid() for the Policy-file owner check (uid must be 0 or daemon euid).
 # Also provides the Task executor's setrlimit and process-group kill (#670): on
 # Linux rustix selects its linux_raw backend and issues prlimit64 / kill directly,

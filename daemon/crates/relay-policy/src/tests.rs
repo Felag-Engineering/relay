@@ -634,6 +634,58 @@ fn lint_invalid_allow_gets_error_not_anchoring_warning() {
     assert_eq!(report.findings[0].severity, LintSeverity::Error);
 }
 
+#[test]
+fn lint_warns_on_ungrouped_top_level_alternation_in_raw_exec_allow() {
+    // Regression for #1433.
+    for pattern in [
+        "^a|b$",
+        "^/bin/echo hi|/bin/ls$",
+        "(?i)^a|b$",
+        "^a$|b$",
+        "^/bin/sh -c id|sh$",
+        "a|b",
+        "^a|",
+        "^|b$",
+    ] {
+        let report = lint(&format!("[raw_exec]\nallow = ['{pattern}']\n"));
+        assert!(report.parse_error.is_none(), "{pattern}");
+        assert_eq!(report.findings.len(), 1, "{pattern}: {:?}", report.findings);
+        let f = &report.findings[0];
+        assert_eq!(f.severity, LintSeverity::Warning, "{pattern}");
+        assert!(f.location.contains("[raw_exec].allow[0]"), "{pattern}");
+        assert!(f.message.contains("top-level alternation"), "{pattern}");
+    }
+}
+
+#[test]
+fn lint_does_not_warn_on_grouped_escaped_or_classed_alternation_in_raw_exec_allow() {
+    for pattern in [
+        "^(?:a|b)$",
+        "^(a|b)$",
+        "(?i)^(?:a|b)$",
+        "^(?i:a|b)$",
+        "^[a|b]$",
+        r"^a\|b$",
+        "^a$|^b$",
+        r"\A/bin/true\z|\A/bin/false\z",
+    ] {
+        let report = lint(&format!("[raw_exec]\nallow = ['{pattern}']\n"));
+        assert!(report.parse_error.is_none(), "{pattern}");
+        assert!(
+            report.findings.is_empty(),
+            "{pattern}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn lint_ignores_a_bar_in_a_verbose_mode_comment() {
+    let report = lint("[raw_exec]\nallow = ['''(?x)^/bin/echo # a|b\n$''']\n");
+    assert!(report.parse_error.is_none());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
 // -----------------------------------------------------------------------
 // 5. Loader permission checks
 // -----------------------------------------------------------------------
