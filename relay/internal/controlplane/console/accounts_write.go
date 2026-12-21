@@ -361,71 +361,83 @@ func accountBack(name string, toList bool) backLink {
 	return backLink{Href: accountPagePath(name), Label: "Back to " + name}
 }
 
-// writeFailedWith renders, through render, a refusal the capability layer (or
-// the domain) made, classified as api.writeAccountError does so the two
-// surfaces agree. undone names what did not happen; subject names the object
-// for the not-found branch. ident is the route's handle on its object: the path
-// id, or for create the submitted name, so the wording never assumes an id.
-func writeFailedWith(w http.ResponseWriter, pg Page, err error, route, ident, undone, subject string, render writeRefusalRender) {
-	var (
-		status int
-		res    accountsWriteResultView
-	)
+// backToAccountsLabel is the link text of a result page's way back to the list.
+const backToAccountsLabel = "Back to Accounts."
+
+// backToAccounts is v with its link set to the Accounts list.
+func (v accountsWriteResultView) backToAccounts() accountsWriteResultView {
+	v.Href, v.Label = accountsScreenPath, backToAccountsLabel
+	return v
+}
+
+// classifyWriteRefusal maps a refusal the capability layer (or the domain) made
+// to its status and result page, classified as api.writeAccountError does so
+// the two surfaces agree. ok is false for an error that is no known refusal.
+// undone names what did not happen; subject names the object for the not-found
+// branch. ident is the route's handle on its object: the path id, or for create
+// the submitted name, so the wording never assumes an id.
+func classifyWriteRefusal(err error, ident, undone, subject string) (status int, res accountsWriteResultView, ok bool) {
 	switch {
 	case errors.Is(err, authz.ErrUnauthorized):
 		// The capability layer decided this; this screen renders what it
 		// decided and does not restate the rule (invariant 10).
-		status, res = http.StatusForbidden, accountsWriteResultView{
+		return http.StatusForbidden, accountsWriteResultView{
 			Heading: "The Relay refused this: " + err.Error() + ". " + undone,
-		}
+		}, true
 	case errors.Is(err, capability.ErrSelfTargeted):
-		status, res = http.StatusConflict, accountsWriteResultView{
+		return http.StatusConflict, accountsWriteResultView{
 			Heading: selfTargetRefusal + " " + undone,
-			Href:    accountsScreenPath,
-			Label:   "Back to Accounts.",
-		}
+		}.backToAccounts(), true
 	case errors.Is(err, accounts.ErrLastAdmin):
-		status, res = http.StatusConflict, accountsWriteResultView{
+		return http.StatusConflict, accountsWriteResultView{
 			Heading: lastAdminRefusal + " " + undone,
-			Href:    accountsScreenPath,
-			Label:   "Back to Accounts.",
-		}
+		}.backToAccounts(), true
 	case errors.Is(err, accounts.ErrRoleChanged):
-		status, res = http.StatusConflict, accountsWriteResultView{
+		return http.StatusConflict, accountsWriteResultView{
 			Heading: roleChangedRefusal + " " + undone,
-			Href:    accountsScreenPath,
-			Label:   "Back to Accounts.",
-		}
+		}.backToAccounts(), true
 	case errors.Is(err, accounts.ErrNotFound), errors.Is(err, accounts.ErrTokenNotFound):
-		status, res = http.StatusNotFound, accountsWriteResultView{
+		return http.StatusNotFound, accountsWriteResultView{
 			Heading: "No " + subject + " matching " + ident + " appears in this Relay's records. " + undone,
-		}
+		}, true
 	case errors.Is(err, accounts.ErrNameTaken):
-		status, res = http.StatusConflict, accountsWriteResultView{Heading: "That Account name is already in use. Names are unique so an audit " +
-			"attribution is never ambiguous. " + undone,
-		}
+		return http.StatusConflict, accountsWriteResultView{
+			Heading: "That Account name is already in use. Names are unique so an audit " +
+				"attribution is never ambiguous. " + undone,
+		}, true
 	case errors.Is(err, accounts.ErrInvalidName), errors.Is(err, accounts.ErrInvalidKind),
 		errors.Is(err, accounts.ErrInvalidRole), errors.Is(err, accounts.ErrInvalidTTL),
 		errors.Is(err, capability.ErrAPITokenTTLRequired):
-		status, res = http.StatusBadRequest, accountsWriteResultView{
+		return http.StatusBadRequest, accountsWriteResultView{
 			Heading: "The Relay refused this: " + err.Error() + ". " + undone,
-		}
+		}, true
 	case accounts.IsInvalidToken(err):
 		// Minting for a disabled Account: TokenService refuses it with the
 		// same opaque ErrTokenInvalid every failed verification returns.
-		status, res = http.StatusConflict, accountsWriteResultView{Heading: "This Relay would not mint a credential for that Account. Enable the Account " +
-			"before minting one for it. " + undone,
-		}
+		return http.StatusConflict, accountsWriteResultView{
+			Heading: "This Relay would not mint a credential for that Account. Enable the Account " +
+				"before minting one for it. " + undone,
+		}, true
 	case errors.Is(err, accounts.ErrPasswordOwned):
-		status, res = http.StatusConflict, accountsWriteResultView{
+		return http.StatusConflict, accountsWriteResultView{
 			Heading: "This Account's human has set their own password, and no control sets it again. " + undone,
-			Href:    accountsScreenPath,
-			Label:   "Back to Accounts.",
-		}
+		}.backToAccounts(), true
 	case errors.Is(err, accounts.ErrMachinePassword):
-		status, res = http.StatusBadRequest, accountsWriteResultView{
+		return http.StatusBadRequest, accountsWriteResultView{
 			Heading: "A machine Account never holds a password. " + undone,
-		}
+		}, true
+	default:
+		return 0, accountsWriteResultView{}, false
+	}
+}
+
+// writeFailedWith renders, through render, the refusal classifyWriteRefusal
+// names for err. An unwired administration seam answers the plain 500 and is
+// never rendered; any other error is logged and drawn as "could not confirm".
+func writeFailedWith(w http.ResponseWriter, pg Page, err error, route, ident, undone, subject string, render writeRefusalRender) {
+	status, res, ok := classifyWriteRefusal(err, ident, undone, subject)
+	switch {
+	case ok:
 	case errors.Is(err, capability.ErrAccountsUnavailable), errors.Is(err, capability.ErrTemporaryPasswordsUnavailable):
 		unavailable(w, accountAdminName)
 		return
@@ -438,11 +450,10 @@ func writeFailedWith(w http.ResponseWriter, pg Page, err error, route, ident, un
 		// "could not confirm", never "nothing happened".
 		pg.logger().Error("console account administration returned an error",
 			"route", route, "subject", subject, "target", ident, "error", err)
-		status, res = http.StatusInternalServerError, accountsWriteResultView{Heading: "The Relay could not confirm this change was fully recorded. Reload the " +
-			"Accounts screen and read the current state before trying again.",
-			Href:  accountsScreenPath,
-			Label: "Back to Accounts.",
-		}
+		status, res = http.StatusInternalServerError, accountsWriteResultView{
+			Heading: "The Relay could not confirm this change was fully recorded. Reload the " +
+				"Accounts screen and read the current state before trying again.",
+		}.backToAccounts()
 	}
 	render(w, pg, status, res.Heading, res.Href, res.Label)
 }
@@ -846,9 +857,7 @@ func handleMintAPIToken(d Deps) http.HandlerFunc {
 			renderScreen(w, pg, accountsWriteResultTmpl, accountsWriteResultView{
 				Heading: "The Relay could not confirm this token was fully recorded. A token may have been " +
 					"created; check this Account's token list and revoke anything unintended. Its id is " + tok.ID + ".",
-				Href:  accountsScreenPath,
-				Label: "Back to Accounts.",
-			})
+			}.backToAccounts())
 			return
 		}
 

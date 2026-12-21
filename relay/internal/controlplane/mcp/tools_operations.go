@@ -2,15 +2,13 @@ package mcp
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"sort"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/Felag-Engineering/relay/relay/internal/capability"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 	"github.com/Felag-Engineering/relay/relay/internal/nodevocab"
+	"github.com/Felag-Engineering/relay/relay/internal/opvocab"
 )
 
 // sourceNative and sourceTemplate are OperationItem.Source's two values: the
@@ -114,6 +112,41 @@ func slotConstraintProse(sl nodevocab.Slot) string {
 	}
 }
 
+// nativeOperationItems renders the frozen Native vocabulary as
+// list_operations entries.
+func nativeOperationItems(descs []opvocab.Descriptor) []OperationItem {
+	items := make([]OperationItem, 0, len(descs))
+	for _, d := range descs {
+		items = append(items, OperationItem{
+			Name:           d.Name,
+			RiskClass:      jobs.RiskClassName(d.Risk),
+			Purpose:        d.Purpose,
+			ArgConstraints: d.ArgConstraints,
+			Example:        d.Example,
+			Source:         sourceNative,
+		})
+	}
+	return items
+}
+
+// listOperationsOutput renders list_operations' result, sorted by name: the
+// Native vocabulary, plus, for a named Node, the Template Operations it last
+// reported. A Node with no captured snapshot yields no template entries and
+// templates_reported=false, never a claim that it has none.
+func listOperationsOutput(natives []opvocab.Descriptor, nodeID string, vocab NodeVocabulary) ListOperationsOutput {
+	items := nativeOperationItems(natives)
+	out := ListOperationsOutput{}
+	if nodeID != "" {
+		out.NodeID = nodeID
+		out.TemplatesReported = vocab.Reported
+		out.TemplateSetFingerprint = vocab.Templates.Fingerprint
+		items = append(items, templateOperationItems(vocab.Templates)...)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	out.Operations = items
+	return out
+}
+
 // registerOperationTools registers list_operations on srv. The Native half
 // always comes from ops.Operations() — a frozen, fleet-wide, compile-time
 // table (ADR-0015/ADR-0021) that discloses nothing about this fleet and
@@ -142,45 +175,8 @@ func registerOperationTools(srv *sdkmcp.Server, ops OperationLister, lane ReadLa
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in listOperationsInput) (*sdkmcp.CallToolResult, ListOperationsOutput, error) {
 		vocab, err := lane.ListOperations(ctx, in.NodeID)
 		if err != nil {
-			switch {
-			case errors.Is(err, capability.ErrNodeNotFound):
-				return nil, ListOperationsOutput{}, fmt.Errorf("node %q not found", in.NodeID)
-			case errors.Is(err, capability.ErrInvalidFilter):
-				// The lane's bound on an oversized node_id carries an internal package prefix
-				// that must not reach the caller, so it is mapped as in describe_node.
-				return nil, ListOperationsOutput{}, errors.New("invalid node_id: must be 1-256 bytes")
-			}
-			return nil, ListOperationsOutput{}, err
+			return nil, ListOperationsOutput{}, nodeIDRefusal(err, in.NodeID)
 		}
-
-		descs := ops.Operations()
-		items := make([]OperationItem, 0, len(descs))
-		for _, d := range descs {
-			items = append(items, OperationItem{
-				Name:           d.Name,
-				RiskClass:      jobs.RiskClassName(d.Risk),
-				Purpose:        d.Purpose,
-				ArgConstraints: d.ArgConstraints,
-				Example:        d.Example,
-				Source:         sourceNative,
-			})
-		}
-
-		out := ListOperationsOutput{}
-		if in.NodeID != "" {
-			// Per-Node view: add whatever Template Operations that Node last
-			// reported. A Node with no captured snapshot yields no template
-			// entries and templates_reported=false — never a claim that it has
-			// none (nodevocab.Cache.Get).
-			out.NodeID = in.NodeID
-			out.TemplatesReported = vocab.Reported
-			out.TemplateSetFingerprint = vocab.Templates.Fingerprint
-			items = append(items, templateOperationItems(vocab.Templates)...)
-		}
-
-		sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
-		out.Operations = items
-
-		return nil, out, nil
+		return nil, listOperationsOutput(ops.Operations(), in.NodeID, vocab), nil
 	})
 }

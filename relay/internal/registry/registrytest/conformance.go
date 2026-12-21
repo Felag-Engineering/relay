@@ -45,14 +45,28 @@ type Factory func(t *testing.T, cfg Config) registry.Repository
 func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 	t.Helper()
 
-	fresh := func(t *testing.T) registry.Repository {
-		t.Helper()
-		return newRepo(t, Config{})
-	}
+	upsertConformance(t, newRepo)
+	heartbeatConformance(t, newRepo)
+	clockSkewConformance(t, newRepo)
+	reportedRawExecConformance(t, newRepo)
+	firstConnectConformance(t, newRepo)
+	relayLabelConformance(t, newRepo)
+	readConformance(t, newRepo)
+	revocationConformance(t, newRepo)
+	outdatedConformance(t, newRepo)
+	provenanceConformance(t, newRepo)
+	connectedConformance(t, newRepo)
+}
 
-	// ----------------------------------------------------------------
-	// Upsert
-	// ----------------------------------------------------------------
+// fresh returns a Repository built with the zero Config.
+func (f Factory) fresh(t *testing.T) registry.Repository {
+	t.Helper()
+	return f(t, Config{})
+}
+
+// upsertConformance covers Upsert and the read-back of what a Node reports.
+func upsertConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("Upsert_EmptyNodeIDIsRefused", func(t *testing.T) {
 		r := fresh(t)
@@ -344,10 +358,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Errorf("List has %d Nodes, want 5", got)
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// RecordHeartbeat
-	// ----------------------------------------------------------------
+// heartbeatConformance covers RecordHeartbeat.
+func heartbeatConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("RecordHeartbeat_RoundTripsAndTouchesNothingElse", func(t *testing.T) {
 		r := fresh(t)
@@ -384,14 +399,15 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Error("RecordHeartbeat on an unknown Node created it")
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Clock skew (NC-37's storage)
-	//
-	// The "Proves NC-37." lines below are for the reader: spec-proof reads
-	// tags only above a top-level Test function, which is where the two
-	// conformance runners carry them.
-	// ----------------------------------------------------------------
+// clockSkewConformance covers clock skew (NC-37's storage).
+//
+// The "Proves NC-37." lines below are for the reader: spec-proof reads
+// tags only above a top-level Test function, which is where the two
+// conformance runners carry them.
+func clockSkewConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	// Proves NC-37.
 	t.Run("ClockSkew_UnmeasuredReadsAsNotKnown", func(t *testing.T) {
@@ -477,10 +493,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			}
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Reported Raw Exec state
-	// ----------------------------------------------------------------
+// reportedRawExecConformance covers the reported Raw Exec state.
+func reportedRawExecConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("ReportedRawExec_NotReportedOnInsert", func(t *testing.T) {
 		r := fresh(t)
@@ -539,10 +556,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Error("RecordPolicySnapshot on an unknown Node created it")
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// First-connect marker
-	// ----------------------------------------------------------------
+// firstConnectConformance covers the first-connect marker.
+func firstConnectConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("FirstConnectedAt_MarkConnectedSetsItOnce", func(t *testing.T) {
 		r := fresh(t)
@@ -602,10 +620,12 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 		}
 		checkSkewUnknown(t, "node-b", b)
 	})
+}
 
-	// ----------------------------------------------------------------
-	// SetRelayLabels and the label-authority boundary (invariant 7)
-	// ----------------------------------------------------------------
+// relayLabelConformance covers SetRelayLabels and the label-authority boundary
+// (invariant 7).
+func relayLabelConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("SetRelayLabels_ReplacesNeverMerges", func(t *testing.T) {
 		r := fresh(t)
@@ -682,10 +702,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			}
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Get and List
-	// ----------------------------------------------------------------
+// readConformance covers Get and List.
+func readConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("Get_UnknownNodeIsNotFound", func(t *testing.T) {
 		r := fresh(t)
@@ -761,10 +782,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Errorf("List IDs = %v, want node-a, node-b, node-c", got)
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Revocation
-	// ----------------------------------------------------------------
+// revocationConformance covers revocation.
+func revocationConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("SetRevoked_UnknownNodeIsNotFound", func(t *testing.T) {
 		r := fresh(t)
@@ -918,10 +940,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Errorf("Count = %d, %d, %v; want 3, 1, nil", total, revoked, err)
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Outdated (ADR-0014): derived on read, never stored
-	// ----------------------------------------------------------------
+// outdatedConformance covers Outdated (ADR-0014): derived on read, never stored.
+func outdatedConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("Outdated_NoMinimumIsNeverOutdated", func(t *testing.T) {
 		r := fresh(t)
@@ -970,10 +993,11 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Error("an upgraded Node still reads as Outdated after its Hello")
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Certificate provenance (ADR-0034)
-	// ----------------------------------------------------------------
+// provenanceConformance covers certificate provenance (ADR-0034).
+func provenanceConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("Provenance_EnrolledAtSurvivesEveryRenewal", func(t *testing.T) {
 		// The reason RecordEnrollment and RecordRenewal are two methods rather
@@ -1122,10 +1146,12 @@ func RunRepositoryConformance(t *testing.T, newRepo Factory) {
 			t.Errorf("recording node-a's provenance touched node-b: %+v", b)
 		}
 	})
+}
 
-	// ----------------------------------------------------------------
-	// Connected: derived from the live Tunnel set, never stored
-	// ----------------------------------------------------------------
+// connectedConformance covers Connected: derived from the live Tunnel set, never
+// stored.
+func connectedConformance(t *testing.T, newRepo Factory) {
+	fresh := newRepo.fresh
 
 	t.Run("Connected_IsNotInferredFromLastSeen", func(t *testing.T) {
 		// A Node that reported four seconds ago and then dropped its stream is

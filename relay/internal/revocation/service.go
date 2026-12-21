@@ -57,6 +57,10 @@ type RevocationRecorder func(nodeIDs []string) error
 // matching Node in the registry, in chunks, however many there are.
 const cascadeRecordChunk = 500
 
+// maxCascadeRescans bounds how many times a token cascade re-reads the registry after its
+// initial scan, so a cascade makes at most maxCascadeRescans+1 passes.
+const maxCascadeRescans = 2
+
 // ErrRecorderRequired is returned by RevokeToken and RevokeNodeRecorded when called with a nil
 // recorder, before the token store, the registry, or the Node's lock is touched: a revoke that
 // can run unattributed is the bug, so a nil recorder is refused rather than read as "skip
@@ -339,77 +343,18 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 	}
 	defer unlockToken()
 
-	// Step 1: Revoke the token first — this is the barrier. After this returns,
-	// any subsequent Enroll Validate call for tokenID returns ErrRevoked, so no
-	// new node_id can be minted under this token.
-	if err := s.tokens.Revoke(ctx, tokenID); err != nil {
-		if errors.Is(err, enroll.ErrNotFound) {
-			// Unknown token: log and continue. The cascade is still valid — Nodes
-			// that recorded this tokenID in their provenance must still be revoked.
-			s.logger().InfoContext(ctx, "token not found during revocation, continuing cascade",
-				"token_id", tokenID)
-		} else {
-			return err
-		}
+	if err := s.revokeEnrollmentToken(ctx, tokenID); err != nil {
+		return err
 	}
 
-	// Step 2 + 3: scan the registry, revoke every matching Node, then re-scan: Validate→Upsert in the
-	// enroll handler is not atomic, so a Node can register after the first snapshot. Passes stop
-	// once one adds no new Node, or at the cap.
-	const maxRescanPasses = 2 // initial scan + up to 2 re-scans = 3 passes total
+	// Scan the registry, revoke every matching Node, then re-scan: Validate→Upsert in the enroll
+	// handler is not atomic, so a Node can register after the first snapshot. Passes stop once one
+	// adds no new Node, or at the cap.
 	var total, unrecorded int
-	for pass := 0; pass <= maxRescanPasses; pass++ {
-		var newThisPass int
-		chunk := make([]string, 0, cascadeRecordChunk)
-		pending := make(map[string]struct{}, cascadeRecordChunk)
-
-		// flush records and revokes the accumulated chunk, then resets both
-		// chunk and pending to fresh values (never re-sliced to zero length),
-		// so that this pass's next chunk gets its own backing array rather
-		// than one that might still be aliased by an earlier flush's local
-		// variables.
-		flush := func() {
-			if len(chunk) == 0 {
-				return
-			}
-			n, u := s.revokeChunk(chunk, record, tokenID)
-			newThisPass += n
-			unrecorded += u
-
-			chunk = make([]string, 0, cascadeRecordChunk)
-			pending = make(map[string]struct{}, cascadeRecordChunk)
-		}
-
-		// A failed or partial read must never pass for a settled registry:
-		// otherwise a store error would revoke zero Nodes and report
-		// success, leaving every Node a leaked token enrolled still trusted.
-		// The Nodes that were read are still revoked below — over-denying
-		// beats under-denying — and the cascade then stops and fails loudly
-		// after this pass rather than claiming completion.
-		nodes, listErr := s.reg.ListChecked()
-		for _, n := range nodes {
-			if n.EnrollingTokenID != tokenID {
-				continue
-			}
-			if s.denylist.IsRevoked(n.NodeID) {
-				// Already handled in a prior pass; skip to avoid redundant Disconnect.
-				// Already revoked in a prior pass; it gets no second record, so the existing record stays the
-				// causative one.
-				continue
-			}
-			if _, ok := pending[n.NodeID]; ok {
-				// Already queued in this pass's unflushed chunk; skipping it keeps it to one record.
-				continue
-			}
-			chunk = append(chunk, n.NodeID)
-			pending[n.NodeID] = struct{}{}
-			if len(chunk) >= cascadeRecordChunk {
-				flush()
-			}
-		}
-		flush()
-
+	for pass := 0; pass <= maxCascadeRescans; pass++ {
+		newThisPass, unrecordedThisPass, listErr := s.cascadePass(tokenID, record)
 		total += newThisPass
+		unrecorded += unrecordedThisPass
 		if listErr != nil {
 			ic := newIncompleteCascade(pass, total, unrecorded, listErr)
 			s.logger().ErrorContext(ctx, "token revocation cascade incomplete: registry read failed",
@@ -429,6 +374,70 @@ func (s *Service) RevokeToken(ctx context.Context, tokenID string, record Revoca
 		return &CascadeShortfall{Unrecorded: unrecorded, Total: total}
 	}
 	return nil
+}
+
+// revokeEnrollmentToken revokes tokenID in the token store. It is the barrier the cascade rests
+// on: once it returns, Enroll's Validate refuses tokenID, so no new node_id can be minted under
+// it. An unknown token is logged and is not an error, because Nodes whose provenance names
+// tokenID must still be revoked.
+func (s *Service) revokeEnrollmentToken(ctx context.Context, tokenID string) error {
+	err := s.tokens.Revoke(ctx, tokenID)
+	if errors.Is(err, enroll.ErrNotFound) {
+		s.logger().InfoContext(ctx, "token not found during revocation, continuing cascade",
+			"token_id", tokenID)
+		return nil
+	}
+	return err
+}
+
+// cascadePass reads the registry once and revokes, in chunks of at most cascadeRecordChunk, every
+// Node enrolled under tokenID that is not yet revoked. It returns how many Nodes it revoked, how
+// many of those went unrecorded, and the registry read's error. A failed or partial read never
+// passes for a settled registry: the Nodes that were read are still revoked, since over-denying
+// beats under-denying, and listErr tells the caller to stop and fail rather than claim completion.
+func (s *Service) cascadePass(tokenID string, record RevocationRecorder) (revoked, unrecorded int, listErr error) {
+	chunk := make([]string, 0, cascadeRecordChunk)
+	pending := make(map[string]struct{}, cascadeRecordChunk)
+
+	// flush records and revokes the accumulated chunk, then resets both
+	// chunk and pending to fresh values (never re-sliced to zero length),
+	// so that this pass's next chunk gets its own backing array rather
+	// than one that might still be aliased by an earlier flush's local
+	// variables.
+	flush := func() {
+		if len(chunk) == 0 {
+			return
+		}
+		n, u := s.revokeChunk(chunk, record, tokenID)
+		revoked += n
+		unrecorded += u
+
+		chunk = make([]string, 0, cascadeRecordChunk)
+		pending = make(map[string]struct{}, cascadeRecordChunk)
+	}
+
+	nodes, listErr := s.reg.ListChecked()
+	for _, n := range nodes {
+		if n.EnrollingTokenID != tokenID {
+			continue
+		}
+		if s.denylist.IsRevoked(n.NodeID) {
+			// Already revoked in a prior pass; it gets no second record, so the existing record stays the
+			// causative one, and skipping it avoids a redundant Disconnect.
+			continue
+		}
+		if _, ok := pending[n.NodeID]; ok {
+			// Already queued in this pass's unflushed chunk; skipping it keeps it to one record.
+			continue
+		}
+		chunk = append(chunk, n.NodeID)
+		pending[n.NodeID] = struct{}{}
+		if len(chunk) >= cascadeRecordChunk {
+			flush()
+		}
+	}
+	flush()
+	return revoked, unrecorded, listErr
 }
 
 // revokeChunk locks every id in ids, drops the ids something else already revoked, records the

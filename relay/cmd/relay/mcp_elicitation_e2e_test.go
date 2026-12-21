@@ -261,6 +261,26 @@ func parkRecordFor(t *testing.T, f *relayFixture, requestID string) audit.Record
 	return parks[0]
 }
 
+// decisionRecordFor returns requestID's single KindApprovalDecided audit
+// record, failing the test on zero or more than one.
+func decisionRecordFor(t *testing.T, f *relayFixture, requestID string) audit.Record {
+	t.Helper()
+	decisions := decisionRecordsFor(t, f, requestID)
+	if len(decisions) != 1 {
+		t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
+	}
+	return decisions[0]
+}
+
+// requireAnswered fails the test unless res is a settled answered retry: no
+// further question and no tool error.
+func requireAnswered(t *testing.T, res *sdkmcp.CallToolResult) {
+	t.Helper()
+	if res.NeedsInput() || res.IsError {
+		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
+	}
+}
+
 // elicitDecisionView decodes GET /api/v1/approvals/{id}'s decision list with
 // account_id, which approvalBody (approval_e2e_test.go) does not carry and
 // must not be changed here to add.
@@ -308,9 +328,7 @@ func TestMCPElicitation_ApproveRunsTheJobAndReturnsResults(t *testing.T) {
 	}
 
 	res := answerAsResponder(t, session, restartNginxArgs(), q, qid, "accept")
-	if res.NeedsInput() || res.IsError {
-		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-	}
+	requireAnswered(t, res)
 	if res.InputRequests != nil {
 		t.Errorf("InputRequests = %+v, want nil", res.InputRequests)
 	}
@@ -382,9 +400,7 @@ func TestMCPElicitation_DecisionIsInBandVerifiedRequesterAssertedApprover(t *tes
 
 	q, qid, requestID, planHash := askApproval(t, session, restartNginxArgs())
 	res := answerAsResponder(t, session, restartNginxArgs(), q, qid, "accept")
-	if res.NeedsInput() || res.IsError {
-		t.Fatalf("answered retry: NeedsInput=%v IsError=%v content=%+v", res.NeedsInput(), res.IsError, res.Content)
-	}
+	requireAnswered(t, res)
 
 	park := parkRecordFor(t, f, requestID)
 	if park.Attribution.Verified.AccountID != accountID {
@@ -394,11 +410,7 @@ func TestMCPElicitation_DecisionIsInBandVerifiedRequesterAssertedApprover(t *tes
 		t.Errorf("park verified account name = %q, want %q", park.Attribution.Verified.AccountName, elicitRequesterName)
 	}
 
-	decisions := decisionRecordsFor(t, f, requestID)
-	if len(decisions) != 1 {
-		t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-	}
-	d := decisions[0]
+	d := decisionRecordFor(t, f, requestID)
 	if d.DecisionChannel != "in-band" {
 		t.Errorf("DecisionChannel = %q, want in-band", d.DecisionChannel)
 	}
@@ -498,11 +510,7 @@ func TestMCPElicitation_DeclineIsTerminalAndAudited(t *testing.T) {
 		t.Errorf("AnswerRefused = %+v, want nil", out.AnswerRefused)
 	}
 
-	decisions := decisionRecordsFor(t, f, requestID)
-	if len(decisions) != 1 {
-		t.Fatalf("decision records = %d, want exactly 1: %+v", len(decisions), decisions)
-	}
-	d := decisions[0]
+	d := decisionRecordFor(t, f, requestID)
 	if d.ApprovalAnswer != audit.ApprovalAnswerDenied {
 		t.Errorf("ApprovalAnswer = %q, want %q", d.ApprovalAnswer, audit.ApprovalAnswerDenied)
 	}
