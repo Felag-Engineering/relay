@@ -1,6 +1,6 @@
 module github.com/Felag-Engineering/relay/tools/gitleaks
 
-go 1.26.12
+go 1.27.5
 
 tool github.com/zricethezav/gitleaks/v8
 
