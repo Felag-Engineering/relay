@@ -157,6 +157,18 @@ func FailedUnsentResult() Result {
 	return Result{Outcome: OutcomeFailure, ExitCode: -1, Stderr: []byte(FailedUnsentMessage)}
 }
 
+// RestartUnsentMessage is the Relay-authored reason recorded as the Stderr of a
+// Pending Task the Relay restarted before sending (EX-73). Nothing ever sends such a
+// Task, so "did not run" is a fact.
+const RestartUnsentMessage = "dispatch: the Relay restarted before sending this Task, " +
+	"so the Task was never sent and did not run. Run it again if the work is still needed."
+
+// RestartUnsentResult is the Result of a Pending Task the Relay restarted before
+// sending: cancelled, with RestartUnsentMessage. It is Relay-synthesized.
+func RestartUnsentResult() Result {
+	return Result{Outcome: OutcomeCancelled, Stderr: []byte(RestartUnsentMessage)}
+}
+
 // ErrStreamReplaced is returned by a Conduit's Dispatch, wrapped, when the
 // Node's Tunnel stream ended because a newer stream replaced it. The Node is
 // not offline: the Task stays in flight, and the new stream's reconnect
@@ -630,6 +642,14 @@ type HaltedJobRepository interface {
 	// UnsettledTasksOfHaltedJobs returns every Pending or Dispatched Task whose
 	// Job carries a halt, ordered by Job then Task ID.
 	UnsettledTasksOfHaltedJobs(ctx context.Context) ([]Task, error)
+}
+
+// UnsentTaskRepository is what a Relay restart reads to resolve the Tasks it
+// never sent (EX-73).
+type UnsentTaskRepository interface {
+	// PendingTasksOfUnhaltedJobs returns every Pending Task whose Job carries no
+	// halt, ordered by Job then Task ID.
+	PendingTasksOfUnhaltedJobs(ctx context.Context) ([]Task, error)
 }
 
 // TaskRepository persists Tasks and their dispatch state. Each Mark* method

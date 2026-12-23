@@ -10,7 +10,8 @@
 //     (jobs.WithSendGuard), which commits the withhold itself; a cancel wins over a halt.
 //     The residual is ADR-0013's best effort: a Task already inside the Tunnel write.
 //   - On restart, InFlight() Tasks are re-sent for their result only because the
-//     relay-daemon dedups by Task ID; Pending survivors are never auto-run.
+//     relay-daemon dedups by Task ID; Pending survivors are never sent: the next start
+//     resolves them cancelled (EX-28, EX-73).
 //   - The requester is durable (CreateJob) before any Task is Pending.
 //   - Unreachable, version-refused and halted-before-send Tasks are Resolved, never in
 //     InFlight(). A Task whose send began before a halt stays in flight; after a restart

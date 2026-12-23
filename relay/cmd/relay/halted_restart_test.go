@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Felag-Engineering/relay/relay/internal/audit"
+	"github.com/Felag-Engineering/relay/relay/internal/auditsink"
 	"github.com/Felag-Engineering/relay/relay/internal/dispatch"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 	"github.com/Felag-Engineering/relay/relay/internal/registry"
@@ -307,9 +308,9 @@ func TestNewServer_ControlEnabled_SettlesAHaltedJobBeforeServing(t *testing.T) {
 
 // A restart sends no Task that was never sent into execution, and re-sends
 // none that already reached a terminal state before the crash: a Pending Task
-// stays unsent, and an unreachable or version-refused Task is not reconciled
-// when its Node reconnects.
-// Proves EX-32, EX-33.
+// resolves cancelled unsent, and an unreachable or version-refused Task is not
+// reconciled when its Node reconnects.
+// Proves EX-32, EX-33, EX-73.
 func TestDispatchWiring_ARestartSendsNoPendingUnreachableOrVersionRefusedTask(t *testing.T) {
 	ctx := context.Background()
 	tasks, st := testTaskRepositoryWithStore(t)
@@ -353,6 +354,12 @@ func TestDispatchWiring_ARestartSendsNoPendingUnreachableOrVersionRefusedTask(t 
 	refusedBefore, err := tasks.Get(ctx, "task-refused")
 	if err != nil {
 		t.Fatalf("Get(refused): %v", err)
+	}
+
+	// The sweep runs before any Node registers, as newServer orders it. This test
+	// holds that nothing is sent; the sweep's own proof is in unsent_restart_test.go.
+	if _, err := dispatch.NewReconciler(tasks, nil).SettleUnsentTasks(ctx, st.UnsentTasks(), auditsink.New(st.Audit())); err != nil {
+		t.Fatalf("SettleUnsentTasks: %v", err)
 	}
 
 	// The stack is built here rather than by newDispatchStack so the test can
@@ -413,8 +420,10 @@ func TestDispatchWiring_ARestartSendsNoPendingUnreachableOrVersionRefusedTask(t 
 	if err != nil {
 		t.Fatalf("Get(pending): %v", err)
 	}
-	if pending.State != jobs.DispatchStatePending || !pending.DispatchedAt.IsZero() {
-		t.Errorf("task-pending = %v dispatched %v, want still Pending and never sent into execution", pending.State, pending.DispatchedAt)
+	if pending.State != jobs.DispatchStateResolved || pending.Outcome != jobs.OutcomeCancelled ||
+		!pending.DispatchedAt.IsZero() || string(pending.Stderr) != jobs.RestartUnsentMessage {
+		t.Errorf("task-pending = %v/%v dispatched %v stderr %q, want Resolved/cancelled, never sent into execution, the restart's reason",
+			pending.State, pending.Outcome, pending.DispatchedAt, pending.Stderr)
 	}
 	for _, c := range []struct {
 		id     string

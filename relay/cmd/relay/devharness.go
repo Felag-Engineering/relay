@@ -164,7 +164,8 @@ func newHarnessState(deps *appDeps) (*harnessState, error) {
 	router, reconciler, sink := newDispatchStack(deps.tasks, violations, deps.logger, dispatch.WithResendLimitSettlement(deps.store.Jobs(), harnessAudit))
 	// reconciler is captured by router's onConnect closure and fires on every
 	// Node registration, which is what makes the crash-mid-Job test's restart
-	// reconciliation happen. The start-up sweep runs first, as in newServer.
+	// reconciliation happen. The start-up sweep of halted Jobs runs first, as in
+	// newServer, which has already settled the never-sent Tasks.
 	if err := settleHaltedJobs(reconciler, deps.store.HaltedJobs(), harnessAudit, deps.logger); err != nil {
 		return nil, fmt.Errorf("devharness: %w", err)
 	}

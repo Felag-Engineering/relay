@@ -452,6 +452,15 @@ type PolicyAliasAppender interface {
 	AppendWithPolicyAlias(ctx context.Context, r Record, c policyalias.Change) error
 }
 
+// UnsentTaskAppender resolves a Pending Task the Relay restarted before sending
+// and appends r in one transaction: both land or neither. The Task resolves as
+// jobs.TaskEventRestartUnsent does. It returns jobs.ErrTaskNotFound or
+// jobs.ErrInvalidTaskState, writing nothing, when the Task is gone or no longer
+// Pending.
+type UnsentTaskAppender interface {
+	AppendWithUnsentTask(ctx context.Context, r Record, task jobs.Task, at time.Time) error
+}
+
 // TagWriteAppender applies a batch of tag changes and appends their records
 // (rs[i] records changes[i]) in one transaction: all land or none. It returns
 // registry.ErrTagChanged when a tag no longer holds its Before value,

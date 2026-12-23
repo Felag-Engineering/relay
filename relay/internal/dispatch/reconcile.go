@@ -34,14 +34,14 @@ func withinResendLimit(dispatchedAt, now time.Time) bool {
 	return age >= 0 && age <= ResendForResultLimit
 }
 
-// Reconciler recovers in-flight Tasks after a Relay restart or a Node reconnect (ADR-0004): it
-// re-sends them for their result on connect, ResolveOffline resolves them when their Node goes
-// offline, and SettleHaltedJobs settles halted Jobs at start without sending. A re-send is safe
-// only because the relay-daemon dedups by task_id and never re-runs a Task; it happens only
-// within ResendForResultLimit (EX-71). A resend and a worker's send are serialised by the
-// Router's send slot. Known residual: if a resend has fully returned before the worker reaches
-// its cancel guard, the slot is gone and the worker can record as never sent a Task the
-// Reconciler did send; at-most-once still holds, the record is untruthful.
+// Reconciler recovers in-flight Tasks after a Relay restart or a Node reconnect
+// (ADR-0004): it re-sends them for their result on connect, ResolveOffline
+// resolves them when their Node goes offline, and at start SettleHaltedJobs and
+// SettleUnsentTasks resolve Tasks without sending. A re-send is safe only because
+// the relay-daemon dedups by task_id; it happens only within ResendForResultLimit
+// (EX-71) and is serialised with a worker's send by the Router's send slot. Known
+// residual: a worker can record as never sent a Task the Reconciler did send;
+// at-most-once holds, the record is untruthful.
 type Reconciler struct {
 	tasks   jobs.TaskRepository
 	conduit *Router
@@ -236,6 +236,51 @@ func (r *Reconciler) SettleHaltedJobs(ctx context.Context, halted jobs.HaltedJob
 		}
 	}
 	return settled, errors.Join(errs...)
+}
+
+// UnsentTaskSettler resolves a Pending Task the Relay never sent, with
+// jobs.RestartUnsentResult, and records its outcome in one write. Structural,
+// like SettlementRecorder. It returns jobs.ErrInvalidTaskState or
+// jobs.ErrTaskNotFound, writing nothing, when the Task is no longer Pending.
+type UnsentTaskSettler interface {
+	SettleUnsentTask(ctx context.Context, task jobs.Task, at time.Time) error
+}
+
+// SettleUnsentTasks resolves cancelled, sending nothing, every Pending Task of a
+// Job that carries no halt, and returns how many it resolved (EX-73). It runs
+// once at every start, before any Node can connect, so the
+// Task is never sent and its Job stops reading Running. It halts no Job, and
+// leaves Dispatched Tasks to ReconcileNode. A Task resolved first is skipped; any
+// other error stops the sweep, because a Task left unresolved or unaudited must
+// refuse startup.
+func (r *Reconciler) SettleUnsentTasks(ctx context.Context, unsent jobs.UnsentTaskRepository, settler UnsentTaskSettler) (int, error) {
+	if settler == nil {
+		return 0, errors.New("dispatch: settle never-sent tasks: no settler to write the resolutions")
+	}
+	pending, err := unsent.PendingTasksOfUnhaltedJobs(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("dispatch: settle never-sent tasks: list pending tasks: %w", err)
+	}
+
+	settled := 0
+	for _, task := range pending {
+		now := r.now()
+		if _, err := task.Transition(jobs.TaskEvent{Kind: jobs.TaskEventRestartUnsent}, now); err != nil {
+			if errors.Is(err, jobs.ErrInvalidTaskState) {
+				continue
+			}
+			return settled, fmt.Errorf("dispatch: settle never-sent task %q: %w", task.ID, err)
+		}
+		err := settler.SettleUnsentTask(ctx, task, now)
+		if errors.Is(err, jobs.ErrInvalidTaskState) || errors.Is(err, jobs.ErrTaskNotFound) {
+			continue
+		}
+		if err != nil {
+			return settled, fmt.Errorf("dispatch: settle never-sent task %q: %w", task.ID, err)
+		}
+		settled++
+	}
+	return settled, nil
 }
 
 // SettlementRecorder records the outcome SettleHaltedJobs stored for a Task of

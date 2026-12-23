@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/Felag-Engineering/relay/relay/internal/audit"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
@@ -17,6 +18,7 @@ type sqliteAudit struct {
 }
 
 var _ audit.Repository = (*sqliteAudit)(nil)
+var _ audit.UnsentTaskAppender = (*sqliteAudit)(nil)
 
 // insertAuditSQL is the one INSERT text shared by every audit writer, so their
 // column list cannot drift apart. The last three placeholders are the chain
@@ -138,6 +140,43 @@ func (a *sqliteAudit) AppendWithTasks(ctx context.Context, r audit.Record, tasks
 			if err := createTaskExec(ctx, tx, t); err != nil {
 				return err
 			}
+		}
+		return insertChained(ctx, tx, []preparedAudit{p})
+	})
+}
+
+// AppendWithUnsentTask resolves task, which must be Pending, as the Relay's
+// restart settles a Task it never sent (jobs.TaskEventRestartUnsent) and chains
+// r onto the trail, in one transaction (audit.UnsentTaskAppender). dispatched_at
+// stays NULL, so InFlight never returns the Task.
+//
+// Every refusal happens before BeginTx, so a malformed call writes nothing.
+func (a *sqliteAudit) AppendWithUnsentTask(ctx context.Context, r audit.Record, task jobs.Task, at time.Time) error {
+	switch {
+	case r.ID == "":
+		return errors.New("store: refusing to record an unsent task with no audit record id")
+	case r.Kind != audit.KindDispatch:
+		return fmt.Errorf("store: refusing to record an unsent task as %q, not %q", r.Kind, audit.KindDispatch)
+	case r.JobID == "" || r.JobID != task.JobID:
+		return fmt.Errorf("store: task %q belongs to job %q, not the record's job %q", task.ID, task.JobID, r.JobID)
+	case r.Outcome != jobs.OutcomeCancelled:
+		return errors.New("store: refusing to record an unsent task with an outcome other than cancelled")
+	}
+	p, err := prepareAudit(r)
+	if err != nil {
+		return err
+	}
+
+	res := jobs.RestartUnsentResult()
+	return inTx(ctx, a.db, "unsent task settlement", "unsent task settlement", func(tx *sql.Tx) error {
+		err := transitionTx(ctx, tx, task.ID, jobs.TaskEventRestartUnsent, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `
+				UPDATE tasks SET state = 'resolved', outcome = ?, stderr = ?, resolved_at = ? WHERE task_id = ?`,
+				int(res.Outcome), res.Stderr, formatTime(roundTripTime(at)), task.ID)
+			return err
+		})
+		if err != nil {
+			return err
 		}
 		return insertChained(ctx, tx, []preparedAudit{p})
 	})

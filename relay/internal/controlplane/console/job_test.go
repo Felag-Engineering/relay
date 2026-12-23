@@ -764,6 +764,32 @@ func TestJob_CompleteJobWithNoDispatchRecordSaysNoneFound(t *testing.T) {
 	}
 }
 
+// A Job whose newest dispatch row is the Relay's own restart settlement of a
+// Task it never sent, with no Principal and no approval, is not called ungated:
+// the row says nothing of how the Job was gated.
+// Proves EX-73.
+func TestJob_ASettlementRowIsNotTakenAsTheDispatchRecord(t *testing.T) {
+	tasks := gatedTasks()
+	q := &fakeQueries{
+		jobs:  []capability.JobSummary{oneJob(tasks, jobs.RiskClassMutate)},
+		tasks: tasks,
+		rows: []capability.AuditRow{{
+			Kind:    audit.KindDispatch,
+			JobID:   testJobID,
+			Outcome: jobs.OutcomeCancelled,
+			Reason:  "settled_after_restart=never_sent task_id=task-1",
+		}},
+	}
+	body := jobBody(t, jobDeps(q), jobPath(""))
+
+	if strings.Contains(body, "not gated by an approval") {
+		t.Error("a Job whose newest dispatch row is a settlement row was called ungated, which it cannot know")
+	}
+	if !strings.Contains(body, "whether it was gated is not known") {
+		t.Error("a Job whose newest dispatch row is a settlement row does not say whether it was gated is not known")
+	}
+}
+
 // TestJob_UnknownJobIs404 — an id that was never dispatched has no Job, and
 // the page says so rather than rendering an empty one.
 func TestJob_UnknownJobIs404(t *testing.T) {

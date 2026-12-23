@@ -398,6 +398,40 @@ func (s *Sink) RecordHaltedSettlement(ctx context.Context, task jobs.Task, res j
 	})
 }
 
+// SettleUnsentTask resolves task, a Pending Task the Relay restarted before
+// sending, and records its outcome as a KindDispatch row in one transaction
+// (EX-73): the Relay's act, so no Principal, Attribution, Selector or arguments.
+// Stderr is the Relay-authored reason jobs.RestartUnsentResult holds. A
+// repository that is not an audit.UnsentTaskAppender refuses before anything
+// is touched.
+func (s *Sink) SettleUnsentTask(ctx context.Context, task jobs.Task, at time.Time) error {
+	app, ok := s.repo.(audit.UnsentTaskAppender)
+	if !ok {
+		return errors.New("auditsink: the audit repository cannot settle an unsent task atomically")
+	}
+	id, err := s.newID()
+	if err != nil {
+		return fmt.Errorf("auditsink: settle unsent task: generate audit record id: %w", err)
+	}
+	res := jobs.RestartUnsentResult()
+	rec := audit.Record{
+		ID:            id,
+		Timestamp:     s.now(),
+		Kind:          audit.KindDispatch,
+		JobID:         task.JobID,
+		NodeID:        task.NodeID,
+		ActionKind:    approval.ActionKindName(task.Action.Kind),
+		OperationName: task.Action.OperationName,
+		Outcome:       res.Outcome,
+		Reason:        "settled_after_restart=never_sent task_id=" + task.ID,
+		Stderr:        res.Stderr,
+	}
+	if err := app.AppendWithUnsentTask(ctx, rec, task, at); err != nil {
+		return fmt.Errorf("auditsink: settle unsent task: %w", err)
+	}
+	return nil
+}
+
 // RecordResendLimitSettlement records the outcome the Reconciler stored for a
 // Task it withheld as past the resend limit (EX-71), as a KindDispatch row: the
 // Relay's act, so no Principal, Attribution, Selector or arguments.

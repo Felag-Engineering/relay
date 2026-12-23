@@ -18,6 +18,7 @@ type sqliteJobs struct {
 
 var _ jobs.JobRepository = (*sqliteJobs)(nil)
 var _ jobs.HaltedJobRepository = (*sqliteJobs)(nil)
+var _ jobs.UnsentTaskRepository = (*sqliteJobs)(nil)
 
 // CreateJob persists a new Job, including its Requester, in one write.
 //
@@ -232,5 +233,15 @@ func (j *sqliteJobs) UnsettledTasksOfHaltedJobs(ctx context.Context) ([]jobs.Tas
 	return queryTasks(ctx, j.db,
 		`WHERE state IN ('pending', 'dispatched')
 		   AND job_id IN (SELECT job_id FROM jobs WHERE halt_task_id IS NOT NULL)
+		 ORDER BY job_id, task_id`)
+}
+
+// PendingTasksOfUnhaltedJobs returns every Pending Task whose Job carries no
+// halt, ordered by Job then Task ID. It is disjoint from
+// UnsettledTasksOfHaltedJobs: a Job either carries a halt or does not.
+func (j *sqliteJobs) PendingTasksOfUnhaltedJobs(ctx context.Context) ([]jobs.Task, error) {
+	return queryTasks(ctx, j.db,
+		`WHERE state = 'pending'
+		   AND job_id NOT IN (SELECT job_id FROM jobs WHERE halt_task_id IS NOT NULL)
 		 ORDER BY job_id, task_id`)
 }
