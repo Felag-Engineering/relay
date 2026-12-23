@@ -357,7 +357,7 @@ func looksLikeTokenID(s string) bool {
 	return true
 }
 
-// attempt publishes e via s.attempts, the one place an AttemptEvent is built;
+// attempt publishes e via s.attempts, the one place an AttemptEvent is published;
 // a nil s.attempts is a no-op. e.TokenID comes from the unauthenticated
 // request, attacker-controlled in length and content, so anything that is not
 // exactly tokenIDLen lowercase hex is blanked before publish. That is lossless
@@ -373,249 +373,281 @@ func (s *Server) attempt(ctx context.Context, e AttemptEvent) {
 	s.attempts.Attempt(ctx, e)
 }
 
+// refusal is why one Enroll attempt was refused: the status the daemon is
+// answered with, and the reason only the AttemptObserver learns (EN-26).
+type refusal struct {
+	reason AttemptReason
+	wire   error
+}
+
+func refuse(reason AttemptReason, code codes.Code, msg string) *refusal {
+	return &refusal{reason: reason, wire: status.Error(code, msg)}
+}
+
+// refuseInternal is every unexpected Relay-side failure: one opaque answer on the wire.
+func refuseInternal() *refusal {
+	return refuse(AttemptInternal, codes.Internal, "enrollment failed")
+}
+
+// refuseTokenAs is every refusal of the token itself. The wire answer is the
+// same whatever the reason, so it is no oracle for the token's state (EN-26).
+func refuseTokenAs(reason AttemptReason) *refusal {
+	return refuse(reason, codes.PermissionDenied, "enrollment token rejected")
+}
+
 // Enroll validates the Enrollment Token, signs the CSR with a Relay-assigned node_id,
 // records the Node in the registry, stamps relay:node-id (the only relay: label
 // enrollment writes), writes the token's initial tags as the minting Account's act,
 // and returns the issued certificate, CA bundle, and the relay: label assigned.
 //
-// Sign and registry writes happen only after the token validates; any rejection leaves
-// no certificate and no registry entry (fail-closed).
+// Sign and registry writes happen only after the token validates (fail-closed).
+// It publishes exactly one AttemptEvent per call, here and nowhere else.
 func (s *Server) Enroll(ctx context.Context, req *relayv1.EnrollRequest) (*relayv1.EnrollResponse, error) {
-	source := peerIP(ctx)
-
-	// a. Rate-limit check: runs before any token validation or CSR signing so that
-	//    a throttled rejection cannot be used to probe whether an Enrollment Token
-	//    is valid (no oracle). Nil limiter is skipped to preserve backward
-	//    compatibility for servers constructed without WithRateLimiter.
-	if s.limiter != nil && !s.limiter.Allow(source) {
-		// The token is not parsed yet, and parsing it here would undo the
-		// no-oracle ordering above (rate-limit before Validate) — TokenID
-		// stays empty.
-		s.attempt(ctx, AttemptEvent{Reason: AttemptRateLimited, Source: source})
-		return nil, status.Error(codes.ResourceExhausted, "enrollment rate limit exceeded")
+	at := AttemptEvent{Source: peerIP(ctx)}
+	resp, refused := s.enroll(ctx, req, &at)
+	if refused != nil {
+		at.Reason = refused.reason
+		s.attempt(ctx, at)
+		return nil, refused.wire
 	}
 
-	// b. Reject empty token or empty CSR.
+	if s.observer != nil {
+		s.observer.IncEnrollment()
+	}
+	at.Accepted = true
+	s.attempt(ctx, at)
+	return resp, nil
+}
+
+// enroll runs one attempt's steps in order. It fills in at.TokenID and
+// at.NodeID as each becomes known, so a refusal is published with the ids
+// known by then and no others.
+func (s *Server) enroll(ctx context.Context, req *relayv1.EnrollRequest, at *AttemptEvent) (*relayv1.EnrollResponse, *refusal) {
+	// The rate limit runs before the token is parsed, let alone validated, so a
+	// throttled rejection cannot be used to probe whether a token is valid. A nil
+	// limiter means WithRateLimiter was not used.
+	if s.limiter != nil && !s.limiter.Allow(at.Source) {
+		return nil, refuse(AttemptRateLimited, codes.ResourceExhausted, "enrollment rate limit exceeded")
+	}
 	if req.GetEnrollmentToken() == "" || len(req.GetCsr()) == 0 {
-		s.attempt(ctx, AttemptEvent{Reason: AttemptMalformed, Source: source})
-		return nil, status.Error(codes.InvalidArgument, "enrollment_token and csr are required")
+		return nil, refuse(AttemptMalformed, codes.InvalidArgument, "enrollment_token and csr are required")
+	}
+	nodeLabels, refused := parseSelfLabels(req.GetSelfLabels())
+	if refused != nil {
+		return nil, refused
 	}
 
-	// c. Parse self_labels (no side effects). Each must be a well-formed
-	//    node: label (registry.WellFormedLabel), so a daemon can never write
-	//    another namespace (invariant 7) or a label that renders as more than
-	//    one Selector term. One bad label refuses the whole request, where
-	//    Hello drops it (selectors-and-labels.md): enrollment is one-shot and
-	//    supervised, and a per-label drop would let a Node join with silently
-	//    fewer labels than it asked for.
-	nodeLabels := make(map[string]string, len(req.GetSelfLabels()))
-	for _, l := range req.GetSelfLabels() {
-		bare, ok := protoconv.ParseNodeLabel(l.GetKey(), l.GetValue())
-		if !ok {
-			s.attempt(ctx, AttemptEvent{Reason: AttemptMalformed, Source: source})
-			// The wire key is attacker-controlled up to the gRPC message
-			// limit; the error is bounded before it is quoted.
-			boundedKey, _ := registry.BoundLogKey(l.GetKey())
-			return nil, status.Errorf(codes.InvalidArgument,
-				"self_labels must be node:-prefixed, with a non-empty bare key of at most %d bytes and a "+
-					"(possibly empty) value of at most %d bytes, every byte of both in [A-Za-z0-9._-] "+
-					"(offending key: %q)",
-				registry.MaxLabelKeyLen, registry.MaxLabelValueLen, boundedKey)
-		}
-		nodeLabels[bare] = l.GetValue()
-	}
-	// The count is checked after the per-label checks and refuses the whole
-	// request for the same reason: keeping some labels would be the Relay
-	// choosing which of a Node's labels a Selector sees. Numbers only, never a
-	// key or value.
-	if !registry.WithinNodeLabelCap(len(nodeLabels)) {
-		s.attempt(ctx, AttemptEvent{Reason: AttemptMalformed, Source: source})
-		return nil, status.Errorf(codes.InvalidArgument,
-			"self_labels: a Node declares at most %d node: labels, defaults included; %d were sent",
-			registry.MaxNodeLabels, len(nodeLabels))
-	}
-
-	// d. Extract the public token ID from the credential for provenance storage.
-	//    This is the non-secret half of "id.secret"; used only after Validate succeeds.
-	var tokenID string
-	if parts := strings.SplitN(req.GetEnrollmentToken(), secretSep, 2); len(parts) == 2 {
-		tokenID = parts[0]
-	}
-
-	// e. Validate the token. Collapse all sentinel rejection errors into a single
-	//    PermissionDenied so the caller cannot use error distinctions as a state oracle.
-	//    The decision on the token's initial tags is part of validation, ahead of
-	//    the use count: a refusal that is certain must leave no Node and burn no
-	//    use. With no writer wired the enrollment fails closed rather than
-	//    dropping tags silently.
+	// The decision on the token's initial tags is part of validation, ahead of
+	// the use count: a refusal that is certain must leave no Node and burn no
+	// use. With no writer wired the enrollment fails closed rather than
+	// dropping tags silently.
+	at.TokenID = publicTokenID(req.GetEnrollmentToken())
 	grant, err := s.tokens.validate(ctx, req.GetEnrollmentToken(), s.checkInitialTags)
 	if err != nil {
-		// ErrInvalidToken deliberately fuses malformed/unknown-id/wrong-secret
-		// at the RPC boundary (token.go), so AttemptUnknown is the honest name
-		// for it here — the Console gets one bucket for "not a real token",
-		// same as the daemon's single PermissionDenied.
-		reason := AttemptInternal
-		switch {
-		case errors.Is(err, ErrExpired):
-			reason = AttemptExpired
-		case errors.Is(err, ErrRevoked):
-			reason = AttemptRevoked
-		case errors.Is(err, ErrExhausted):
-			reason = AttemptExhausted
-		case errors.Is(err, ErrInvalidToken):
-			reason = AttemptUnknown
-		case errors.Is(err, ErrInvalidScope), errors.Is(err, ErrInvalidInitialTags):
-			reason = AttemptInvalidScope
-		}
-		s.attempt(ctx, AttemptEvent{Reason: reason, TokenID: tokenID, Source: source})
-		if errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrExpired) ||
-			errors.Is(err, ErrRevoked) || errors.Is(err, ErrExhausted) ||
-			errors.Is(err, ErrInvalidScope) || errors.Is(err, ErrInvalidInitialTags) {
-			if errors.Is(err, ErrInvalidScope) || errors.Is(err, ErrInvalidInitialTags) {
-				// The offending entry surfaces here and nowhere else: it never
-				// goes on the wire, and the collapse below returns the same
-				// PermissionDenied every other token rejection returns, so it
-				// cannot become an oracle that distinguishes this rejection
-				// from any other. (Token.LogValue emits the same fields.)
-				s.logger().WarnContext(ctx, "enrollment denied: stored token scope or initial tags do not hold",
-					"token_id", tokenID, "err", err)
-			}
-			return nil, status.Error(codes.PermissionDenied, "enrollment token rejected")
-		}
-		return nil, status.Error(codes.Internal, "enrollment failed")
+		return nil, s.refuseToken(ctx, at.TokenID, err)
 	}
 
-	// f. Generate a Relay-assigned node_id; the CSR subject is never trusted (ADR-0006).
+	// The node_id is Relay-assigned: SignCSR ignores the CSR subject and sets
+	// CN=nodeID authoritatively (ADR-0006).
 	nodeID, err := s.newID()
 	if err != nil {
-		s.attempt(ctx, AttemptEvent{Reason: AttemptInternal, TokenID: tokenID, Source: source})
-		return nil, status.Error(codes.Internal, "enrollment failed")
+		return nil, refuseInternal()
 	}
-
-	// g. Sign the CSR. SignCSR ignores the CSR subject and sets CN=nodeID authoritatively.
+	at.NodeID = nodeID
 	certPEM, err := s.signer.SignCSR(req.GetCsr(), nodeID)
 	if err != nil {
 		// A caller-supplied CSR failing to sign reads more honestly as
 		// malformed input than a Relay-internal failure.
-		s.attempt(ctx, AttemptEvent{Reason: AttemptMalformed, TokenID: tokenID, NodeID: nodeID, Source: source})
-		return nil, status.Error(codes.InvalidArgument, "invalid CSR")
+		return nil, refuse(AttemptMalformed, codes.InvalidArgument, "invalid CSR")
 	}
 
-	// h. Read back what was actually signed (see issuedCertificate).
-	issued := issuedCertificate(certPEM)
-	fp := issued.Fingerprint
-
-	// i. Map proto Facts -> registry.Facts; nil-safe.
-	facts, refusedFacts := protoconv.FactsFromProtoWithRefusals(req.GetFacts())
-	if len(refusedFacts) > 0 {
-		// Field names from a closed set, never a value: the refused value is
-		// exactly what the bound decided not to trust.
-		s.logger().WarnContext(ctx, "refused malformed Facts fields; recorded as not reported",
-			"node_id", nodeID, "refused_fields", refusedFacts)
-	}
-
-	// j. Record the Node. This is the only write path for node-space labels + Facts.
-	if _, err := s.registry.Upsert(registry.Report{
+	facts := s.boundedFacts(ctx, nodeID, req.GetFacts())
+	report := registry.Report{
 		NodeID:           nodeID,
-		CertFingerprint:  fp,
 		Facts:            facts,
-		EnrollingTokenID: tokenID,
-	}.WithNodeLabels(nodeLabels)); err != nil {
-		if errors.Is(err, registry.ErrAtCapacity) {
-			s.attempt(ctx, AttemptEvent{Reason: AttemptAtCapacity, TokenID: tokenID, NodeID: nodeID, Source: source})
-			return nil, status.Error(codes.ResourceExhausted, "fleet registry at capacity")
-		}
-		s.attempt(ctx, AttemptEvent{Reason: AttemptInternal, TokenID: tokenID, NodeID: nodeID, Source: source})
-		return nil, status.Error(codes.Internal, "enrollment failed")
+		EnrollingTokenID: at.TokenID,
+	}.WithNodeLabels(nodeLabels)
+	if refused := s.recordNode(ctx, report, issuedCertificate(certPEM)); refused != nil {
+		return nil, refused
 	}
 
-	// j2. Record the certificate provenance, after the Upsert that creates the
-	//     row. A failure is logged, not fatal: refusing would strand an enrolled
-	//     Node over bookkeeping, and the next renewal records the expiry. It
-	//     publishes no AttemptEvent, since Enroll goes on to succeed.
-	if err := s.registry.RecordEnrollment(nodeID, issued, s.now()); err != nil {
-		s.logger().WarnContext(ctx, "recording enrollment certificate provenance failed",
-			"node_id", nodeID, "err", err)
-	}
-
-	// k. Stamp relay:node-id, the only relay: label enrollment writes. Every
-	//    other relay: key is written only by the Relay action that defines it
-	//    (invariant 7), so the token carries none.
-	relayBare := map[string]string{registry.NodeIDKey: nodeID}
-	if err := s.registry.SetRelayLabels(nodeID, relayBare); err != nil {
+	// From here the Node is recorded and its identity signed, so every refusal
+	// also denylists the node_id: the daemon is told the enrollment failed and
+	// must not be able to dial a Tunnel.
+	if refused := s.completeNode(ctx, nodeID, at.TokenID, grant); refused != nil {
 		s.denylistMintedNode(nodeID)
-		s.attempt(ctx, AttemptEvent{Reason: AttemptInternal, TokenID: tokenID, NodeID: nodeID, Source: source})
-		return nil, status.Error(codes.Internal, "enrollment failed")
+		return nil, refused
 	}
 
-	// k2. Write the token's initial tags through the capability layer's tag
-	//     write, as the minting Account's act, one tag_write record each. The
-	//     authorization and the parse were decided before the use was counted,
-	//     so only a store error can fail here, the same posture as a
-	//     SetRelayLabels failure above. The Node is already recorded and its
-	//     identity signed, so a failure also denylists the node_id: the daemon
-	//     was told the enrollment failed and must not be able to dial a Tunnel.
-	if len(grant.InitialTags) > 0 {
-		if err := s.tags.WriteInitialTags(ctx, grant.MintedBy, tokenID, nodeID, grant.InitialTags); err != nil {
-			s.logger().WarnContext(ctx, "writing initial tags failed",
-				"node_id", nodeID, "token_id", tokenID, "err", err)
-			s.denylistMintedNode(nodeID)
-			s.attempt(ctx, AttemptEvent{Reason: AttemptInternal, TokenID: tokenID, NodeID: nodeID, Source: source})
-			return nil, status.Error(codes.Internal, "enrollment failed")
-		}
-	}
-
-	// Post-Upsert recheck: the Validate→Upsert sequence is not atomic,
-	// so a concurrent RevokeToken cascade can complete its bounded re-scan in the
-	// window between our Validate and this Upsert, missing this Node. Re-read the
-	// enrolling token's state now that the Node is durably recorded; if it was
-	// revoked mid-flight, self-denylist this node_id and fail closed. Skipped when
-	// the check is not wired (revocationChecker == nil) to preserve existing behavior.
-	if s.revocationChecker != nil {
-		revoked, err := s.revocationChecker.IsRevoked(ctx, tokenID)
-		if err != nil || revoked {
-			// Fail closed: on an indeterminate check or a confirmed revocation,
-			// revoke the just-minted identity.
-			s.denylistMintedNode(nodeID)
-			// Log the raw check error (nil on the confirmed-revocation path) so the
-			// denial reason is unambiguous once a persistent store makes err != nil
-			// reachable. err is a repository error, never credential material.
-			s.logger().WarnContext(ctx, "enrollment denied: token revoked mid-enrollment",
-				"node_id", nodeID, "token_id", tokenID, "check_err", err)
-			s.attempt(ctx, AttemptEvent{Reason: AttemptRevokedMidEnrollment, TokenID: tokenID, NodeID: nodeID, Source: source})
-			return nil, status.Error(codes.PermissionDenied, "enrollment token rejected")
-		}
-	}
-
-	// l. Build assigned_labels, keeping the "relay:" namespace prefix in Key per proto
-	//    convention. It carries relay:node-id alone; initial tags are tags, not assigned.
+	// Key keeps the "relay:" namespace prefix per proto convention. relay:node-id
+	// is the only label here; initial tags are tags, not assigned.
 	assigned := []*relayv1.Label{{Key: scopePrefix + registry.NodeIDKey, Value: nodeID}}
 
-	// m. Log one audit line. tokenID is the public half of the credential — safe to log.
-	//    Never log the secret half or the full plaintext credential.
+	// token_id is the public half of the credential. Never log the secret half
+	// or the full plaintext credential.
 	s.logger().InfoContext(ctx, "node enrolled",
 		"node_id", nodeID,
-		"token_id", tokenID,
+		"token_id", at.TokenID,
 		"hostname", facts.Hostname,
 		"node_label_count", len(nodeLabels),
-		"relay_label_count", len(relayBare),
+		"relay_label_count", len(assigned),
 		"initial_tag_count", len(grant.InitialTags),
 	)
 
-	// n. Record the successful Enrollment for observability. Only the success
-	//    path reaches here — every failure path above returns earlier.
-	if s.observer != nil {
-		s.observer.IncEnrollment()
-	}
-	s.attempt(ctx, AttemptEvent{Accepted: true, NodeID: nodeID, TokenID: tokenID, Source: source})
-
-	// o. Return the response.
 	return &relayv1.EnrollResponse{
 		NodeId:         nodeID,
 		Certificate:    certPEM,
 		CaBundle:       s.signer.Bundle(),
 		AssignedLabels: assigned,
 	}, nil
+}
+
+// parseSelfLabels returns the declared node: labels by bare key. Each must be
+// well-formed (registry.WellFormedLabel), so a daemon can never write another
+// namespace (invariant 7) or a label that renders as more than one Selector
+// term. One bad label refuses the whole request, where Hello drops it
+// (selectors-and-labels.md): enrollment is one-shot and supervised, and a drop
+// would let a Node join with silently fewer labels than it asked for.
+func parseSelfLabels(labels []*relayv1.Label) (map[string]string, *refusal) {
+	nodeLabels := make(map[string]string, len(labels))
+	for _, l := range labels {
+		bare, ok := protoconv.ParseNodeLabel(l.GetKey(), l.GetValue())
+		if !ok {
+			// The wire key is attacker-controlled up to the gRPC message
+			// limit; the error is bounded before it is quoted.
+			boundedKey, _ := registry.BoundLogKey(l.GetKey())
+			return nil, refuse(AttemptMalformed, codes.InvalidArgument, fmt.Sprintf(
+				"self_labels must be node:-prefixed, with a non-empty bare key of at most %d bytes and a "+
+					"(possibly empty) value of at most %d bytes, every byte of both in [A-Za-z0-9._-] "+
+					"(offending key: %q)",
+				registry.MaxLabelKeyLen, registry.MaxLabelValueLen, boundedKey))
+		}
+		nodeLabels[bare] = l.GetValue()
+	}
+	// Too many refuses the whole request too: keeping some would be the Relay
+	// choosing which of a Node's labels a Selector sees. Numbers only, never a
+	// key or value.
+	if !registry.WithinNodeLabelCap(len(nodeLabels)) {
+		return nil, refuse(AttemptMalformed, codes.InvalidArgument, fmt.Sprintf(
+			"self_labels: a Node declares at most %d node: labels, defaults included; %d were sent",
+			registry.MaxNodeLabels, len(nodeLabels)))
+	}
+	return nodeLabels, nil
+}
+
+// publicTokenID is the non-secret half of an "id.secret" credential, or empty
+// when the credential does not parse. It names a real token only once the
+// credential has validated.
+func publicTokenID(credential string) string {
+	id, _, ok := strings.Cut(credential, secretSep)
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+// refuseToken maps a validation error to its refusal. Anything that is not a
+// known token rejection is a Relay-side failure.
+func (s *Server) refuseToken(ctx context.Context, tokenID string, err error) *refusal {
+	switch {
+	case errors.Is(err, ErrExpired):
+		return refuseTokenAs(AttemptExpired)
+	case errors.Is(err, ErrRevoked):
+		return refuseTokenAs(AttemptRevoked)
+	case errors.Is(err, ErrExhausted):
+		return refuseTokenAs(AttemptExhausted)
+	case errors.Is(err, ErrInvalidToken):
+		// ErrInvalidToken deliberately fuses malformed, unknown-id and
+		// wrong-secret (token.go), so AttemptUnknown is the honest name for it.
+		return refuseTokenAs(AttemptUnknown)
+	case errors.Is(err, ErrInvalidScope), errors.Is(err, ErrInvalidInitialTags):
+		// The offending entry surfaces here and nowhere else: it never goes on
+		// the wire. (Token.LogValue emits the same fields.)
+		s.logger().WarnContext(ctx, "enrollment denied: stored token scope or initial tags do not hold",
+			"token_id", tokenID, "err", err)
+		return refuseTokenAs(AttemptInvalidScope)
+	default:
+		return refuseInternal()
+	}
+}
+
+// boundedFacts converts the self-reported Facts (nil-safe), dropping and
+// logging each malformed field.
+func (s *Server) boundedFacts(ctx context.Context, nodeID string, reported *relayv1.Facts) registry.Facts {
+	facts, refusedFacts := protoconv.FactsFromProtoWithRefusals(reported)
+	if len(refusedFacts) > 0 {
+		// Field names from a closed set, never a value: the refused value is
+		// exactly what the bound decided not to trust.
+		s.logger().WarnContext(ctx, "refused malformed Facts fields; recorded as not reported",
+			"node_id", nodeID, "refused_fields", refusedFacts)
+	}
+	return facts
+}
+
+// recordNode writes the Node to the registry, then the provenance of the
+// certificate just signed for it. It is the only write path for enrollment's
+// node: labels and Facts.
+func (s *Server) recordNode(ctx context.Context, report registry.Report, issued registry.Certificate) *refusal {
+	report.CertFingerprint = issued.Fingerprint
+	if _, err := s.registry.Upsert(report); err != nil {
+		if errors.Is(err, registry.ErrAtCapacity) {
+			return refuse(AttemptAtCapacity, codes.ResourceExhausted, "fleet registry at capacity")
+		}
+		return refuseInternal()
+	}
+
+	// After the Upsert that creates the row. A failure is logged, not fatal:
+	// refusing would strand an enrolled Node over bookkeeping, and the next
+	// renewal records the expiry.
+	if err := s.registry.RecordEnrollment(report.NodeID, issued, s.now()); err != nil {
+		s.logger().WarnContext(ctx, "recording enrollment certificate provenance failed",
+			"node_id", report.NodeID, "err", err)
+	}
+	return nil
+}
+
+// completeNode does what is left once the Node is recorded: its relay:node-id
+// label, the token's initial tags, and the revocation recheck. The caller
+// denylists the node_id on any refusal.
+func (s *Server) completeNode(ctx context.Context, nodeID, tokenID string, grant Grant) *refusal {
+	// relay:node-id is the only relay: label enrollment writes. Every other
+	// relay: key is written only by the Relay action that defines it
+	// (invariant 7), so the token carries none.
+	if err := s.registry.SetRelayLabels(nodeID, map[string]string{registry.NodeIDKey: nodeID}); err != nil {
+		return refuseInternal()
+	}
+
+	// The tags go through the capability layer's tag write, as the minting
+	// Account's act, one tag_write record each. The authorization and the parse
+	// were decided before the use was counted, so only a store error can fail here.
+	if len(grant.InitialTags) > 0 {
+		if err := s.tags.WriteInitialTags(ctx, grant.MintedBy, tokenID, nodeID, grant.InitialTags); err != nil {
+			s.logger().WarnContext(ctx, "writing initial tags failed",
+				"node_id", nodeID, "token_id", tokenID, "err", err)
+			return refuseInternal()
+		}
+	}
+	return s.recheckRevocation(ctx, nodeID, tokenID)
+}
+
+// recheckRevocation re-reads the enrolling token's state now that the Node is
+// durably recorded. Validate→Upsert is not atomic, so a concurrent RevokeToken
+// cascade can finish its bounded re-scan between the two and miss this Node.
+// An indeterminate check refuses too (fail closed). Skipped when
+// WithPostEnrollRevocationCheck was not used.
+func (s *Server) recheckRevocation(ctx context.Context, nodeID, tokenID string) *refusal {
+	if s.revocationChecker == nil {
+		return nil
+	}
+	revoked, err := s.revocationChecker.IsRevoked(ctx, tokenID)
+	if err == nil && !revoked {
+		return nil
+	}
+	// check_err is nil when the token is confirmed revoked, which tells the two
+	// refusals apart. It is a repository error, never credential material.
+	s.logger().WarnContext(ctx, "enrollment denied: token revoked mid-enrollment",
+		"node_id", nodeID, "token_id", tokenID, "check_err", err)
+	return refuseTokenAs(AttemptRevokedMidEnrollment)
 }
 
 // Renew issues a fresh certificate for the same node_id authenticated via the
