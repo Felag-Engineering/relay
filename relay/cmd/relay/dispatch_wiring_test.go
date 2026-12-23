@@ -996,7 +996,7 @@ func TestDispatchWiring_AHaltedJobsUnsentTasksAreNeverSentAfterARestart(t *testi
 // Task's TaskRequest is never written, it resolves cancelled with the halt as
 // its reason and no DispatchedAt, and nothing is left in flight for a
 // Reconciler to send (invariant 4).
-// Proves EX-26, EX-34.
+// Proves EX-26, EX-72.
 func TestDispatchWiring_AHaltClosingAfterASiblingPassedAdmitWithholdsItsSend(t *testing.T) {
 	tasks, st := testTaskRepositoryWithStore(t)
 	reads := newSignalInFlight(tasks)

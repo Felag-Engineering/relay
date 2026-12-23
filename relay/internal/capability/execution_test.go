@@ -763,6 +763,7 @@ func TestJobEngine_DispatchPanicFailsOnlyThatTask(t *testing.T) {
 // Running. The Task is never sent and never enters InFlight, and the panic value stays out
 // of the returned error and the stored row.
 // Regresses the Job-stays-Running gap (issue 1437).
+// Proves EX-74.
 func TestJobEngine_DispatchPanicBeforeMarkDispatchedResolvesTheTaskUnsent(t *testing.T) {
 	jobsRepo, tasksRepo := testEngineStore(t)
 	var log []string
@@ -888,6 +889,7 @@ func (panicOnFailUnsent) MarkFailedUnsent(context.Context, string, time.Time) er
 
 // TestJobEngine_APanicRecordingAnUnsentTaskLeavesItPendingAndTheRelayUp: a panic inside the
 // unsent write is recovered too, so the Relay survives and the Task stays Pending.
+// Proves EX-75.
 func TestJobEngine_APanicRecordingAnUnsentTaskLeavesItPendingAndTheRelayUp(t *testing.T) {
 	jobsRepo, tasksRepo := testEngineStore(t)
 	var log []string
@@ -2545,7 +2547,7 @@ func (w *cancelAfterDispatchTasks) MarkDispatched(ctx context.Context, id string
 // guard: a cancel recorded right after admit is seen by the guard the Conduit
 // consults before its wire write; the guard commits the withhold itself and the
 // Task is never sent. The engine has no check of its own ahead of the Conduit.
-// Proves EX-34, EX-37.
+// Proves EX-37, EX-72.
 func TestJobEngine_CancelAfterAdmitWithholdsThroughTheGuard(t *testing.T) {
 	const jobID, taskID = "job-id-1", "task-id-3"
 	c := newScriptConduit()

@@ -424,6 +424,7 @@ func TestMarkVersionRefused_FromPending(t *testing.T) {
 // worker failed before it was marked Dispatched: a Pending Task moves straight to
 // Resolved/OutcomeFailure with exit code -1 and the FailedUnsentMessage, no
 // DispatchedAt, and is absent from InFlight (it was never sent).
+// Proves EX-74.
 func TestMarkFailedUnsent_FromPending(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
@@ -467,6 +468,7 @@ func TestMarkFailedUnsent_FromPending(t *testing.T) {
 // TestMarkFailedUnsent_RefusesADispatchedTask pins invariant 4 at the store: a Task
 // whose MarkDispatched committed is never recorded as unsent; it stays Dispatched
 // and in InFlight.
+// Proves EX-74.
 func TestMarkFailedUnsent_RefusesADispatchedTask(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
