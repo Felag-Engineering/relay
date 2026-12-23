@@ -125,6 +125,28 @@ func settleHaltedJobs(reconciler *dispatch.Reconciler, halted jobs.HaltedJobRepo
 	return nil
 }
 
+// unsentTasksSettleBudget bounds the start-up sweep of never-sent Tasks, which
+// runs ahead of the listener.
+const unsentTasksSettleBudget = 30 * time.Second
+
+var _ dispatch.UnsentTaskSettler = (*auditsink.Sink)(nil)
+
+// settleUnsentTasks runs the Reconciler's start-up sweep of Pending Tasks of
+// Jobs that are not halted. newServer runs it on every start, before the Tunnel
+// serves.
+func settleUnsentTasks(reconciler *dispatch.Reconciler, unsent jobs.UnsentTaskRepository, settler dispatch.UnsentTaskSettler, logger *slog.Logger) error {
+	ctx, cancel := context.WithTimeout(context.Background(), unsentTasksSettleBudget)
+	defer cancel()
+	n, err := reconciler.SettleUnsentTasks(ctx, unsent, settler)
+	if n > 0 {
+		logctx.Or(logger).Info("cancelled the Tasks the Relay never sent", "tasks", n)
+	}
+	if err != nil {
+		return fmt.Errorf("settle never-sent tasks: %w", err)
+	}
+	return nil
+}
+
 // newDispatchStack builds the Router, Reconciler and taskSink: a Node
 // (re)connecting fires the Reconciler's re-send-for-result (ADR-0004), and a
 // Node going offline resolves its Tasks in flight. violations goes straight to

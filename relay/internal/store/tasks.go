@@ -208,13 +208,8 @@ func (t *sqliteTasks) MarkHaltedBeforeSend(ctx context.Context, taskID, reason s
 // is legal is decided by jobs.Task.Transition, and the required state is read
 // from the same table (jobs.TaskEventKind.From).
 func (t *sqliteTasks) transition(ctx context.Context, taskID string, ev jobs.TaskEventKind, fn func(tx *sql.Tx) error) error {
-	from, ok := ev.From()
-	if !ok {
-		return jobs.ErrUnknownTaskEvent
-	}
-	requiredState, ok := dispatchStateToString(from)
-	if !ok {
-		return jobs.ErrUnknownTaskEvent
+	if _, err := requiredTaskState(ev); err != nil {
+		return err
 	}
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -222,6 +217,33 @@ func (t *sqliteTasks) transition(ctx context.Context, taskID string, ev jobs.Tas
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if err := transitionTx(ctx, tx, taskID, ev, fn); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// requiredTaskState returns the stored state ev requires of its Task, or
+// jobs.ErrUnknownTaskEvent for a kind that names no transition.
+func requiredTaskState(ev jobs.TaskEventKind) (string, error) {
+	from, ok := ev.From()
+	if !ok {
+		return "", jobs.ErrUnknownTaskEvent
+	}
+	state, ok := dispatchStateToString(from)
+	if !ok {
+		return "", jobs.ErrUnknownTaskEvent
+	}
+	return state, nil
+}
+
+// transitionTx is transition's body inside the caller's tx: it verifies taskID
+// is in the state ev requires, then runs fn. It does not commit.
+func transitionTx(ctx context.Context, tx *sql.Tx, taskID string, ev jobs.TaskEventKind, fn func(tx *sql.Tx) error) error {
+	requiredState, err := requiredTaskState(ev)
+	if err != nil {
+		return err
+	}
 	var state string
 	err = tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE task_id = ?`, taskID).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -233,11 +255,10 @@ func (t *sqliteTasks) transition(ctx context.Context, taskID string, ev jobs.Tas
 	if state != requiredState {
 		return jobs.ErrInvalidTaskState
 	}
-
 	if err := fn(tx); err != nil {
 		return fmt.Errorf("update task %q: %w", taskID, err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // Get returns the Task with the given ID, or jobs.ErrTaskNotFound.

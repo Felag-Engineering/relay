@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Felag-Engineering/relay/relay/internal/audit"
 	"github.com/Felag-Engineering/relay/relay/internal/jobs"
 )
 
@@ -33,8 +34,12 @@ func TestTaskRepository_GuardAgreesWithTransition(t *testing.T) {
 		jobs.TaskEventHalt:             func(id string) error { return repo.MarkHalted(ctx, id, "r", at) },
 		jobs.TaskEventHaltBeforeSend:   func(id string) error { return repo.MarkHaltedBeforeSend(ctx, id, "r", at) },
 		jobs.TaskEventFailUnsent:       func(id string) error { return repo.MarkFailedUnsent(ctx, id, at) },
+		jobs.TaskEventRestartUnsent: func(id string) error {
+			rec := audit.Record{ID: "audit-" + id, Timestamp: at, Kind: audit.KindDispatch, JobID: "job-g", Outcome: jobs.OutcomeCancelled}
+			return st.Audit().(audit.UnsentTaskAppender).AppendWithUnsentTask(ctx, rec, jobs.Task{ID: id, JobID: "job-g"}, at)
+		},
 	}
-	if len(apply) != 10 {
+	if len(apply) != 11 {
 		t.Fatalf("expected one repository method per event kind, have %d", len(apply))
 	}
 

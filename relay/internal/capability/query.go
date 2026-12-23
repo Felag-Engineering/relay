@@ -194,9 +194,7 @@ type JobSummary struct {
 
 // OutcomeUnrecorded reports "intent recorded, outcome unknown": a finished Job whose trail
 // holds its intent with none or only some of its outcome rows. The single definition
-// (invariant 10). A Running Job is never reported, so a Job stranded Running by a crash
-// before dispatch (Pending survivors are never run) reads false here, and the store has no
-// restart epoch to tell it from a live run.
+// (invariant 10). A Running Job is never reported: its outcome rows may still be coming.
 func (s JobSummary) OutcomeUnrecorded() bool {
 	return s.State == jobs.JobStateComplete &&
 		(s.Recording == jobs.JobRecordingIntentOnly || s.Recording == jobs.JobRecordingOutcomePartial)

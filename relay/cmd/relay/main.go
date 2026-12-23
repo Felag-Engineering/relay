@@ -520,6 +520,13 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 	// RoleGate as dispatch. A nil clock is the real one.
 	approvals := capability.NewApprovals(rec, approvalGate, st.Approvals(), roleGate, liveNotifier{live}, nil)
 
+	// The never-sent sweep runs on every start, whatever ControlEnabled is: a Task
+	// a previous Relay never sent is cancelled before anything serves, and a
+	// failure refuses startup (EX-73). It sends nothing, so it needs no Router.
+	if err := settleUnsentTasks(dispatch.NewReconciler(st.Tasks(), nil), st.UnsentTasks(), auditSink, logger); err != nil {
+		return nil, nil, err
+	}
+
 	var execution *capability.Execution
 	var controlSrv *controlplane.Server
 	var dispatchRouter *dispatch.Router
@@ -531,8 +538,7 @@ func newServerWithHooks(cfg Config, files startup.Files, hooks serverHooks) (*gr
 		// (invariant 10).
 		router, reconciler, sink := newDispatchStack(st.Tasks(), violations, logger, dispatch.WithResendLimitSettlement(st.Jobs(), auditSink))
 		// The halted-Job sweep runs before srv.Serve, so no Node reconnects and is
-		// reconciled before a halted Job's unsent Tasks are settled; a failure refuses
-		// startup.
+		// reconciled before a halted Job's Tasks are settled; a failure refuses startup.
 		if err := settleHaltedJobs(reconciler, st.HaltedJobs(), auditSink, logger); err != nil {
 			return nil, nil, err
 		}

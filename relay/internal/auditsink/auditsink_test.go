@@ -1897,3 +1897,42 @@ func TestRecordDispatch_NoRuleReferenceOnAnOutcomeThatIsNotAPolicyDeny(t *testin
 		t.Errorf("PolicyRule = %+v, want zero on a success", recs[0].PolicyRule)
 	}
 }
+
+// A never-sent Task resolves and is recorded in one write, as an outcome row
+// with no Principal.
+// Proves EX-73.
+func TestSink_SettleUnsentTaskResolvesTheTaskAndWritesAnOutcomeRowWithNoPrincipal(t *testing.T) {
+	st, repo, _ := openSinkStore(t)
+	ctx := context.Background()
+	sink := New(repo, WithNewID(sequentialIDs("audit-")), WithClock(fixedClock(time.Date(2026, 7, 8, 0, 0, 0, 0, time.UTC))))
+
+	if err := st.Jobs().CreateJob(ctx, jobs.Job{ID: "job-1", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	if err := st.Jobs().AddStage(ctx, jobs.Stage{ID: "stage-1", JobID: "job-1"}); err != nil {
+		t.Fatalf("AddStage: %v", err)
+	}
+	task := jobs.Task{ID: "task-1", JobID: "job-1", StageID: "stage-1", NodeID: "node-2", CreatedAt: time.Now().UTC(),
+		Action: jobs.Action{Kind: jobs.ActionOperation, OperationName: "service.restart"}}
+	if err := st.Tasks().CreateTask(ctx, task); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	if err := sink.SettleUnsentTask(ctx, task, time.Now().UTC()); err != nil {
+		t.Fatalf("SettleUnsentTask: %v", err)
+	}
+	got, err := st.Tasks().Get(ctx, "task-1")
+	if err != nil || got.State != jobs.DispatchStateResolved || got.Outcome != jobs.OutcomeCancelled {
+		t.Fatalf("Task = %+v, %v; want resolved cancelled", got, err)
+	}
+	records, err := repo.ByNode(ctx, "node-2")
+	if err != nil || len(records) != 1 {
+		t.Fatalf("ByNode(node-2) = %d records, %v; want 1", len(records), err)
+	}
+	rec := records[0]
+	if rec.Kind != audit.KindDispatch || rec.Outcome != jobs.OutcomeCancelled || rec.JobID != "job-1" ||
+		rec.Principal != "" || string(rec.Stderr) != jobs.RestartUnsentMessage ||
+		rec.Reason != "settled_after_restart=never_sent task_id=task-1" {
+		t.Errorf("record = %+v, want a principal-less dispatch/cancelled row for job-1 naming the task", rec)
+	}
+}

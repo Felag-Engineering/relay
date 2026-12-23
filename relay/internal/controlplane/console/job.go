@@ -625,7 +625,15 @@ func (v *jobView) applyApproval(req approval.Request, jobRequesterID, jobRequest
 // trail's own indexes, never every record the Job produced with its output.
 func dispatchRecord(ctx context.Context, d Deps, caller capability.Principal, jobID string) (capability.AuditRow, bool, error) {
 	// An absent row is normal: an in-flight Job has no dispatch record yet.
-	return newestJobAuditRecord(ctx, d, caller, jobID, audit.KindDispatch)
+	row, ok, err := newestJobAuditRecord(ctx, d, caller, jobID, audit.KindDispatch)
+	// A row with a Reason and no Principal is the Relay's own settlement of a Task
+	// (after a restart, or past the resend limit): it carries no approval, so it
+	// says nothing of how the Job was gated. Every ordinary outcome row carries
+	// its requester's Principal.
+	if err != nil || !ok || (row.Principal == "" && row.Reason != "") {
+		return capability.AuditRow{}, false, err
+	}
+	return row, true, nil
 }
 
 // cancelRecord reads the newest job_cancel audit record for jobID, the

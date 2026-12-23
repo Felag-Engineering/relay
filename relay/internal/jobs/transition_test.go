@@ -12,7 +12,7 @@ import (
 var legalTransitions = map[DispatchState][]TaskEventKind{
 	DispatchStatePending: {
 		TaskEventDispatch, TaskEventUnreachable, TaskEventVersionRefused,
-		TaskEventUnsupported, TaskEventCancel, TaskEventHalt, TaskEventFailUnsent,
+		TaskEventUnsupported, TaskEventCancel, TaskEventHalt, TaskEventFailUnsent, TaskEventRestartUnsent,
 	},
 	DispatchStateDispatched: {TaskEventResolve, TaskEventCancelBeforeSend, TaskEventHaltBeforeSend},
 }
@@ -28,7 +28,7 @@ func isLegal(s DispatchState, k TaskEventKind) bool {
 
 // TestTaskTransition_Table enumerates every state x event pair, legal and
 // illegal, including the zero and out-of-range values of each.
-// Proves EX-32, EX-72.
+// Proves EX-32, EX-72, EX-73.
 func TestTaskTransition_Table(t *testing.T) {
 	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
 	dispatchedAt := now.Add(-time.Minute)
@@ -38,7 +38,7 @@ func TestTaskTransition_Table(t *testing.T) {
 	known := []TaskEventKind{
 		TaskEventDispatch, TaskEventResolve, TaskEventUnreachable, TaskEventVersionRefused,
 		TaskEventUnsupported, TaskEventCancel, TaskEventCancelBeforeSend, TaskEventHalt, TaskEventHaltBeforeSend,
-		TaskEventFailUnsent,
+		TaskEventFailUnsent, TaskEventRestartUnsent,
 	}
 	unknown := []TaskEventKind{0, 99}
 
@@ -106,9 +106,11 @@ func TestTaskTransition_Table(t *testing.T) {
 			want{state: DispatchStateResolved, outcome: OutcomeCancelled, stderr: "halted: stops sending", resolvedAt: now}},
 		{DispatchStatePending, TaskEvent{Kind: TaskEventFailUnsent},
 			want{state: DispatchStateResolved, outcome: OutcomeFailure, exit: -1, stderr: FailedUnsentMessage, dispatchedAt: dispatchedAt, resolvedAt: now}},
+		{DispatchStatePending, TaskEvent{Kind: TaskEventRestartUnsent},
+			want{state: DispatchStateResolved, outcome: OutcomeCancelled, stderr: RestartUnsentMessage, dispatchedAt: dispatchedAt, resolvedAt: now}},
 	}
-	if len(legal) != 10 {
-		t.Fatalf("the table has 10 legal transitions, the test lists %d", len(legal))
+	if len(legal) != 11 {
+		t.Fatalf("the table has 11 legal transitions, the test lists %d", len(legal))
 	}
 	for _, c := range legal {
 		in := Task{ID: "t1", State: c.from, DispatchedAt: dispatchedAt}

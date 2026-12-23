@@ -229,6 +229,9 @@ func (s *Store) Tasks() jobs.TaskRepository {
 // HaltedJobs returns the SQLite-backed jobs.HaltedJobRepository.
 func (s *Store) HaltedJobs() jobs.HaltedJobRepository { return &sqliteJobs{db: s.db} }
 
+// UnsentTasks returns the SQLite-backed jobs.UnsentTaskRepository.
+func (s *Store) UnsentTasks() jobs.UnsentTaskRepository { return &sqliteJobs{db: s.db} }
+
 // Audit returns the SQLite-backed audit.Repository.
 func (s *Store) Audit() audit.Repository {
 	return &sqliteAudit{db: s.db}

@@ -42,6 +42,10 @@ const (
 	// Stderr = FailedUnsentMessage, for a Task whose dispatch worker failed
 	// before it was marked Dispatched.
 	TaskEventFailUnsent
+	// TaskEventRestartUnsent: Pending -> Resolved, OutcomeCancelled,
+	// Stderr = RestartUnsentMessage, for a Task the Relay restarted before
+	// sending.
+	TaskEventRestartUnsent
 )
 
 // From returns the state a Task must be in for the event to apply. This is
@@ -51,7 +55,8 @@ const (
 func (k TaskEventKind) From() (state DispatchState, ok bool) {
 	switch k {
 	case TaskEventDispatch, TaskEventUnreachable, TaskEventVersionRefused,
-		TaskEventUnsupported, TaskEventCancel, TaskEventHalt, TaskEventFailUnsent:
+		TaskEventUnsupported, TaskEventCancel, TaskEventHalt, TaskEventFailUnsent,
+		TaskEventRestartUnsent:
 		return DispatchStatePending, true
 	case TaskEventResolve, TaskEventCancelBeforeSend, TaskEventHaltBeforeSend:
 		return DispatchStateDispatched, true
@@ -112,6 +117,9 @@ func (t Task) Transition(ev TaskEvent, now time.Time) (Task, error) {
 	case TaskEventFailUnsent:
 		r := FailedUnsentResult()
 		next.Outcome, next.ExitCode, next.Stderr = r.Outcome, r.ExitCode, r.Stderr
+	case TaskEventRestartUnsent:
+		r := RestartUnsentResult()
+		next.Outcome, next.Stderr = r.Outcome, r.Stderr
 	case TaskEventCancelBeforeSend:
 		next.Outcome = OutcomeCancelled
 		next.DispatchedAt = time.Time{}
