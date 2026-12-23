@@ -305,7 +305,8 @@ async fn collect_output(
 ///
 /// SIGTERM, then SIGKILL to any member still present after [`TERM_GRACE`],
 /// polling the group's emptiness since there is no child to wait on. Follows
-/// [`kill_group_graceful`]'s pgid-reuse rule: signal only a non-empty group.
+/// [`kill_group_graceful`]'s pgid-reuse rule, signal only a non-empty group, and
+/// shares its residual (R60).
 async fn sweep_reaped_group(pgid: Pid) {
     if !group_is_nonempty(pgid) {
         // Empty — e.g. the pipe holder left the group with setsid(2). Nothing of
@@ -329,8 +330,8 @@ async fn sweep_reaped_group(pgid: Pid) {
 ///
 /// pgid-reuse safety: `pgid` cannot be recycled while the group is non-empty, so the
 /// group is signalled only while the unreaped leader or a survivor holds it; an empty
-/// group is skipped. The microsecond race between the emptiness check and SIGKILL is
-/// not closed; it is negligible at the daemon's spawn rate.
+/// group is skipped. Once the leader is reaped, a group emptied between the check and
+/// the signal could be recycled: residual R60 in `docs/security/threat-model.md`.
 async fn kill_group_graceful(pgid: Pid, child: &mut tokio::process::Child) {
     signal_group(pgid, Signal::TERM);
     let leader_reaped = tokio::time::timeout(TERM_GRACE, child.wait()).await.is_ok();
