@@ -330,12 +330,7 @@ func TestAnsweredRetry_RefusedStateStaysDecidableByTheRescue(t *testing.T) {
 	// The rescue: a human decides on the Control API's decision endpoint, and
 	// that one Decision ends the request.
 	first := mintAccount(t, f, "ana", accounts.KindHuman, accounts.RoleOperator)
-	decideFirst := controlAPIRequest(t, f.ClientFor(first), http.MethodPost,
-		f.ControlBase+"/api/v1/approvals/"+requestID+"/decision", first,
-		map[string]any{"approve": true, "plan_hash": planHash})
-	var decision1 approvalBody
-	requireJSON(t, decideFirst, http.StatusOK, &decision1)
-	if decision1.State != "approved" {
+	if decision1 := approveOnControlAPI(t, f, first, requestID, planHash); decision1.State != "approved" {
 		t.Errorf("state after the rescue = %q, want approved", decision1.State)
 	}
 

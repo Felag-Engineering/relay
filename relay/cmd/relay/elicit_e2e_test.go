@@ -13,10 +13,8 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -239,148 +237,15 @@ func TestCompositionRoot_EnablesElicitation(t *testing.T) {
 }
 
 // TestCompositionRoot_ClientThatCannotBeAskedSeesNoChange is AP-85's
-// composition-root proof: it mirrors
-// TestMCPElicitation_ClientThatCannotBeAskedSeesNoChange
-// (mcp_elicitation_e2e_test.go, S5) with NO WithMCPServerOptions hook, so a
-// client that cannot be asked sees today's pending_approval unchanged now
-// that the composition root passes the option itself — not only when a test
-// turns it on. A client advertising no elicitation capability, and one on a
-// legacy protocol version whose ElicitationHandler must never be called,
-// both still park exactly as before, and both requests are still decidable
-// on the Control API's decision endpoint.
+// composition-root proof: the same scenario as
+// TestMCPElicitation_ClientThatCannotBeAskedSeesNoChange, with NO
+// WithMCPServerOptions hook, so a client that cannot be asked sees today's
+// pending_approval unchanged now that the composition root passes the option
+// itself, not only when a test turns it on.
 func TestCompositionRoot_ClientThatCannotBeAskedSeesNoChange(t *testing.T) {
 	f := startGatedRelay(t, gateAllMutates) // NO WithMCPServerOptions hook
 	token := mintAccount(t, f, elicitRequesterName, accounts.KindMachine, accounts.RoleAdmin)
-
-	// Client A: 2026-07-28, but advertises no elicitation capability at all.
-	// clientCanBeAsked (elicit.go) returns false at its capability check
-	// (caps.Elicitation == nil), so Relay renders today's pending_approval
-	// and never builds an input-required result.
-	clientA := relaytest.ConnectWithOptions(t, f.ControlBase, f.ClientFor(token), relaytest.ConnectOptions{
-		Client:     &sdkmcp.ClientOptions{MultiRoundTrip: &sdkmcp.MultiRoundTripOptions{Disabled: true}},
-		ClientName: relaytest.GleipnirClientName,
-	})
-	resA := relaytest.CallTool(t, clientA, "run_operation", sshdRestartArgs())
-	if resA.NeedsInput() || resA.IsError {
-		t.Fatalf("client A: NeedsInput=%v IsError=%v content=%+v", resA.NeedsInput(), resA.IsError, resA.Content)
-	}
-	if resA.InputRequests != nil {
-		t.Errorf("client A: InputRequests = %+v, want nil", resA.InputRequests)
-	}
-	if resA.RequestState != "" {
-		t.Errorf("client A: RequestState = %q, want empty", resA.RequestState)
-	}
-	var outA mcp.RunOrPlanOutput
-	relaytest.DecodeToolJSON(t, resA, &outA)
-	if outA.PendingApproval == nil {
-		t.Fatalf("client A: did not park: %+v", outA)
-	}
-	if outA.PendingApproval.Status != "pending_approval" {
-		t.Errorf("client A: Status = %q, want pending_approval", outA.PendingApproval.Status)
-	}
-	if outA.Decision != nil {
-		t.Errorf("client A: Decision = %+v, want nil", outA.Decision)
-	}
-	if outA.AnswerRefused != nil {
-		t.Errorf("client A: AnswerRefused = %+v, want nil", outA.AnswerRefused)
-	}
-	requestIDA := outA.PendingApproval.RequestID
-	planHashA := outA.PendingApproval.PlanHash
-
-	// Client B: legacy protocol, never MRTR. The claim is about the
-	// FULFILMENT BRANCH, not about entering the middleware: go-sdk's
-	// serverMultiRoundTripMiddleware is installed unconditionally and runs
-	// on every call; on a non-MRTR session it would fulfil an
-	// input-required result itself with a server-initiated ss.Elicit. That
-	// branch is never reached here, because Relay never produces an
-	// input-required result for this session (clientCanBeAsked returns
-	// false for a legacy protocol version). The handler's call count is the
-	// only client-side observable of that branch.
-	var elicitCalls atomic.Int32
-	clientB := relaytest.ConnectWithOptions(t, f.ControlBase, f.ClientFor(token), relaytest.ConnectOptions{
-		Client: &sdkmcp.ClientOptions{
-			Capabilities: &sdkmcp.ClientCapabilities{
-				Elicitation: &sdkmcp.ElicitationCapabilities{Form: &sdkmcp.FormElicitationCapabilities{}},
-			},
-			ElicitationHandler: func(context.Context, *sdkmcp.ElicitRequest) (*sdkmcp.ElicitResult, error) {
-				elicitCalls.Add(1)
-				return &sdkmcp.ElicitResult{Action: "decline"}, nil
-			},
-		},
-		Session:    &sdkmcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"},
-		ClientName: relaytest.GleipnirClientName,
-	})
-	resB := relaytest.CallTool(t, clientB, "run_operation", restartNginxArgs())
-	var outB mcp.RunOrPlanOutput
-	relaytest.DecodeToolJSON(t, resB, &outB)
-	if outB.PendingApproval == nil {
-		t.Fatalf("client B: did not park: %+v", outB)
-	}
-	if calls := elicitCalls.Load(); calls != 0 {
-		t.Errorf("client B: ElicitationHandler was called %d times, want 0", calls)
-	}
-	requestIDB := outB.PendingApproval.RequestID
-	planHashB := outB.PendingApproval.PlanHash
-
-	if len(decisionRecordsFor(t, f, requestIDA)) != 0 {
-		t.Error("a KindApprovalDecided record exists for A's request before any rescue")
-	}
-	if len(decisionRecordsFor(t, f, requestIDB)) != 0 {
-		t.Error("a KindApprovalDecided record exists for B's request before any rescue")
-	}
-	if got := len(allJobs(t, f)); got != 0 {
-		t.Errorf("Jobs before any rescue = %d, want 0", got)
-	}
-
-	// Rescue A through the Control API's decision endpoint, decided by a
-	// human operator.
-	ana := mintAccount(t, f, "ana", accounts.KindHuman, accounts.RoleOperator)
-	decideA := controlAPIRequest(t, f.ClientFor(ana), http.MethodPost,
-		f.ControlBase+"/api/v1/approvals/"+requestIDA+"/decision", ana,
-		map[string]any{"approve": true, "plan_hash": planHashA})
-	defer decideA.Body.Close()
-	if decideA.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideA.Body)
-		t.Fatalf("A's decision status = %d, want 200; body = %s", decideA.StatusCode, body)
-	}
-
-	rerunA := relaytest.CallTool(t, clientA, "run_operation", sshdRestartArgs())
-	var rerunAOut mcp.RunOrPlanOutput
-	relaytest.DecodeToolJSON(t, rerunA, &rerunAOut)
-	if rerunAOut.JobID == "" {
-		t.Fatal("A's re-drive did not mint a Job")
-	}
-
-	// Rescue B through the Control API's decision endpoint, decided by a
-	// human operator.
-	bianca := mintAccount(t, f, "bianca", accounts.KindHuman, accounts.RoleOperator)
-	decideResp := controlAPIRequest(t, f.ClientFor(bianca), http.MethodPost,
-		f.ControlBase+"/api/v1/approvals/"+requestIDB+"/decision", bianca,
-		map[string]any{"approve": true, "plan_hash": planHashB})
-	defer decideResp.Body.Close()
-	if decideResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideResp.Body)
-		t.Fatalf("B's decision status = %d, want 200; body = %s", decideResp.StatusCode, body)
-	}
-
-	rerunB := relaytest.CallTool(t, clientB, "run_operation", restartNginxArgs())
-	var rerunBOut mcp.RunOrPlanOutput
-	relaytest.DecodeToolJSON(t, rerunB, &rerunBOut)
-	if rerunBOut.JobID == "" {
-		t.Fatal("B's re-drive did not mint a Job")
-	}
-	if calls := elicitCalls.Load(); calls != 0 {
-		t.Errorf("after B's re-drive, ElicitationHandler was called %d times, want still 0", calls)
-	}
-
-	jobList := allJobs(t, f)
-	if len(jobList) != 2 {
-		t.Fatalf("Jobs = %d, want exactly 2: %+v", len(jobList), jobList)
-	}
-	gotApprovalIDs := map[string]bool{jobList[0].ApprovalID: true, jobList[1].ApprovalID: true}
-	if !gotApprovalIDs[requestIDA] || !gotApprovalIDs[requestIDB] {
-		t.Errorf("Job ApprovalIDs = %v, want exactly {%q, %q}", gotApprovalIDs, requestIDA, requestIDB)
-	}
+	requireUnaskableClientsSeeNoChange(t, f, token)
 }
 
 // TestCompositionRoot_RegistersNoDecisionTool: the real composition root, with

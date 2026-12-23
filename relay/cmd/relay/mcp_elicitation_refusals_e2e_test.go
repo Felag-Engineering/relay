@@ -17,7 +17,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -1066,14 +1065,7 @@ func TestApprovalCallout_ControlAPIDecidesAnMCPParkedRequest(t *testing.T) {
 	}
 
 	dana := mintAccount(t, f, "dana", accounts.KindHuman, accounts.RoleOperator)
-	decideResp := controlAPIRequest(t, f.ClientFor(dana), http.MethodPost,
-		f.ControlBase+"/api/v1/approvals/"+rid+"/decision", dana,
-		map[string]any{"approve": true, "plan_hash": ph})
-	defer decideResp.Body.Close()
-	if decideResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(decideResp.Body)
-		t.Fatalf("decision status = %d, want 200; body = %s", decideResp.StatusCode, body)
-	}
+	approveOnControlAPI(t, f, dana, rid, ph)
 
 	if got := fetchApproval(t, f, rid); got.State != "approved" {
 		t.Errorf("approval state = %q, want approved", got.State)
@@ -1169,12 +1161,7 @@ func TestMCPElicitation_StrandedAnswerIsRescuedOnTheControlAPI(t *testing.T) {
 	}
 
 	bianca := mintAccount(t, f, "bianca", accounts.KindHuman, accounts.RoleOperator)
-	decideResp := controlAPIRequest(t, f.ClientFor(bianca), http.MethodPost,
-		f.ControlBase+"/api/v1/approvals/"+rid+"/decision", bianca,
-		map[string]any{"approve": true, "plan_hash": ph})
-	var decided approvalBody
-	requireJSON(t, decideResp, http.StatusOK, &decided)
-	if decided.State != "approved" {
+	if decided := approveOnControlAPI(t, f, bianca, rid, ph); decided.State != "approved" {
 		t.Errorf("state = %q, want approved", decided.State)
 	}
 	assertRescuerDecided(t, "bianca")
