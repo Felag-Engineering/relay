@@ -497,6 +497,49 @@ func pathID(w http.ResponseWriter, r *http.Request, name string, max int) (strin
 	return id, true
 }
 
+// submittedAccount reads the New account form. refusal is the sentence for the
+// first input that fails this surface's own bounds, or "" when every
+// input passes them.
+//
+// form echoes what the operator typed into a refused re-render, each field only
+// when it passes its own check, so a refusal of one never resets another to the
+// first option. The password is never echoed.
+func submittedAccount(r *http.Request) (a accounts.Account, form accountCreateForm, refusal string) {
+	a = accounts.Account{
+		Name:    r.PostFormValue("name"),
+		Kind:    accounts.Kind(r.PostFormValue("kind")),
+		Role:    accounts.Role(r.PostFormValue("role")),
+		Enabled: true,
+	}
+	// Kind.Valid and Role.Valid are the domain's own closed sets, asked rather
+	// than restated here, so this surface and accounts.Repository cannot come to
+	// disagree about what the sets are. An absent field is refused, never
+	// defaulted: a kind or a role must be asked for.
+	nameOK := a.Name != "" && len(a.Name) <= maxAccountNameBytes
+	kindOK, roleOK := a.Kind.Valid(), a.Role.Valid()
+
+	form = newAccountForm("", false)
+	if nameOK {
+		form.Name = a.Name
+	}
+	if kindOK {
+		form.Kind = string(a.Kind)
+	}
+	if roleOK {
+		form.Role = string(a.Role)
+	}
+
+	switch {
+	case !nameOK:
+		refusal = "An Account needs a name of 1 to 64 bytes. Nothing was created."
+	case !kindOK:
+		refusal = "This form did not carry a recognisable Account kind. Nothing was created."
+	case !roleOK:
+		refusal = "This form did not carry a recognisable role. Nothing was created."
+	}
+	return a, form, refusal
+}
+
 // handleCreateAccount implements POST /console/new-account/create.
 //
 // Always step-up. Creating an Account of any role and any kind brings a new
@@ -511,46 +554,11 @@ func handleCreateAccount(d Deps) http.HandlerFunc {
 		}
 		pg.Banner = banner(d, r)
 
-		// What the operator typed is echoed into a refused re-render, each
-		// field only when it passes its own check, so a refusal of one never
-		// resets another to the first option. The password is never echoed.
-		name := r.PostFormValue("name")
-		kind := accounts.Kind(r.PostFormValue("kind"))
-		role := accounts.Role(r.PostFormValue("role"))
-		form := newAccountForm("", false)
-		if name != "" && len(name) <= maxAccountNameBytes {
-			form.Name = name
-		}
-		if kind.Valid() {
-			form.Kind = string(kind)
-		}
-		if role.Valid() {
-			form.Role = string(role)
-		}
-		// refuseInput draws a refusal of this surface's own bounds. The window
-		// is read only here, because a form is being drawn.
-		refuseInput := func(heading string) {
+		a, form, refusal := submittedAccount(r)
+		if refusal != "" {
+			// The window is read only here, because a form is being drawn.
 			form.StepUpFresh = stepUpFresh(d, r)
-			createRefusal(form)(w, pg, http.StatusBadRequest, heading, "", "")
-		}
-
-		if name == "" || len(name) > maxAccountNameBytes {
-			refuseInput("An Account needs a name of 1 to 64 bytes. Nothing was created.")
-			return
-		}
-
-		// Accepted only as an exact member of the closed set — an absent
-		// field included. Never defaulted in either direction: a kind
-		// or a role must be asked for.
-		// Kind.Valid and Role.Valid are the domain's own closed sets, asked
-		// rather than restated here, so this surface and accounts.Repository
-		// cannot come to disagree about what the sets are.
-		if !kind.Valid() {
-			refuseInput("This form did not carry a recognisable Account kind. Nothing was created.")
-			return
-		}
-		if !role.Valid() {
-			refuseInput("This form did not carry a recognisable role. Nothing was created.")
+			createRefusal(form)(w, pg, http.StatusBadRequest, refusal, "", "")
 			return
 		}
 
@@ -564,30 +572,90 @@ func handleCreateAccount(d Deps) http.HandlerFunc {
 		// Presentation only; the next act re-decides.
 		form.StepUpFresh = true
 
-		if kind == accounts.KindHuman {
-			createHuman(d, w, r, pg, caller, form, accounts.Account{Name: name, Kind: kind, Role: role, Enabled: true})
+		if a.Kind == accounts.KindHuman {
+			createHuman(d, w, r, pg, caller, form, a)
 			return
 		}
-
-		_, err := d.AccountAdmin.CreateAccount(r.Context(), caller, accounts.Account{
-			Name: name, Kind: kind, Role: role, Enabled: true,
-		})
-		if err != nil {
-			writeFailedWith(w, pg, err, createAccountPattern, name, "Nothing was created.", "Account", createRefusal(form))
+		if _, err := d.AccountAdmin.CreateAccount(r.Context(), caller, a); err != nil {
+			writeFailedWith(w, pg, err, createAccountPattern, a.Name, "Nothing was created.", "Account", createRefusal(form))
 			return
 		}
 		http.Redirect(w, r, doneHref(accountsScreenPath, doneCreated), http.StatusSeeOther)
 	}
 }
 
+// submittedRole reads the role form. refusal is the sentence for a role this
+// surface will not carry, or "" when role is one of the domain's own set.
+func submittedRole(r *http.Request) (role accounts.Role, refusal string) {
+	role = accounts.Role(r.PostFormValue("role"))
+	switch {
+	case role == "":
+		return role, noRoleRefusal
+	case !role.Valid():
+		return role, "This form did not carry a recognisable role. The role was not changed."
+	}
+	return role, ""
+}
+
+// roleChange is one requested role change and the Account it was read against.
+// The step-up decision and the compare-and-set must use the same read, so both
+// are methods here.
+type roleChange struct {
+	accountID string
+	to        accounts.Role
+
+	// target is meaningful only when read is true.
+	target accounts.Account
+	read   bool
+}
+
+// readRoleChange reads the Account a role change names. A failed read is
+// recorded rather than refused here: couldGrant then demands step-up.
+func readRoleChange(ctx context.Context, d Deps, caller capability.Principal, accountID string, to accounts.Role) roleChange {
+	target, err := d.Accounts.Account(ctx, caller, accountID)
+	return roleChange{accountID: accountID, to: to, target: target, read: err == nil}
+}
+
+// alreadyHeld reports whether the Account is known to hold the role already. A
+// self-targeted change is never reported, so that the capability layer refuses
+// and audits it (ErrSelfTargeted).
+func (c roleChange) alreadyHeld(caller capability.Principal) bool {
+	return c.read && !capability.SelfTargeted(caller, c.accountID) && c.to == c.target.Role
+}
+
+// couldGrant reports whether the change needs step-up. An unread role counts
+// as a raise: fail closed in the friction direction.
+func (c roleChange) couldGrant() bool {
+	return !c.read || capability.RoleChangeCouldGrant(c.target.Role, c.to)
+}
+
+// write makes the change: a compare-and-set on exactly the role couldGrant was
+// decided from, so a concurrent change is refused rather than turning an
+// unstepped lower into a raise. With no role read there is nothing to compare
+// against, and unconditional is safe on that branch alone, because couldGrant
+// was true and step-up was taken. capability.SetAccountRole reads the stored
+// role itself, so a persistent read failure fails there too.
+func (c roleChange) write(ctx context.Context, d Deps, caller capability.Principal) error {
+	if !c.read {
+		return d.AccountAdmin.SetAccountRole(ctx, caller, c.accountID, c.to)
+	}
+	return d.AccountAdmin.SetAccountRoleFrom(ctx, caller, c.accountID, c.target.Role, c.to)
+}
+
+// returnHref is where the browser lands after the change. A read that already
+// named the Account is not repeated.
+func (c roleChange) returnHref(ctx context.Context, d Deps, caller capability.Principal) string {
+	if !c.read {
+		return accountReturnHref(ctx, d, caller, c.accountID, doneRole)
+	}
+	return doneHref(accountPagePath(c.target.Name), doneRole)
+}
+
 // handleSetAccountRole implements POST /console/accounts/{account_id}/role.
-// Step-up only when the change could raise the role (an unknown role, or a
-// failed read, counts as a raise). The write is a compare-and-set on the role
-// read (capability.SetAccountRoleFrom), so a concurrent change is refused with
-// accounts.ErrRoleChanged rather than turning an unstepped lower into a raise.
-// Resubmitting the held role is refused here without an audit row; a
-// self-targeted request skips that check so the capability layer refuses and
-// audits it (ErrSelfTargeted).
+// Step-up only when the change could raise the role (roleChange.couldGrant);
+// the write is a compare-and-set on the role read (roleChange.write).
+// Resubmitting the held role is refused here without an audit row, unless the
+// change is self-targeted (roleChange.alreadyHeld).
 func handleSetAccountRole(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, pg, ok := writePrelude(d, w, r, "Accounts")
@@ -598,72 +666,37 @@ func handleSetAccountRole(d Deps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-
 		refuse := func(fresh bool) writeRefusalRender {
 			return editRefusal(d, r, caller, id, editRole, fresh, "", "")
 		}
-		if r.PostFormValue("role") == "" {
-			refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest, noRoleRefusal, "", "")
+
+		role, refusal := submittedRole(r)
+		if refusal != "" {
+			refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest, refusal, "", "")
 			return
 		}
-		// Role.Valid, not a hand-restated set: the domain owns what the
-		// three roles are (accounts.Role).
-		role := accounts.Role(r.PostFormValue("role"))
-		if !role.Valid() {
+		change := readRoleChange(r.Context(), d, caller, id, role)
+		if change.alreadyHeld(caller) {
 			refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest,
-				"This form did not carry a recognisable role. The role was not changed.", "", "")
+				"That is already this Account's role. The role was not changed.", "", "")
 			return
 		}
 
-		// A read failure demands step-up rather than skipping it — fail
-		// closed in the friction direction. It does not refuse the act at
-		// this layer. That is not a promise that a demote is never blocked by
-		// a failing read: the unconditional capability.SetAccountRole this
-		// branch falls back to reads the stored role before its own
-		// compare-and-set, so a persistent read failure fails there too.
-		target, readErr := d.Accounts.Account(r.Context(), caller, id)
-		couldGrant := true
-		if readErr == nil {
-			if !capability.SelfTargeted(caller, id) && role == target.Role {
-				refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest,
-					"That is already this Account's role. The role was not changed.", "", "")
-				return
-			}
-			couldGrant = capability.RoleChangeCouldGrant(target.Role, role)
-		}
 		ask := accountsStepUp("The role was not changed.")
 		ask.render = refuse(false)
+		couldGrant := change.couldGrant()
 		if couldGrant && !requireStepUp(d, w, r, &pg, ask) {
 			return
 		}
 
-		var err error
-		if readErr == nil {
-			// The step-up decision above was made from target.Role. The write
-			// is a compare-and-set on exactly that role, so a concurrent change
-			// between the read and here is refused rather than turning an
-			// unstepped lower into a raise.
-			err = d.AccountAdmin.SetAccountRoleFrom(r.Context(), caller, id, target.Role, role)
-		} else {
-			// The read failed, so couldGrant was true and step-up was taken
-			// above: every transition from here is a stepped one, and there is
-			// no observed role to compare against. Unconditional is safe on
-			// this branch and on no other.
-			err = d.AccountAdmin.SetAccountRole(r.Context(), caller, id, role)
-		}
-		if err != nil {
+		if err := change.write(r.Context(), d, caller); err != nil {
 			// After a successful step-up the window is fresh; an unstepped
 			// lower reads the window.
 			writeFailedWith(w, pg, err, setAccountRolePattern, id, "The role was not changed.", "Account",
 				refuse(couldGrant || stepUpFresh(d, r)))
 			return
 		}
-		if readErr == nil {
-			// The read above already named the Account; no second read.
-			http.Redirect(w, r, doneHref(accountPagePath(target.Name), doneRole), http.StatusSeeOther)
-			return
-		}
-		http.Redirect(w, r, accountReturnHref(r.Context(), d, caller, id, doneRole), http.StatusSeeOther)
+		http.Redirect(w, r, change.returnHref(r.Context(), d, caller), http.StatusSeeOther)
 	}
 }
 
@@ -795,6 +828,41 @@ func (v mintedView) LogValue() slog.Value {
 	)
 }
 
+// tokenLifetime checks a mint form's inputs and resolves the lifetime. refusal
+// is the sentence for the first input that fails, or "" when both are good.
+func tokenLifetime(name, ttl string) (lifetime capability.APITokenLifetime, refusal string) {
+	if name == "" || len(name) > maxTokenNameBytes {
+		return capability.APITokenLifetime{}, "A token needs a name of 1 to 128 bytes, so it can be audited and " +
+			"pruned later. Nothing was minted."
+	}
+	lifetime, ok := ttlFor(ttl)
+	if !ok {
+		return capability.APITokenLifetime{}, "This form did not carry a recognisable lifetime. A token that never " +
+			"expires is a legitimate choice and has to be made deliberately. Nothing was minted."
+	}
+	return lifetime, ""
+}
+
+// mintFailed answers a mint that returned err. A mint can fail with a live
+// credential already in the store: capability.MintAPIToken returns a live token
+// with a non-nil error when the audit append failed. tokenID is then the
+// operator's only handle on it, so it is logged and shown. The plaintext is not
+// a parameter here, so this answer cannot carry it.
+func mintFailed(d Deps, w http.ResponseWriter, r *http.Request, pg Page, err error, accountID, tokenID string, refuse writeRefusalRender) {
+	w.Header().Set("Cache-Control", "no-store")
+	if isMintRefusal(err) {
+		writeFailedWith(w, pg, err, mintAPITokenPattern, accountID, "Nothing was minted.", "Account", refuse)
+		return
+	}
+	d.logger().ErrorContext(r.Context(), "console api token mint returned an error",
+		"account_id", accountID, "token_id", tokenID, "error", err)
+	w.WriteHeader(http.StatusInternalServerError)
+	renderScreen(w, pg, accountsWriteResultTmpl, accountsWriteResultView{
+		Heading: "The Relay could not confirm this token was fully recorded. A token may have been " +
+			"created; check this Account's token list and revoke anything unintended. Its id is " + tokenID + ".",
+	}.backToAccounts())
+}
+
 // handleMintAPIToken implements POST /console/accounts/{account_id}/tokens.
 //
 // Always step-up: minting brings a new credential into existence. It never
@@ -817,17 +885,9 @@ func handleMintAPIToken(d Deps) http.HandlerFunc {
 		refuse := func(fresh bool) writeRefusalRender {
 			return editRefusal(d, r, caller, id, editMint, fresh, name, ttl)
 		}
-		if name == "" || len(name) > maxTokenNameBytes {
-			refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest,
-				"A token needs a name of 1 to 128 bytes, so it can be audited and "+
-					"pruned later. Nothing was minted.", "", "")
-			return
-		}
-		lifetime, ok := ttlFor(ttl)
-		if !ok {
-			refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest,
-				"This form did not carry a recognisable lifetime. A token that never "+
-					"expires is a legitimate choice and has to be made deliberately. Nothing was minted.", "", "")
+		lifetime, refusal := tokenLifetime(name, ttl)
+		if refusal != "" {
+			refuse(stepUpFresh(d, r))(w, pg, http.StatusBadRequest, refusal, "", "")
 			return
 		}
 
@@ -841,28 +901,11 @@ func handleMintAPIToken(d Deps) http.HandlerFunc {
 		// rotated session's CSRF token, with no redirect in between.
 		tok, plaintext, err := d.AccountAdmin.MintAPIToken(r.Context(), caller, id, name, lifetime)
 		if err != nil {
-			// A mint can fail with a live credential already in the store:
-			// capability.MintAPIToken returns a live tok and plaintext with a
-			// non-nil error when the audit append failed. The secret is
-			// discarded unrendered; tok.ID is logged (safe to log) as the
-			// operator's only handle on it. plaintext never reaches slog.
-			w.Header().Set("Cache-Control", "no-store")
-			if isMintRefusal(err) {
-				writeFailedWith(w, pg, err, mintAPITokenPattern, id, "Nothing was minted.", "Account", refuse(true))
-				return
-			}
-			d.logger().ErrorContext(r.Context(), "console api token mint returned an error",
-				"account_id", id, "token_id", tok.ID, "error", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			renderScreen(w, pg, accountsWriteResultTmpl, accountsWriteResultView{
-				Heading: "The Relay could not confirm this token was fully recorded. A token may have been " +
-					"created; check this Account's token list and revoke anything unintended. Its id is " + tok.ID + ".",
-			}.backToAccounts())
+			// plaintext is dropped here unrendered and never reaches slog.
+			mintFailed(d, w, r, pg, err, id, tok.ID, refuse(true))
 			return
 		}
 
-		// Set before any write: this response must not sit in a shared cache
-		// or come back on a back button.
 		// The Account's name and kind come from a read, never from a hidden
 		// field, so the page cannot name an Account the credential is not on.
 		// A failed read costs the link and the Gleipnir block, never the
@@ -880,6 +923,8 @@ func handleMintAPIToken(d Deps) http.HandlerFunc {
 		// TestPlaintext_RevealCallSitesAreEnumerated.
 		credential := plaintext.Reveal()
 
+		// Set before any write: this response must not sit in a shared cache
+		// or come back on a back button.
 		w.Header().Set("Cache-Control", "no-store")
 		renderScreen(w, pg, accountsMintedTmpl, mintedView{
 			AccountName: accountName,
