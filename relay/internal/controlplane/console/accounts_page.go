@@ -233,27 +233,7 @@ func accountPageFor(ctx context.Context, d Deps, caller capability.Principal, p 
 		State: accountState(a.Enabled),
 	}
 	if accountsOffered(d) {
-		v.Write = &accountsWriteControls{
-			CSRFToken:   p.CSRFToken,
-			StepUpFresh: fresh,
-			TTLs:        ttlOptions(a.Kind),
-		}
-		v.MintAction = mintAPITokenAction(a.ID)
-		v.LowerHint = lowerRoleHint
-		raise, lower := roleTargets(a.Role)
-		v.Change = &accountChange{
-			Role:          string(a.Role),
-			State:         accountState(a.Enabled),
-			Enabled:       a.Enabled,
-			RoleAction:    setAccountRoleAction(a.ID),
-			EnabledAction: setAccountEnabledAction(a.ID),
-			LowerAction:   confirmLowerRoleAction(a.ID),
-			DisableAction: confirmDisableAction(a.ID),
-			RaiseRoles:    raise,
-			LowerRoles:    lower,
-			Self:          capability.SelfTargeted(caller, a.ID),
-			SelfNote:      selfPanelNote,
-		}
+		v.applyWriteControls(caller, a, p.CSRFToken, fresh)
 	}
 
 	if accountsOffered(d) && d.TemporaryPasswords != nil && a.Kind == accounts.KindHuman {
@@ -264,37 +244,78 @@ func accountPageFor(ctx context.Context, d Deps, caller capability.Principal, p 
 		v.Temporary = section
 	}
 
-	tokens, tokErr := d.Accounts.APITokens(ctx, caller, a.ID)
+	if err := v.applyTokens(ctx, d, caller, a.ID); err != nil {
+		return accountPageView{}, err
+	}
+	return v, nil
+}
+
+// applyWriteControls fills the role, state and mint controls for a. The caller
+// calls it only when the write half is wired.
+func (v *accountPageView) applyWriteControls(caller capability.Principal, a accounts.Account, csrfToken string, fresh bool) {
+	v.Write = &accountsWriteControls{
+		CSRFToken:   csrfToken,
+		StepUpFresh: fresh,
+		TTLs:        ttlOptions(a.Kind),
+	}
+	v.MintAction = mintAPITokenAction(a.ID)
+	v.LowerHint = lowerRoleHint
+	raise, lower := roleTargets(a.Role)
+	v.Change = &accountChange{
+		Role:          string(a.Role),
+		State:         accountState(a.Enabled),
+		Enabled:       a.Enabled,
+		RoleAction:    setAccountRoleAction(a.ID),
+		EnabledAction: setAccountEnabledAction(a.ID),
+		LowerAction:   confirmLowerRoleAction(a.ID),
+		DisableAction: confirmDisableAction(a.ID),
+		RaiseRoles:    raise,
+		LowerRoles:    lower,
+		Self:          capability.SelfTargeted(caller, a.ID),
+		SelfNote:      selfPanelNote,
+	}
+}
+
+// applyTokens reads the Account's API Tokens as caller and fills their section.
+// Its error is only the capability layer's refusal of the read. Revoke is
+// offered only when v.Write is already set.
+func (v *accountPageView) applyTokens(ctx context.Context, d Deps, caller capability.Principal, accountID string) error {
+	tokens, err := d.Accounts.APITokens(ctx, caller, accountID)
 	switch {
-	case tokErr == nil:
-		for _, t := range tokens {
-			row := tokenRow{
-				ID:         t.ID,
-				Name:       t.Name,
-				CreatedAt:  t.CreatedAt,
-				LastUsedAt: t.LastUsedAt,
-				ExpiresAt:  t.ExpiresAt,
-				Revoked:    t.Revoked(),
-			}
-			// Revoke is offered for any token not already revoked,
-			// including an expired one: revoking an expired token is
-			// harmless and idempotent (capability's RevokeAPIToken), and
-			// refusing it would be a second opinion about token state this
-			// screen must not hold.
-			if v.Write != nil && !row.Revoked {
-				row.RevokeAction = confirmRevokeAction(a.ID, t.ID)
-			}
-			v.Tokens = append(v.Tokens, row)
-		}
-	case errors.Is(tokErr, authz.ErrUnauthorized):
-		return accountPageView{}, tokErr
-	default:
+	case errors.Is(err, authz.ErrUnauthorized):
+		return err
+	case err != nil:
 		// A store that failed degrades one section rather than refusing
 		// the page: the Account itself is readable, and pretending
 		// otherwise would hide what this operator can still see.
 		v.TokensUnreadable = true
+		return nil //nolint:nilerr // see the comment above
 	}
-	return v, nil
+	for _, t := range tokens {
+		v.Tokens = append(v.Tokens, newTokenRow(accountID, t, v.Write != nil))
+	}
+	return nil
+}
+
+// newTokenRow is t's row on accountID's page. writable is whether the write
+// half is wired; no action renders without it.
+func newTokenRow(accountID string, t accounts.APIToken, writable bool) tokenRow {
+	row := tokenRow{
+		ID:         t.ID,
+		Name:       t.Name,
+		CreatedAt:  t.CreatedAt,
+		LastUsedAt: t.LastUsedAt,
+		ExpiresAt:  t.ExpiresAt,
+		Revoked:    t.Revoked(),
+	}
+	// Revoke is offered for any token not already revoked, including an
+	// expired one: revoking an expired token is harmless and idempotent
+	// (capability's RevokeAPIToken), and refusing it would be a second opinion
+	// about token state this screen must not hold.
+	if writable && !row.Revoked {
+		row.RevokeAction = confirmRevokeAction(accountID, t.ID)
+	}
+	return row
 }
 
 // temporarySection reads the Account's password status and describes it. It
