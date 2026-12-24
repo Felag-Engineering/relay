@@ -214,13 +214,7 @@ func handleNode(d Deps) http.HandlerFunc {
 		case errors.Is(err, capability.ErrNodeNotFound), errors.Is(err, capability.ErrInvalidFilter):
 			// Both render the same page, so a prober learns nothing about
 			// which guesses were well-formed.
-			p, ok := page(d, w, r, "Node not found")
-			if !ok {
-				return
-			}
-			p.Banner = banner(d, r)
-			w.WriteHeader(http.StatusNotFound)
-			renderScreen(w, p, nodeMissingTmpl, nodeID)
+			nodeMissing(d, w, r, nodeID)
 			return
 		case err != nil:
 			readFailed(w, err, "this Node's registry record")
@@ -255,24 +249,46 @@ func handleNode(d Deps) http.HandlerFunc {
 		if refusedUnaudited(w, lane, "this Node's registry record") {
 			return
 		}
-		aliases, aliasesAvailable, err := readPolicyAliases(ctx, d, caller, capability.ValidPolicyFingerprint(n.PolicyFingerprint))
-		if err != nil {
+		if err := v.applyPolicyAlias(ctx, d, caller, p.CSRFToken, r.URL.Query().Get("pin")); err != nil {
 			readFailed(w, err, policyAliasesReadWhat)
 			return
 		}
-		v.PolicyFP = newFPNamer(aliases).name(n.PolicyFingerprint)
-		if aliasesAvailable && v.PolicyFP.Valid && policyAliasesOffered(d, caller) {
-			v.AliasEdit = &policyAliasForm{
-				Action:      policyAliasesAction,
-				CSRFToken:   p.CSRFToken,
-				Fingerprint: n.PolicyFingerprint,
-				Alias:       v.PolicyFP.Alias,
-				NodeID:      n.NodeID,
-				Pin:         r.URL.Query().Get("pin"),
-			}
-		}
 		renderScreen(w, p, nodeTmpl, v)
 	}
+}
+
+// nodeMissing is the one 404 for GET /console/nodes/{node_id}.
+func nodeMissing(d Deps, w http.ResponseWriter, r *http.Request, nodeID string) {
+	p, ok := page(d, w, r, "Node not found")
+	if !ok {
+		return
+	}
+	p.Banner = banner(d, r)
+	w.WriteHeader(http.StatusNotFound)
+	renderScreen(w, p, nodeMissingTmpl, nodeID)
+}
+
+// applyPolicyAlias names the Node's Policy fingerprint from the aliases
+// readPolicyAliases returns, and offers the Edit alias form where the caller
+// may be offered it. pin is the page's raw pin parameter, so a save returns to
+// the same page. The page must not render on an error.
+func (v *nodeView) applyPolicyAlias(ctx context.Context, d Deps, caller capability.Principal, csrfToken, pin string) error {
+	aliases, available, err := readPolicyAliases(ctx, d, caller, capability.ValidPolicyFingerprint(v.PolicyFingerprint))
+	if err != nil {
+		return err
+	}
+	v.PolicyFP = newFPNamer(aliases).name(v.PolicyFingerprint)
+	if available && v.PolicyFP.Valid && policyAliasesOffered(d, caller) {
+		v.AliasEdit = &policyAliasForm{
+			Action:      policyAliasesAction,
+			CSRFToken:   csrfToken,
+			Fingerprint: v.PolicyFingerprint,
+			Alias:       v.PolicyFP.Alias,
+			NodeID:      v.ID,
+			Pin:         pin,
+		}
+	}
+	return nil
 }
 
 // pinsResolved resolves the pin bar's ids through the audited lane, one
@@ -470,28 +486,30 @@ func (v *nodeView) applyReportedPolicy(d Deps, detail capability.NodeDetail) {
 // applyAuditTrail fills the revocation summary, the Recent Tasks list and the
 // Protocol violations list from the Node's audit trail, oldest first.
 func (v *nodeView) applyAuditTrail(recs []audit.Record) {
-	// The revocation is read from the whole trail, not the windowed rows,
-	// and it is the first match: revoke is idempotent, so a later re-POST
-	// with an innocuous reason must not relabel why the Node was revoked.
+	v.applyRevocation(recs)
+	v.applyRecentTasks(recs)
+	v.applyViolations(recs)
+}
+
+// applyRevocation fills the revocation summary. It reads the whole trail, not
+// the windowed rows, and takes the first match: revoke is idempotent, so a
+// later re-POST with an innocuous reason must not relabel why the Node was
+// revoked.
+func (v *nodeView) applyRevocation(recs []audit.Record) {
 	for i := range recs {
 		if recs[i].Kind == audit.KindNodeRevoke {
 			v.RevokedBy = principalText(factsOfRecord(recs[i]))
 			v.RevocationReason = recs[i].Reason
 			v.RevocationRecorded = true
-			break
+			return
 		}
 	}
+}
 
-	// Recent Tasks is Tasks dispatched to this Node, not reads about it:
-	// filter to KindDispatch before windowing, so page views of this screen
-	// cannot push real Tasks out. Denies stay; refusals never reached the Node.
-	tasks := make([]audit.Record, 0, len(recs))
-	for _, rec := range recs {
-		if rec.Kind == audit.KindDispatch {
-			tasks = append(tasks, rec)
-		}
-	}
-	rows, elided := windowed(tasks, nodeTaskRows)
+// applyRecentTasks fills the Recent Tasks list: Tasks dispatched to this Node,
+// not reads about it. Denies stay; refusals never reached the Node.
+func (v *nodeView) applyRecentTasks(recs []audit.Record) {
+	rows, elided := windowed(recordsOfKind(recs, audit.KindDispatch), nodeTaskRows)
 	v.TasksElided = elided
 	// The same rule denied repeatedly is one fact: its block renders on the
 	// first occurrence, and repeats keep their outcome chip, so nothing is
@@ -512,20 +530,28 @@ func (v *nodeView) applyAuditTrail(recs []audit.Record) {
 		}
 		v.Tasks = append(v.Tasks, t)
 	}
+}
 
-	// Filtered on its own, before windowing, so violations never take Task
-	// slots and Tasks never take violation slots.
-	violations := make([]audit.Record, 0)
-	for _, rec := range recs {
-		if rec.Kind == audit.KindProtocolViolation {
-			violations = append(violations, rec)
-		}
-	}
-	vrows, velided := windowed(violations, nodeViolationRows)
-	v.ViolationsElided = velided
-	for _, rec := range vrows {
+// applyViolations fills the Protocol violations list.
+func (v *nodeView) applyViolations(recs []audit.Record) {
+	rows, elided := windowed(recordsOfKind(recs, audit.KindProtocolViolation), nodeViolationRows)
+	v.ViolationsElided = elided
+	for _, rec := range rows {
 		v.Violations = append(v.Violations, nodeViolationFrom(rec))
 	}
+}
+
+// recordsOfKind returns the records of one kind, in order. Each list on this
+// screen filters with it before windowing, so page views cannot push real Tasks
+// out, and Tasks and violations never take each other's slots.
+func recordsOfKind(recs []audit.Record, kind string) []audit.Record {
+	var out []audit.Record
+	for _, rec := range recs {
+		if rec.Kind == kind {
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 // nodeViolationFrom projects one protocol_violation record into a row.
