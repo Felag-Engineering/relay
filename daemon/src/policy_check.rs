@@ -188,58 +188,16 @@ pub fn run(argv: &[String]) -> i32 {
         return EXIT_INVALID;
     }
 
-    // With --policy-dir a missing Policy file is not yet an error: the daemon
-    // composes the fragments alone (DI-20). Whether the check then fails
-    // depends on what the directory read below finds, as it does for the daemon.
-    let contents = match std::fs::read_to_string(&parsed.file) {
-        Ok(c) => Some(c),
-        Err(_) if parsed.fragment_dir.is_some() && policy_file_is_missing(&parsed.file) => None,
-        Err(e) => {
-            eprintln!("error: failed to read {:?}: {e}", parsed.file);
-            return EXIT_INVALID;
-        }
-    };
-
-    let fragments = match &parsed.fragment_dir {
-        Some(dir) => match read_fragment_dir(dir) {
-            Ok(fragments) => fragments,
-            Err(errors) => {
-                for error in errors {
-                    eprintln!("error: {error}");
-                }
-                return EXIT_INVALID;
+    let sources = match PolicySources::read(&parsed) {
+        Ok(sources) => sources,
+        Err(errors) => {
+            for error in errors {
+                eprintln!("error: {error}");
             }
-        },
-        None => Vec::new(),
-    };
-    if let (None, Some(dir)) = (&contents, &parsed.fragment_dir) {
-        if fragments.is_empty() {
-            eprintln!(
-                "error: {:?} does not exist and {dir:?} holds no Policy fragment: the daemon \
-                 runs deny-all with neither",
-                parsed.file
-            );
             return EXIT_INVALID;
         }
-        // A mistyped <file> must not pass silently as a fragments-only Policy:
-        // a warning, which --strict makes a failure.
-        eprintln!(
-            "warning: {:?} does not exist; checking the fragments in {dir:?} alone, as the \
-             daemon composes them, without any deny that file would hold",
-            parsed.file
-        );
-    }
-    let uncovered_policy_dir = match parsed.fragment_dir {
-        Some(_) => None,
-        None => populated_sibling_policy_dir(&parsed.file),
     };
-    if let Some(dir) = &uncovered_policy_dir {
-        eprintln!(
-            "warning: {dir:?} is populated, but --policy-dir was not given: this result \
-             covers the Policy file alone, not the Policy the daemon will compose; pass \
-             --policy-dir {dir:?}"
-        );
-    }
+    let unchecked_input = warn_unchecked_input(&parsed, &sources);
 
     // Template linting: only when the caller named a template
     // root. Its findings are printed with the Policy's and share the same
@@ -250,66 +208,33 @@ pub fn run(argv: &[String]) -> i32 {
     let template_report = parsed
         .templates
         .as_ref()
-        .map(|dir| templates::lint_dir(std::path::Path::new(dir)));
-    let template_names: Vec<String> = template_report
-        .as_ref()
-        .map(|r| r.names.clone())
+        .map(|dir| templates::lint_dir(std::path::Path::new(dir)))
         .unwrap_or_default();
-
-    let report = match &contents {
-        Some(contents) => policy::lint_composed(
-            contents,
-            &fragments,
-            &template_names,
-            template_report.is_some(),
-        ),
-        None => policy::lint_fragments(&fragments, &template_names, template_report.is_some()),
-    };
+    let report = sources.lint(&template_report.names, parsed.templates.is_some());
     print_report(&report);
-    if let Some(tr) = &template_report {
-        print_findings(&tr.findings);
-    }
+    print_findings(&template_report.findings);
 
     // Self-reference lint: does this Policy's reach include the
     // daemon's own trust root? Answered by probing the live engine, never by a
     // second matcher (ADR-0011) — so it can only run once the file compiles.
-    let compiled = match (&report.parse_error, &contents) {
-        (Some(_), _) => None,
-        (None, Some(contents)) => policy::compose(contents, &fragments).ok(),
-        (None, None) => policy::compose_fragments(&fragments).ok(),
+    let compiled = match report.parse_error {
+        Some(_) => None,
+        None => sources.effective_policy().ok(),
     };
     let self_reference = compiled
         .as_ref()
-        .map(|p| {
-            let path_ops = template_report
-                .as_ref()
-                .map(|r| r.path_slot_names.clone())
-                .unwrap_or_default();
-            selfref::lint(p, &path_ops)
-        })
+        .map(|p| selfref::lint(p, &template_report.path_slot_names))
         .unwrap_or_default();
     print_findings(&self_reference);
 
-    let template_errors = template_report.as_ref().is_some_and(|r| {
-        r.findings
-            .iter()
-            .any(|f| f.severity == policy::LintSeverity::Error)
-    });
-    if report.has_errors() || template_errors {
+    if report.has_errors() || template_report.has_errors() {
         return EXIT_INVALID;
     }
-    let template_warnings = template_report.as_ref().is_some_and(|r| {
-        r.findings
-            .iter()
-            .any(|f| f.severity == policy::LintSeverity::Warning)
-    });
-    if parsed.strict
-        && (report.has_warnings()
-            || template_warnings
-            || !self_reference.is_empty()
-            || uncovered_policy_dir.is_some()
-            || contents.is_none())
-    {
+    let warned = unchecked_input
+        || report.has_warnings()
+        || template_report.has_warnings()
+        || !self_reference.is_empty();
+    if parsed.strict && warned {
         eprintln!("error: lint warnings present and --strict was given");
         return EXIT_INVALID;
     }
@@ -319,25 +244,115 @@ pub fn run(argv: &[String]) -> i32 {
     let compiled = compiled.expect("policy::lint reported no errors; policy::compose must succeed");
     println!("fingerprint: {}", compiled.fingerprint());
 
-    if let Some(would_allow) = &parsed.would_allow {
-        let query = build_query(would_allow);
-        let templates = load_vocabulary_templates(parsed.templates.as_deref());
-        let verdict = evaluate_policy_query(&query, &compiled, &templates);
-        if verdict.allowed {
-            println!("would-allow: ALLOW");
-        } else if verdict.unsupported {
-            println!("would-allow: UNSUPPORTED ({})", verdict.deciding_rule);
-            return EXIT_WOULD_DENY;
-        } else {
-            println!(
-                "would-allow: DENY (deciding rule: {})",
-                verdict.deciding_rule
-            );
-            return EXIT_WOULD_DENY;
+    match &parsed.would_allow {
+        Some(spec) => print_would_allow(spec, &compiled, parsed.templates.as_deref()),
+        None => EXIT_VALID,
+    }
+}
+
+/// The Policy text a check covers: the fragments `--policy-dir` names, if any, and
+/// the Policy file, which may be missing only when there are fragments.
+struct PolicySources {
+    policy_file: Option<String>,
+    fragments: Vec<policy::Fragment>,
+}
+
+impl PolicySources {
+    /// Reads what `parsed` names, or returns every error to print.
+    fn read(parsed: &ParsedArgs) -> Result<PolicySources, Vec<String>> {
+        let file = &parsed.file;
+        // With --policy-dir a missing Policy file is not yet an error: the daemon
+        // composes the fragments alone (DI-20). Whether the check then fails
+        // depends on what the directory read below finds, as it does for the daemon.
+        let policy_file = match std::fs::read_to_string(file) {
+            Ok(text) => Some(text),
+            Err(_) if parsed.fragment_dir.is_some() && policy_file_is_missing(file) => None,
+            Err(e) => return Err(vec![format!("failed to read {file:?}: {e}")]),
+        };
+        let fragments = match &parsed.fragment_dir {
+            Some(dir) => read_fragment_dir(dir)?,
+            None => Vec::new(),
+        };
+        if let (None, Some(dir)) = (&policy_file, &parsed.fragment_dir) {
+            if fragments.is_empty() {
+                return Err(vec![format!(
+                    "{file:?} does not exist and {dir:?} holds no Policy fragment: the daemon \
+                     runs deny-all with neither"
+                )]);
+            }
+        }
+        Ok(PolicySources {
+            policy_file,
+            fragments,
+        })
+    }
+
+    fn lint(&self, template_names: &[String], vocabulary_complete: bool) -> policy::LintReport {
+        match &self.policy_file {
+            Some(text) => {
+                policy::lint_composed(text, &self.fragments, template_names, vocabulary_complete)
+            }
+            None => policy::lint_fragments(&self.fragments, template_names, vocabulary_complete),
         }
     }
 
-    EXIT_VALID
+    /// The Policy the daemon would run on these sources.
+    fn effective_policy(&self) -> Result<policy::Policy, policy::PolicyError> {
+        match &self.policy_file {
+            Some(text) => policy::compose(text, &self.fragments),
+            None => policy::compose_fragments(&self.fragments),
+        }
+    }
+}
+
+/// Warns when the check covers less than the caller may believe: the Policy file
+/// is missing, or a Policy directory beside it was not named. Returns whether it
+/// warned, because `--strict` fails on either.
+fn warn_unchecked_input(parsed: &ParsedArgs, sources: &PolicySources) -> bool {
+    let file = &parsed.file;
+    if let Some(dir) = &parsed.fragment_dir {
+        if sources.policy_file.is_some() {
+            return false;
+        }
+        // A mistyped <file> must not pass silently as a fragments-only Policy.
+        eprintln!(
+            "warning: {file:?} does not exist; checking the fragments in {dir:?} alone, as the \
+             daemon composes them, without any deny that file would hold"
+        );
+        return true;
+    }
+    let Some(dir) = populated_sibling_policy_dir(file) else {
+        return false;
+    };
+    eprintln!(
+        "warning: {dir:?} is populated, but --policy-dir was not given: this result \
+         covers the Policy file alone, not the Policy the daemon will compose; pass \
+         --policy-dir {dir:?}"
+    );
+    true
+}
+
+/// Prints the `--would-allow` verdict of `compiled` and returns its exit code.
+fn print_would_allow(
+    spec: &WouldAllow,
+    compiled: &policy::Policy,
+    templates_dir: Option<&str>,
+) -> i32 {
+    let templates = load_vocabulary_templates(templates_dir);
+    let verdict = evaluate_policy_query(&build_query(spec), compiled, &templates);
+    if verdict.allowed {
+        println!("would-allow: ALLOW");
+        return EXIT_VALID;
+    }
+    if verdict.unsupported {
+        println!("would-allow: UNSUPPORTED ({})", verdict.deciding_rule);
+    } else {
+        println!(
+            "would-allow: DENY (deciding rule: {})",
+            verdict.deciding_rule
+        );
+    }
+    EXIT_WOULD_DENY
 }
 
 /// Runs `policy explain` and returns the process exit code.
@@ -1423,7 +1438,7 @@ allow = ["^/bin/echo .+$"]
     #[test]
     fn exit_code_invalid_beats_would_deny() {
         // The file has both a lint ERROR (invalid regex) and a raw_exec deny
-        // that the --would-allow spec would trip. has_errors() at run():114
+        // that the --would-allow spec would trip. has_errors() in run()
         // must short-circuit before the would-allow evaluation ever runs, so
         // the exit code must be EXIT_INVALID (1), not EXIT_WOULD_DENY (2).
         let tmp = TempFile::new(
