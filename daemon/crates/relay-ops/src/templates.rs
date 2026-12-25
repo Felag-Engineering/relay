@@ -363,6 +363,39 @@ pub struct TemplateLintReport {
     pub path_slot_names: Vec<String>,
 }
 
+impl TemplateLintReport {
+    /// `true` if any `Error`-severity finding is present: the set cannot be
+    /// trusted to load.
+    pub fn has_errors(&self) -> bool {
+        self.has(LintSeverity::Error)
+    }
+
+    /// `true` if any `Warning`-severity finding is present.
+    pub fn has_warnings(&self) -> bool {
+        self.has(LintSeverity::Warning)
+    }
+
+    fn has(&self, severity: LintSeverity) -> bool {
+        self.findings.iter().any(|f| f.severity == severity)
+    }
+
+    fn error(&mut self, location: String, message: String) {
+        self.push(LintSeverity::Error, location, message);
+    }
+
+    fn warning(&mut self, location: String, message: String) {
+        self.push(LintSeverity::Warning, location, message);
+    }
+
+    fn push(&mut self, severity: LintSeverity, location: String, message: String) {
+        self.findings.push(LintFinding {
+            severity,
+            location,
+            message,
+        });
+    }
+}
+
 /// Lints every template file under `root`, collecting all findings in one pass,
 /// unlike the fail-closed [`TemplateSet::load`].
 ///
@@ -376,11 +409,7 @@ pub fn lint_dir(root: &Path) -> TemplateLintReport {
         Ok(Some(files)) => files,
         Ok(None) => return report,
         Err(e) => {
-            report.findings.push(LintFinding {
-                severity: LintSeverity::Error,
-                location: root.display().to_string(),
-                message: e.to_string(),
-            });
+            report.error(root.display().to_string(), e.to_string());
             return report;
         }
     };
@@ -389,125 +418,96 @@ pub fn lint_dir(root: &Path) -> TemplateLintReport {
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
 
     for (rel, path) in files {
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                report.findings.push(LintFinding {
-                    severity: LintSeverity::Error,
-                    location: rel.clone(),
-                    message: format!("failed to read: {e}"),
-                });
+        let file = match read_ungated(&path) {
+            Ok(file) => file,
+            Err(message) => {
+                report.error(rel, message);
                 continue;
             }
         };
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            report.findings.push(LintFinding {
-                severity: LintSeverity::Error,
-                location: rel.clone(),
-                message: format!("exceeds the {MAX_FILE_BYTES}-byte per-file limit"),
-            });
-            continue;
-        }
-
-        // Reject non-UTF-8 here too so `policy check --templates` catches it
-        // before deployment — mirroring the runtime loader, which fails closed
-        // rather than lossily substituting U+FFFD (see `load`).
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t,
-            Err(_) => {
-                report.findings.push(LintFinding {
-                    severity: LintSeverity::Error,
-                    location: rel.clone(),
-                    message: "is not valid UTF-8".to_string(),
-                });
-                continue;
-            }
-        };
-        let file: TemplateFile = match toml::from_str(text) {
-            Ok(f) => f,
-            Err(e) => {
-                report.findings.push(LintFinding {
-                    severity: LintSeverity::Error,
-                    location: rel.clone(),
-                    message: format!("failed to parse: {e}"),
-                });
-                continue;
-            }
-        };
-
         if file.template.is_empty() {
-            report.findings.push(LintFinding {
-                severity: LintSeverity::Warning,
-                location: rel.clone(),
-                message: "declares no [[template]] blocks; the file loads but adds nothing"
-                    .to_string(),
-            });
+            report.warning(
+                rel.clone(),
+                "declares no [[template]] blocks; the file loads but adds nothing".to_string(),
+            );
         }
-
         for (i, def) in file.template.iter().enumerate() {
             let location = format!("{rel}: [[template]] #{i} (name={:?})", def.name);
-            let op = match compile(def) {
-                Ok(op) => op,
-                Err(e) => {
-                    report.findings.push(LintFinding {
-                        severity: LintSeverity::Error,
-                        location,
-                        message: e.to_string(),
-                    });
-                    continue;
-                }
-            };
-            for warning in op.warnings() {
-                report.findings.push(LintFinding {
-                    severity: LintSeverity::Warning,
-                    location: location.clone(),
-                    message: warning.to_string(),
-                });
-            }
-            if REGISTRY.iter().any(|entry| entry.name == op.name()) {
-                report.findings.push(LintFinding {
-                    severity: LintSeverity::Error,
-                    location,
-                    message: format!(
-                        "shadows the Native Operation {:?}; the native vocabulary is frozen \
-                         and always resolves first (ADR-0021)",
-                        op.name()
-                    ),
-                });
-                continue;
-            }
-            if let Some(other) = seen.get(op.name()) {
-                report.findings.push(LintFinding {
-                    severity: LintSeverity::Error,
-                    location,
-                    message: format!(
-                        "duplicate template name {:?} (already declared in {other}); \
-                         the whole set would fail to load",
-                        op.name()
-                    ),
-                });
-                continue;
-            }
-            if !op.path_slot_positions().is_empty() {
-                report.path_slot_names.push(op.name().to_string());
-            }
-            seen.insert(op.name().to_string(), rel.clone());
+            lint_template(def, &rel, location, &mut seen, &mut report);
         }
     }
 
     if seen.len() > MAX_TEMPLATES {
-        report.findings.push(LintFinding {
-            severity: LintSeverity::Error,
-            location: root.display().to_string(),
-            message: format!(
+        report.error(
+            root.display().to_string(),
+            format!(
                 "declares {} Template Operations; the maximum is {MAX_TEMPLATES}",
                 seen.len()
             ),
-        });
+        );
     }
 
     report.names = seen.into_keys().collect();
     report
+}
+
+/// Reads and parses one template file for the linter, or says why it cannot.
+///
+/// It skips the ownership/mode gate [`read_hardened`] applies, so nothing it
+/// returns may reach a [`TemplateSet`].
+fn read_ungated(path: &Path) -> Result<TemplateFile, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read: {e}"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("exceeds the {MAX_FILE_BYTES}-byte per-file limit"));
+    }
+    // Reject non-UTF-8 here too so `policy check --templates` catches it
+    // before deployment — mirroring the runtime loader, which fails closed
+    // rather than lossily substituting U+FFFD (see `load`).
+    let text = std::str::from_utf8(&bytes).map_err(|_| "is not valid UTF-8".to_string())?;
+    toml::from_str(text).map_err(|e| format!("failed to parse: {e}"))
+}
+
+/// Lints one `[[template]]` block of the file `rel`, and records its name in
+/// `seen` when the daemon would accept it.
+fn lint_template(
+    def: &TemplateDef,
+    rel: &str,
+    location: String,
+    seen: &mut BTreeMap<String, String>,
+    report: &mut TemplateLintReport,
+) {
+    let op = match compile(def) {
+        Ok(op) => op,
+        Err(e) => return report.error(location, e.to_string()),
+    };
+    for warning in op.warnings() {
+        report.warning(location.clone(), warning.to_string());
+    }
+
+    let name = op.name();
+    if REGISTRY.iter().any(|entry| entry.name == name) {
+        return report.error(
+            location,
+            format!(
+                "shadows the Native Operation {name:?}; the native vocabulary is frozen \
+                 and always resolves first (ADR-0021)"
+            ),
+        );
+    }
+    if let Some(other) = seen.get(name) {
+        return report.error(
+            location,
+            format!(
+                "duplicate template name {name:?} (already declared in {other}); \
+                 the whole set would fail to load"
+            ),
+        );
+    }
+
+    if !op.path_slot_positions().is_empty() {
+        report.path_slot_names.push(name.to_string());
+    }
+    seen.insert(name.to_string(), rel.to_string());
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1052,99 @@ body = "echo {{missing}}"
             .to_string()
         );
         assert!(report.names.is_empty(), "{:?}", report.names);
+    }
+
+    /// The linter reports every problem in every file, in file order, and accepts
+    /// the names that are sound: one bad file or block hides nothing else.
+    #[test]
+    fn lint_reports_every_kind_of_finding_in_one_pass() {
+        let dir = TempDir::new("lint-all");
+        dir.write("a-disk.toml", DISK);
+        dir.write("b-large.toml", &"#".repeat(MAX_FILE_BYTES as usize + 1));
+        fs::write(dir.path.join("c-latin1.toml"), b"# caf\xe9\n").expect("write");
+        dir.write("d-empty.toml", "");
+        dir.write(
+            "e-blocks.toml",
+            &format!(
+                "{DISK}{}{LOG_TAIL}",
+                DISK.replace("disk.usage", "service.restart")
+            ),
+        );
+        dir.write("f-typo.toml", "[[templates]]\n");
+
+        let report = lint_dir(&dir.path);
+
+        let found: Vec<(LintSeverity, &str, &str)> = report
+            .findings
+            .iter()
+            .map(|f| (f.severity, f.location.as_str(), f.message.as_str()))
+            .collect();
+        let (typo, others) = found.split_last().expect("findings");
+        assert_eq!(
+            others,
+            [
+                (
+                    LintSeverity::Error,
+                    "b-large.toml",
+                    "exceeds the 1048576-byte per-file limit"
+                ),
+                (LintSeverity::Error, "c-latin1.toml", "is not valid UTF-8"),
+                (
+                    LintSeverity::Warning,
+                    "d-empty.toml",
+                    "declares no [[template]] blocks; the file loads but adds nothing"
+                ),
+                (
+                    LintSeverity::Error,
+                    "e-blocks.toml: [[template]] #0 (name=\"disk.usage\")",
+                    "duplicate template name \"disk.usage\" (already declared in a-disk.toml); \
+                     the whole set would fail to load"
+                ),
+                (
+                    LintSeverity::Error,
+                    "e-blocks.toml: [[template]] #1 (name=\"service.restart\")",
+                    "shadows the Native Operation \"service.restart\"; the native vocabulary is \
+                     frozen and always resolves first (ADR-0021)"
+                ),
+            ]
+        );
+        assert_eq!((typo.0, typo.1), (LintSeverity::Error, "f-typo.toml"));
+        assert!(typo.2.starts_with("failed to parse: "), "{}", typo.2);
+
+        assert_eq!(report.names, ["disk.usage", "log.tail"]);
+        assert_eq!(report.path_slot_names, ["log.tail"]);
+    }
+
+    #[test]
+    fn lint_of_a_root_it_cannot_walk_is_one_error_and_a_missing_root_is_none() {
+        let dir = TempDir::new("lint-root");
+        let file = dir.write("not-a-dir", "");
+
+        let report = lint_dir(&file);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].severity, LintSeverity::Error);
+        assert_eq!(report.findings[0].location, file.display().to_string());
+
+        let report = lint_dir(&dir.path.join("absent"));
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn lint_reports_a_set_over_the_template_limit() {
+        let dir = TempDir::new("lint-too-many");
+        let blocks: String = (0..=MAX_TEMPLATES)
+            .map(|i| DISK.replace("disk.usage", &format!("disk.usage{i}")))
+            .collect();
+        dir.write("many.toml", &blocks);
+
+        let report = lint_dir(&dir.path);
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].severity, LintSeverity::Error);
+        assert_eq!(report.findings[0].location, dir.path.display().to_string());
+        assert_eq!(
+            report.findings[0].message,
+            "declares 513 Template Operations; the maximum is 512"
+        );
     }
 
     /// No slot type holds a secret: the declared type set is closed, and a

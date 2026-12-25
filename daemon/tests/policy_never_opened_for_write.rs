@@ -1192,7 +1192,7 @@ fn trust_files_open_only_through_the_read_only_hardened_open() {
     let path_read = Regex::new(r"\bfs::read(_to_string)?\(").unwrap();
     let delegates = Regex::new(r"\bopen_hardened\(\s*path\s*\)").unwrap();
     // (file, how many `fs::read`/`fs::read_to_string` calls it may have):
-    // `crates/relay-ops/src/templates.rs` has exactly one, `lint_dir`'s deliberately ungated read
+    // `crates/relay-ops/src/templates.rs` has exactly one, `read_ungated`'s deliberately ungated read
     // for the pre-deployment linter (`relay-daemon policy check`), which never
     // feeds the runtime template set; a second one fails here for review.
     for (rel, allowed_path_reads) in [
