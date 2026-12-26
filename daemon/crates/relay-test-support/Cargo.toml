@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 relay-log = { workspace = true }
 rustix = { workspace = true }
-tokio = { workspace = true, features = ["time", "net", "rt", "macros"] }
+tokio = { workspace = true, features = ["time", "net", "rt", "macros", "sync"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # fake_relay: a fake Relay Enrollment server over real TLS, for the enrollment and

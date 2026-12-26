@@ -5,7 +5,8 @@
 //! when each connection was accepted and each `Open` arrived, and the kinds of the first
 //! messages a daemon sends; it can require a client certificate
 //! ([`start_fake_tunnel_requiring_client_cert`]) and then records the leaf each `Open`
-//! presented. It writes no file and spawns no process.
+//! presented. [`start_live_tunnel`] hands the test the Relay's end of one stream to drive
+//! message by message. It writes no file and spawns no process.
 //!
 //! Each [`pki`] call mints a fresh CA, so two fakes have distinct CAs.
 
@@ -18,6 +19,8 @@ use relay_proto::{
 };
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateSigningRequestDer;
+use tokio::sync::mpsc;
+use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::{http, BoxFuture, Context, Poll, Service};
 use tonic::transport::server::{ServerTlsConfig, TcpIncoming};
 use tonic::transport::{Identity as TlsIdentity, Server};
@@ -315,10 +318,32 @@ fn body_kind(body: &Option<daemon_message::Body>) -> &'static str {
     }
 }
 
+/// The Relay's end of one stream, driven by the test.
+pub struct LiveTunnel {
+    pub port: u16,
+    /// Sends the daemon a message. Dropping it ends the stream cleanly.
+    pub to_daemon: mpsc::Sender<Result<RelayMessage, tonic::Status>>,
+    /// Every message the daemon sends, in order. Ends when the daemon closes its
+    /// half of the stream.
+    pub from_daemon: mpsc::UnboundedReceiver<DaemonMessage>,
+}
+
+/// The service's halves of a [`LiveTunnel`], taken by the first `Open`.
+struct LiveEnds {
+    to_daemon: mpsc::Receiver<Result<RelayMessage, tonic::Status>>,
+    from_daemon: mpsc::UnboundedSender<DaemonMessage>,
+}
+
+#[derive(Clone)]
+enum FakeAnswer {
+    Fixed(TunnelAnswer),
+    Live(Arc<Mutex<Option<LiveEnds>>>),
+}
+
 #[derive(Clone)]
 struct FakeTunnel {
     seen: Arc<TunnelSeen>,
-    answer: TunnelAnswer,
+    answer: FakeAnswer,
 }
 
 impl tonic::server::StreamingService<DaemonMessage> for FakeTunnel {
@@ -341,12 +366,31 @@ impl tonic::server::StreamingService<DaemonMessage> for FakeTunnel {
                     .unwrap()
                     .push(leaf.as_ref().to_vec());
             }
-            if let TunnelAnswer::RefuseOpen = this.answer {
-                return Err(tonic::Status::unauthenticated(
-                    "the fake Relay refuses Open",
-                ));
-            }
             let mut inbound = req.into_inner();
+            match &this.answer {
+                FakeAnswer::Fixed(TunnelAnswer::PingThenEnd) => {}
+                FakeAnswer::Fixed(TunnelAnswer::RefuseOpen) => {
+                    return Err(tonic::Status::unauthenticated(
+                        "the fake Relay refuses Open",
+                    ));
+                }
+                FakeAnswer::Live(ends) => {
+                    let ends = ends.lock().unwrap().take();
+                    let ends = ends.ok_or_else(|| {
+                        tonic::Status::unavailable("a live tunnel serves one Open")
+                    })?;
+                    tokio::spawn(async move {
+                        while let Ok(Some(message)) = inbound.message().await {
+                            if ends.from_daemon.send(message).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let stream: Self::ResponseStream =
+                        Box::pin(ReceiverStream::new(ends.to_daemon));
+                    return Ok(tonic::Response::new(stream));
+                }
+            }
             let mut kinds = Vec::new();
             while kinds.len() < 3 {
                 let Ok(Some(message)) = inbound.message().await else {
@@ -401,7 +445,25 @@ pub async fn start_fake_tunnel(
     server: Option<&Pki>,
     answer: TunnelAnswer,
 ) -> (u16, Arc<TunnelSeen>) {
-    start_tunnel(server, answer, false).await
+    start_tunnel(server, FakeAnswer::Fixed(answer), false).await
+}
+
+/// Starts a plaintext fake Relay Tunnel that serves one `Open`, whose Relay end
+/// the test holds. It sends nothing of its own, the opening `Ping` included.
+pub async fn start_live_tunnel() -> LiveTunnel {
+    let (to_daemon, relay_messages) = mpsc::channel(8);
+    let (daemon_messages, from_daemon) = mpsc::unbounded_channel();
+    let ends = LiveEnds {
+        to_daemon: relay_messages,
+        from_daemon: daemon_messages,
+    };
+    let answer = FakeAnswer::Live(Arc::new(Mutex::new(Some(ends))));
+    let (port, _) = start_tunnel(None, answer, false).await;
+    LiveTunnel {
+        port,
+        to_daemon,
+        from_daemon,
+    }
 }
 
 /// As [`start_fake_tunnel`] over TLS, but the handshake requires a client
@@ -411,12 +473,12 @@ pub async fn start_fake_tunnel_requiring_client_cert(
     server: &Pki,
     answer: TunnelAnswer,
 ) -> (u16, Arc<TunnelSeen>) {
-    start_tunnel(Some(server), answer, true).await
+    start_tunnel(Some(server), FakeAnswer::Fixed(answer), true).await
 }
 
 async fn start_tunnel(
     server: Option<&Pki>,
-    answer: TunnelAnswer,
+    answer: FakeAnswer,
     client_auth: bool,
 ) -> (u16, Arc<TunnelSeen>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
