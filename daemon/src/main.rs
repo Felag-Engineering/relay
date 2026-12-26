@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
+use tonic::Streaming;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
@@ -44,7 +45,7 @@ use relay_transport::rand_unit;
 
 use gen::{
     daemon_message, relay_message, tunnel_client::TunnelClient, ArgMatcher, DaemonMessage,
-    DenyRule, Facts, Heartbeat, Hello, OperationRule, PolicySnapshot,
+    DenyRule, Facts, Heartbeat, Hello, OperationRule, PolicySnapshot, RelayMessage, TaskRequest,
 };
 
 fn now_millis() -> i64 {
@@ -235,6 +236,211 @@ enum TunnelExit {
 /// Fixed and generous; a constant cannot be raised over the wire, which is the point.
 const MAX_INFLIGHT_TASKS: usize = 1024;
 
+/// The daemon's outbound half of the stream is gone: nothing more can be sent.
+struct OutboundClosed;
+
+/// Queues `body` as the next message to the Relay.
+async fn send_body(
+    tx: &mpsc::Sender<DaemonMessage>,
+    body: daemon_message::Body,
+) -> Result<(), OutboundClosed> {
+    tx.send(DaemonMessage { body: Some(body) })
+        .await
+        .map_err(|_| OutboundClosed)
+}
+
+/// Queues what every stream opens with (NC-19): Hello, then the full
+/// PolicySnapshot its `policy_fingerprint` summarizes, then the TemplateSnapshot
+/// for the Relay's per-Node discovery view. The snapshots are report-only
+/// (ADR-0002/0011/0021) and come from the live sets dispatch resolves against.
+async fn send_opening_messages(
+    tx: &mpsc::Sender<DaemonMessage>,
+    facts: Facts,
+    node_labels: &[(String, String)],
+    services: &Services,
+) -> Result<(), OutboundClosed> {
+    let hello = hello(facts, node_labels, &services.policy, &services.templates);
+    send_body(tx, daemon_message::Body::Hello(hello)).await?;
+    let policy = policy_snapshot(&services.policy);
+    send_body(tx, daemon_message::Body::Policy(policy)).await?;
+    let templates = services.templates.snapshot();
+    send_body(tx, daemon_message::Body::Templates(templates)).await
+}
+
+/// Emits a Heartbeat every [`HEARTBEAT_INTERVAL`], jittered, until the stream
+/// closes. Jitter spreads send times across a bulk-restarted fleet so daemons do
+/// not all arrive at the Relay simultaneously; each iteration re-samples so the
+/// spread is maintained over the lifetime of the connection.
+fn spawn_heartbeat(tx: mpsc::Sender<DaemonMessage>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(heartbeat_delay(
+                HEARTBEAT_INTERVAL,
+                HEARTBEAT_JITTER_FRACTION,
+                rand_unit(),
+            ))
+            .await;
+            let heartbeat = Heartbeat {
+                unix_millis: now_millis(),
+            };
+            if send_body(&tx, daemon_message::Body::Heartbeat(heartbeat))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
+/// Reads the Relay's first message, which must be its Ping (handshake
+/// confirmation). Any other message is logged and the session goes on; `Err` is
+/// the exit of a stream that ended instead.
+async fn await_ping(inbound: &mut Streaming<RelayMessage>) -> Result<(), TunnelExit> {
+    match inbound.message().await {
+        Ok(Some(msg)) => match msg.body {
+            Some(relay_message::Body::Ping(ping)) => {
+                info!(unix_millis = ping.unix_millis, "received Ping from Relay");
+            }
+            Some(_) => error!("expected Ping as first RelayMessage"),
+            None => error!("received empty RelayMessage body"),
+        },
+        Ok(None) => return Err(TunnelExit::ClosedClean),
+        Err(e) => return Err(TunnelExit::DroppedMidSession(Box::new(e))),
+    }
+    Ok(())
+}
+
+/// One open stream's handling of the Relay's messages.
+///
+/// `handle` never awaits a Task or the scheduler, so `TaskCancel` and `PolicyQuery`
+/// messages are served while Tasks run or queue.
+struct Session<'a> {
+    tx: mpsc::Sender<DaemonMessage>,
+    services: Arc<Services>,
+    /// Outlives the stream: its cancel registry and in-flight gauge reach a Task
+    /// that outlived the connection it arrived on.
+    ctx: &'a ShutdownContext,
+}
+
+impl Session<'_> {
+    async fn handle(&self, body: Option<relay_message::Body>) -> Result<(), OutboundClosed> {
+        match body {
+            Some(relay_message::Body::Task(task_req)) => self.admit_task(task_req).await,
+            Some(relay_message::Body::TaskCancel(tc)) => {
+                // Unknown/finished task_id → no-op (ADR-0013).
+                // Emits nothing: the spawned Task itself sends the one TaskResult.
+                self.ctx.registry.cancel(&tc.task_id);
+                Ok(())
+            }
+            Some(relay_message::Body::PolicyQuery(query)) => {
+                // Read-only Policy evaluation (ADR-0011): no dedup, no executor.
+                let verdict = dispatch::evaluate_policy_query(
+                    &query,
+                    &self.services.policy,
+                    &self.services.templates,
+                );
+                send_body(&self.tx, daemon_message::Body::PolicyVerdict(verdict)).await
+            }
+            // Forward-compatibility: ignore unknown message types.
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// Spawns the Task, or refuses it inline past [`MAX_INFLIGHT_TASKS`].
+    ///
+    /// Race-free: only the single inbound loop enters the gauge. A refused Task is
+    /// neither registered nor recorded, so a re-send may still run.
+    async fn admit_task(&self, task_req: TaskRequest) -> Result<(), OutboundClosed> {
+        if self.ctx.inflight.count() < MAX_INFLIGHT_TASKS {
+            self.spawn_task(task_req);
+            return Ok(());
+        }
+        warn!(
+            task_id = log_field::untrusted(&task_req.task_id),
+            cap = MAX_INFLIGHT_TASKS,
+            "refusing Task: daemon at in-flight backstop",
+        );
+        let refused = dispatch::overloaded_result(task_req.task_id);
+        send_body(&self.tx, daemon_message::Body::TaskResult(refused)).await
+    }
+
+    /// Runs the Task detached, through dispatch's full pipeline, and sends its one
+    /// `TaskResult`.
+    fn spawn_task(&self, task_req: TaskRequest) {
+        // The true receipt time, captured before spawning. The scheduler uses this
+        // as the single clock origin for the Task's timeout budget, covering both
+        // queue-wait time and execution time.
+        let received_at = tokio::time::Instant::now();
+        // Register before spawn, so no TaskCancel can precede the entry.
+        // First-writer-wins: a redelivered in-flight id gets None; it still spawns
+        // (dedup makes it a no-op) but must not deregister the live owner's handle.
+        let registry = self.ctx.registry.clone();
+        let cancel_rx = registry.register(&task_req.task_id);
+        let owns_registration = cancel_rx.is_some();
+        // Counts this Task until its result is enqueued on `tx`, past the registry
+        // entry, so inflight-idle means "all results enqueued" for the shutdown
+        // drain.
+        let guard = self.ctx.inflight.enter();
+        let services = Arc::clone(&self.services);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = dispatch::dispatch(&task_req, &services, received_at, cancel_rx).await;
+            // Deregister before sending so a later TaskCancel is a no-op, but only
+            // if this lifecycle owns the entry.
+            if owns_registration {
+                registry.deregister(&task_req.task_id);
+            }
+            if send_body(&tx, daemon_message::Body::TaskResult(result))
+                .await
+                .is_err()
+            {
+                error!("outbound channel closed while sending TaskResult");
+            }
+            // Dropped last: the guard must outlive the send above so the drain's
+            // `wait_idle()` only wakes once the result is actually enqueued.
+            drop(guard);
+        });
+    }
+
+    /// Ends the session on a shutdown signal: drains whatever is in flight under
+    /// the bounded grace period, then closes the outbound stream cleanly (DI-14).
+    /// The caller has stopped reading, so no new Task is accepted.
+    async fn drain_and_close(
+        self,
+        heartbeat: tokio::task::JoinHandle<()>,
+        mut inbound: Streaming<RelayMessage>,
+    ) {
+        let Session { tx, ctx, .. } = self;
+        // Aborted BEFORE the drain so its `tx` clone is released promptly —
+        // otherwise it would keep the outbound stream open and the post-close
+        // inbound read below would never see `None` within its budget.
+        heartbeat.abort();
+        let summary = shutdown::drain(&ctx.inflight, &ctx.registry, ctx.grace).await;
+        info!(
+            reason = ctx.shutdown.reason(),
+            in_flight = summary.in_flight,
+            drained = summary.drained,
+            killed = summary.killed,
+            "graceful shutdown: in-flight Tasks drained"
+        );
+        // Drop the last outbound sender: half-closes the request stream so the
+        // Relay sees end-of-stream once its buffered TaskResults are consumed.
+        drop(tx);
+        // Confirm the buffered TaskResults flushed onto the wire — but only if
+        // something was actually in flight. When nothing was in flight, no
+        // TaskResult is waiting on the drain, so there is nothing to
+        // confirm; skipping the read here gives an immediate clean exit on an
+        // idle shutdown instead of an up-to-`FLUSH_CONFIRM_BUDGET` wait.
+        if summary.in_flight > 0 {
+            let _ = tokio::time::timeout(shutdown::FLUSH_CONFIRM_BUDGET, async {
+                while let Ok(Some(_)) = inbound.message().await {}
+            })
+            .await;
+        }
+    }
+}
+
 /// Sends Hello and the report-only snapshots, drives the heartbeat, and processes
 /// inbound messages until the stream ends; the [`TunnelExit`] tells
 /// `reconnect_loop` whether the session was ever healthy.
@@ -253,257 +459,40 @@ async fn run_tunnel(
     let mut client = TunnelClient::new(channel);
     let (tx, rx) = mpsc::channel::<DaemonMessage>(32);
 
-    // Send Hello as the first outbound message on the bidi stream.
-    if tx
-        .send(DaemonMessage {
-            body: Some(daemon_message::Body::Hello(hello(
-                facts,
-                &node_labels,
-                &services.policy,
-                &services.templates,
-            ))),
-        })
-        .await
-        .is_err()
-    {
-        return TunnelExit::NotEstablished("failed to buffer Hello/PolicySnapshot".into());
+    // Queued before the open, so Hello is the first message on the stream.
+    if let Err(OutboundClosed) = send_opening_messages(&tx, facts, &node_labels, &services).await {
+        return TunnelExit::NotEstablished("failed to buffer the opening messages".into());
     }
+    let heartbeat = spawn_heartbeat(tx.clone());
 
-    // Send the effective PolicySnapshot immediately after Hello: report-only,
-    // for the Relay's display cache (ADR-0002/0011). Hello's `policy_fingerprint`
-    // is a summary; this is the full snapshot, from the same live `policy`.
-    if tx
-        .send(DaemonMessage {
-            body: Some(daemon_message::Body::Policy(policy_snapshot(
-                &services.policy,
-            ))),
-        })
-        .await
-        .is_err()
-    {
-        return TunnelExit::NotEstablished("failed to buffer Hello/PolicySnapshot".into());
-    }
-
-    // ...and the TemplateSnapshot right after it, for the Relay's per-Node
-    // discovery view (ADR-0021): report-only, from the set dispatch resolves.
-    if tx
-        .send(DaemonMessage {
-            body: Some(daemon_message::Body::Templates(
-                services.templates.snapshot(),
-            )),
-        })
-        .await
-        .is_err()
-    {
-        return TunnelExit::NotEstablished("failed to buffer Hello/TemplateSnapshot".into());
-    }
-
-    // Background task: emit a Heartbeat every HEARTBEAT_INTERVAL, jittered.
-    // Jitter spreads send times across a bulk-restarted fleet so daemons do not
-    // all arrive at the Relay simultaneously; each iteration re-samples so the
-    // spread is maintained over the lifetime of the connection.
-    let tx_hb = tx.clone();
-    let hb_handle = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(heartbeat_delay(
-                HEARTBEAT_INTERVAL,
-                HEARTBEAT_JITTER_FRACTION,
-                rand_unit(),
-            ))
-            .await;
-            if tx_hb
-                .send(DaemonMessage {
-                    body: Some(daemon_message::Body::Heartbeat(Heartbeat {
-                        unix_millis: now_millis(),
-                    })),
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    // Keep tx alive for the inbound loop (Task results are sent on it).
-    // The heartbeat task has its own tx_hb clone; this tx is for Task results.
-    // hb_handle is aborted on graceful shutdown (below) to release tx_hb
-    // promptly so the outbound stream half-closes without waiting on it.
-
-    let response = match client.open(ReceiverStream::new(rx)).await {
-        Ok(response) => response,
+    let mut inbound = match client.open(ReceiverStream::new(rx)).await {
+        Ok(response) => response.into_inner(),
         Err(status) => return TunnelExit::NotEstablished(Box::new(status)),
     };
-    let mut inbound = response.into_inner();
-
-    // First inbound message must be the Relay's Ping (handshake confirmation).
     // The stream is healthy from here on: open() succeeded, so a failure below
     // is a mid-session drop, not a failed stream establishment.
-    match inbound.message().await {
-        Ok(Some(msg)) => match msg.body {
-            Some(relay_message::Body::Ping(ping)) => {
-                info!(unix_millis = ping.unix_millis, "received Ping from Relay");
-            }
-            Some(_) => error!("expected Ping as first RelayMessage"),
-            None => error!("received empty RelayMessage body"),
-        },
-        Ok(None) => return TunnelExit::ClosedClean,
-        Err(e) => return TunnelExit::DroppedMidSession(Box::new(e)),
+    if let Err(exit) = await_ping(&mut inbound).await {
+        return exit;
     }
 
-    // Cancel registry, owned by `ctx` for the process's lifetime, so a TaskCancel
-    // or the drain's kill reaches a Task that outlived its connection.
-    let registry = ctx.registry.clone();
-
-    // Drive the inbound stream. Spawning a detached task per Task keeps the loop
-    // readable so TaskCancel and PolicyQuery messages can arrive while a Task is
-    // in flight or queued. The inbound loop never touches the scheduler.
-    //
-    // The `ctx.shutdown` arm only breaks (moving `tx`/`inbound` would not borrow-
-    // check); every other exit returns, so the code after the loop is shutdown's.
+    let session = Session { tx, services, ctx };
+    // Only a shutdown breaks out; every other end of the stream returns.
     loop {
-        tokio::select! {
+        let received = tokio::select! {
             biased;
-            _ = ctx.shutdown.requested_fut() => {
-                break;
-            }
-            msg = inbound.message() => match msg {
-            Ok(Some(msg)) => {
-                match msg.body {
-                    Some(relay_message::Body::Task(task_req)) => {
-                        // Admission backstop. Race-free: only this single-threaded
-                        // loop enters the gauge. A refused Task is neither
-                        // registered nor recorded, so a re-send may still run, and
-                        // the loop keeps reading so TaskCancel/PolicyQuery flow.
-                        if ctx.inflight.count() >= MAX_INFLIGHT_TASKS {
-                            warn!(
-                                task_id = log_field::untrusted(&task_req.task_id),
-                                cap = MAX_INFLIGHT_TASKS,
-                                "refusing Task: daemon at in-flight backstop",
-                            );
-                            if tx
-                                .send(DaemonMessage {
-                                    body: Some(daemon_message::Body::TaskResult(
-                                        dispatch::overloaded_result(task_req.task_id),
-                                    )),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return TunnelExit::DroppedMidSession("outbound closed".into());
-                            }
-                            continue;
-                        }
-                        // Capture the true receipt time before spawning. The scheduler
-                        // uses this as the single clock origin for the Task's timeout
-                        // budget, covering both queue-wait time and execution time.
-                        let received_at = tokio::time::Instant::now();
-                        let task_id = task_req.task_id.clone();
-                        // Register before spawn, so no TaskCancel can precede the
-                        // entry. First-writer-wins: a redelivered in-flight id gets
-                        // None; it still spawns (dedup makes it a no-op) but must
-                        // not deregister the live owner's handle.
-                        let cancel_rx = registry.register(&task_id);
-                        let owns_registration = cancel_rx.is_some();
-                        // Counts this Task until its result is enqueued on `tx`,
-                        // past the registry entry, so inflight-idle means "all
-                        // results enqueued" for the shutdown drain.
-                        let guard = ctx.inflight.enter();
-                        let services = Arc::clone(&services);
-                        let registry = registry.clone();
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            // dispatch handles the full pipeline: dedup → schedule
-                            // (acquire per-risk-class slot, block until available or
-                            // timeout/cancel) → Policy → execute. The scheduler gate is
-                            // held across execution; the inbound loop never touches it,
-                            // so TaskCancel delivery is never blocked.
-                            let result =
-                                dispatch::dispatch(&task_req, &services, received_at, cancel_rx)
-                                    .await;
-                            // Deregister before sending so a later TaskCancel is a
-                            // no-op, but only if this lifecycle owns the entry.
-                            if owns_registration {
-                                registry.deregister(&task_id);
-                            }
-                            if tx
-                                .send(DaemonMessage {
-                                    body: Some(daemon_message::Body::TaskResult(result)),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                error!("outbound channel closed while sending TaskResult");
-                            }
-                            // Dropped last: the guard must outlive the send above so
-                            // the drain's `wait_idle()` only wakes once the result is
-                            // actually enqueued.
-                            drop(guard);
-                        });
-                    }
-                    Some(relay_message::Body::TaskCancel(tc)) => {
-                        // Deliver cancel signal to the in-flight Task (if any).
-                        // Unknown/finished task_id → no-op (ADR-0013).
-                        // Emits nothing: the spawned Task itself sends the one TaskResult.
-                        registry.cancel(&tc.task_id);
-                    }
-                    Some(relay_message::Body::PolicyQuery(query)) => {
-                        // Read-only Policy evaluation (ADR-0011): no dedup, no executor.
-                        let verdict = dispatch::evaluate_policy_query(
-                            &query,
-                            &services.policy,
-                            &services.templates,
-                        );
-                        if tx
-                            .send(DaemonMessage {
-                                body: Some(daemon_message::Body::PolicyVerdict(verdict)),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return TunnelExit::DroppedMidSession("outbound closed".into());
-                        }
-                    }
-                    Some(_) | None => {
-                        // Forward-compatibility: ignore unknown message types.
-                    }
-                }
-            }
+            _ = ctx.shutdown.requested_fut() => break,
+            received = inbound.message() => received,
+        };
+        let body = match received {
+            Ok(Some(msg)) => msg.body,
             Ok(None) => return TunnelExit::ClosedClean,
             Err(e) => return TunnelExit::DroppedMidSession(Box::new(e)),
-            },
+        };
+        if let Err(OutboundClosed) = session.handle(body).await {
+            return TunnelExit::DroppedMidSession("outbound closed".into());
         }
     }
-
-    // Reached only via the shutdown break above: stop accepting new Tasks
-    // (the loop is gone), drain whatever is in flight under the bounded grace
-    // period, then close the outbound stream cleanly (DI-14).
-    //
-    // hb_handle is aborted BEFORE the drain so its `tx_hb` clone is released
-    // promptly — otherwise it would keep the outbound stream open and the
-    // post-close inbound read below would never see `None` within its budget.
-    hb_handle.abort();
-    let summary = shutdown::drain(&ctx.inflight, &registry, ctx.grace).await;
-    info!(
-        reason = ctx.shutdown.reason(),
-        in_flight = summary.in_flight,
-        drained = summary.drained,
-        killed = summary.killed,
-        "graceful shutdown: in-flight Tasks drained"
-    );
-    // Drop the last outbound sender: half-closes the request stream so the
-    // Relay sees end-of-stream once its buffered TaskResults are consumed.
-    drop(tx);
-    // Confirm the buffered TaskResults flushed onto the wire — but only if
-    // something was actually in flight. When nothing was in flight, nothing
-    // was enqueued on `tx` after the handshake, so there is nothing to
-    // confirm; skipping the read here gives an immediate clean exit on an
-    // idle shutdown instead of an up-to-`FLUSH_CONFIRM_BUDGET` wait.
-    if summary.in_flight > 0 {
-        let _ = tokio::time::timeout(shutdown::FLUSH_CONFIRM_BUDGET, async {
-            while let Ok(Some(_)) = inbound.message().await {}
-        })
-        .await;
-    }
+    session.drain_and_close(heartbeat, inbound).await;
     TunnelExit::ShutdownComplete
 }
 
@@ -764,14 +753,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        gen::Facts, heartbeat_delay, hello, now_millis, policy_snapshot, reconnect_loop,
-        run_tunnel, startup_policy, ArgMatcher, CancelRegistry, Config, DenyRule, Inflight,
-        Scheduler, Services, Shutdown, ShutdownContext, HEARTBEAT_INTERVAL,
-        HEARTBEAT_JITTER_FRACTION,
+        daemon_message, dispatch, gen::Facts, heartbeat_delay, hello, now_millis, policy_snapshot,
+        reconnect_loop, relay_message, run_tunnel, startup_policy, ArgMatcher, CancelRegistry,
+        Config, DenyRule, Inflight, Scheduler, Services, Shutdown, ShutdownContext, TunnelExit,
+        HEARTBEAT_INTERVAL, HEARTBEAT_JITTER_FRACTION, MAX_INFLIGHT_TASKS,
+    };
+    use crate::gen::{
+        policy_query, task_request, Operation, Outcome, Ping, PolicyQuery, RawExec, RelayMessage,
+        TaskCancel, TaskRequest, TaskResult,
     };
     use crate::test_support::fake_relay::{
-        pki, start_fake_tunnel, start_fake_tunnel_requiring_client_cert, ClientCert, TunnelAnswer,
-        TunnelSeen,
+        pki, start_fake_tunnel, start_fake_tunnel_requiring_client_cert, start_live_tunnel,
+        ClientCert, LiveTunnel, TunnelAnswer, TunnelSeen,
     };
     use crate::test_support::TempDir;
     use crate::{enroll, policy, templates, version};
@@ -1300,6 +1293,213 @@ mod tests {
             "the fixture enables Raw Exec"
         );
         assert_eq!(*seen.raw_exec_reported.lock().unwrap(), vec![true]);
+    }
+
+    /// Services whose Policy allows a bare `/bin/sleep` and `system.facts`, and nothing else.
+    fn session_services(state_dir: &Path) -> Arc<Services> {
+        let policy = policy::from_toml_str(
+            r#"
+[[operation]]
+name = "system.facts"
+allowed_args = []
+
+[raw_exec]
+allow = ["^/bin/sleep [0-9]+$"]
+"#,
+        )
+        .expect("policy must parse");
+        Arc::new(Services {
+            policy,
+            templates: templates::TemplateSet::empty(),
+            dedup: crate::dedup::DedupStore::open(state_dir).expect("open the dedup store"),
+            scheduler: Scheduler::new(),
+        })
+    }
+
+    fn sleep_task(task_id: &str, seconds: &str) -> relay_message::Body {
+        relay_message::Body::Task(TaskRequest {
+            task_id: task_id.to_string(),
+            timeout_seconds: 60,
+            action: Some(task_request::Action::RawExec(RawExec {
+                argv: vec!["/bin/sleep".to_string(), seconds.to_string()],
+            })),
+            ..Default::default()
+        })
+    }
+
+    fn facts_query(query_id: &str) -> relay_message::Body {
+        relay_message::Body::PolicyQuery(PolicyQuery {
+            query_id: query_id.to_string(),
+            action: Some(policy_query::Action::Operation(Operation {
+                name: "system.facts".to_string(),
+                ..Default::default()
+            })),
+        })
+    }
+
+    async fn send(relay: &LiveTunnel, body: Option<relay_message::Body>) {
+        relay
+            .to_daemon
+            .send(Ok(RelayMessage { body }))
+            .await
+            .expect("the session is still reading");
+    }
+
+    async fn next_body(relay: &mut LiveTunnel) -> daemon_message::Body {
+        let message = relay.from_daemon.recv().await;
+        message
+            .expect("the daemon closed the stream")
+            .body
+            .expect("a daemon message has a body")
+    }
+
+    async fn next_result(relay: &mut LiveTunnel) -> TaskResult {
+        match next_body(relay).await {
+            daemon_message::Body::TaskResult(result) => result,
+            other => panic!("expected a TaskResult, got {other:?}"),
+        }
+    }
+
+    async fn expect_allowed_verdict(relay: &mut LiveTunnel, query_id: &str) {
+        match next_body(relay).await {
+            daemon_message::Body::PolicyVerdict(verdict) => {
+                assert_eq!(verdict.query_id, query_id);
+                assert!(verdict.allowed, "the Policy allows system.facts");
+            }
+            other => panic!("expected a PolicyVerdict, got {other:?}"),
+        }
+    }
+
+    /// Runs `run_tunnel` against a live fake Relay. `drive` gets the Relay's end
+    /// once the session is past its opening messages and the `Ping`; the exit is
+    /// returned when both are done.
+    async fn run_session<F: std::future::Future<Output = ()>>(
+        ctx: &ShutdownContext,
+        drive: impl FnOnce(LiveTunnel) -> F,
+    ) -> TunnelExit {
+        let state = TempDir::new("session");
+        let mut relay = start_live_tunnel().await;
+        let channel =
+            tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", relay.port))
+                .expect("endpoint")
+                .connect()
+                .await
+                .expect("connect to the fake Relay");
+        let session = run_tunnel(
+            channel,
+            Facts::default(),
+            vec![],
+            session_services(state.path()),
+            ctx,
+        );
+        let driver = async {
+            for _ in 0..3 {
+                next_body(&mut relay).await;
+            }
+            let ping = relay_message::Body::Ping(Ping { unix_millis: 0 });
+            send(&relay, Some(ping)).await;
+            drive(relay).await;
+        };
+        let both = async { tokio::join!(session, driver).0 };
+        tokio::time::timeout(Duration::from_secs(20), both)
+            .await
+            .expect("the session did not end in time")
+    }
+
+    /// At the in-flight backstop a Task is refused inline and the loop keeps
+    /// reading; the refused id was neither registered nor recorded, so the same
+    /// Task runs once there is room.
+    #[tokio::test]
+    async fn run_tunnel_refuses_a_task_at_the_backstop_and_a_resend_still_runs() {
+        let ctx = test_ctx();
+        let inflight = ctx.inflight.clone();
+        let exit = run_session(&ctx, |mut relay| async move {
+            let full: Vec<_> = (0..MAX_INFLIGHT_TASKS).map(|_| inflight.enter()).collect();
+            send(&relay, Some(sleep_task("t-1", "0"))).await;
+            let refused = next_result(&mut relay).await;
+            assert_eq!(refused, dispatch::overloaded_result("t-1".to_string()));
+
+            send(&relay, Some(facts_query("q-1"))).await;
+            expect_allowed_verdict(&mut relay, "q-1").await;
+            drop(full);
+
+            send(&relay, Some(sleep_task("t-1", "0"))).await;
+            let ran = next_result(&mut relay).await;
+            assert_eq!(ran.task_id, "t-1");
+            assert_eq!(ran.outcome, Outcome::Success as i32);
+        })
+        .await;
+        assert!(matches!(exit, TunnelExit::ClosedClean));
+    }
+
+    /// A `TaskCancel` and a `PolicyQuery` are both served while a Task is in flight, a
+    /// message with no body is skipped, and the cancelled Task sends the one result.
+    #[tokio::test]
+    async fn run_tunnel_serves_queries_and_cancels_while_a_task_is_in_flight() {
+        let ctx = test_ctx();
+        let exit = run_session(&ctx, |mut relay| async move {
+            send(&relay, Some(sleep_task("t-long", "30"))).await;
+            send(&relay, None).await;
+            send(&relay, Some(facts_query("q-1"))).await;
+            expect_allowed_verdict(&mut relay, "q-1").await;
+
+            let cancel = TaskCancel {
+                task_id: "t-long".to_string(),
+            };
+            send(&relay, Some(relay_message::Body::TaskCancel(cancel))).await;
+            let result = next_result(&mut relay).await;
+            assert_eq!(result.task_id, "t-long");
+            assert_eq!(result.outcome, Outcome::Cancelled as i32);
+        })
+        .await;
+        assert!(matches!(exit, TunnelExit::ClosedClean));
+        assert!(
+            ctx.registry.register("t-long").is_some(),
+            "the finished Task left its cancel handle behind"
+        );
+    }
+
+    /// A shutdown takes no further Task, lets the running one finish, and closes
+    /// the daemon's half of the stream only after that Task's result.
+    #[tokio::test]
+    async fn run_tunnel_shutdown_sends_the_running_tasks_result_then_closes_the_stream() {
+        let ctx = ShutdownContext {
+            grace: Duration::from_secs(10),
+            ..test_ctx()
+        };
+        let (inflight, shutdown) = (ctx.inflight.clone(), ctx.shutdown.clone());
+        let exit = run_session(&ctx, |mut relay| async move {
+            send(&relay, Some(sleep_task("t-running", "2"))).await;
+            while inflight.count() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            shutdown.trigger("SIGTERM");
+            send(&relay, Some(sleep_task("t-late", "0"))).await;
+
+            let result = next_result(&mut relay).await;
+            assert_eq!(result.task_id, "t-running");
+            assert_eq!(result.outcome, Outcome::Success as i32);
+            // Under the flush budget, so a sender still held open fails here.
+            let closed = tokio::time::timeout(Duration::from_secs(2), relay.from_daemon.recv());
+            assert!(
+                closed.await.expect("the stream stayed open").is_none(),
+                "the daemon sent more after the running Task's result"
+            );
+        })
+        .await;
+        assert!(matches!(exit, TunnelExit::ShutdownComplete));
+    }
+
+    /// A stream the Relay fails after the `Ping` is a mid-session drop.
+    #[tokio::test]
+    async fn run_tunnel_reports_a_failed_stream_as_a_mid_session_drop() {
+        let ctx = test_ctx();
+        let exit = run_session(&ctx, |relay| async move {
+            let failed = Err(tonic::Status::internal("relay failure"));
+            relay.to_daemon.send(failed).await.expect("still reading");
+        })
+        .await;
+        assert!(matches!(exit, TunnelExit::DroppedMidSession(_)));
     }
 
     /// The daemon reads its identity from the state directory at each connect,

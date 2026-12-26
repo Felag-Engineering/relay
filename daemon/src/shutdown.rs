@@ -119,7 +119,7 @@ impl Shutdown {
     }
 
     /// Records `reason`, marks the signal requested, and wakes every waiter.
-    fn trigger(&self, reason: &'static str) {
+    pub fn trigger(&self, reason: &'static str) {
         *self.0.reason.lock().expect("Shutdown Mutex not poisoned") = reason;
         self.0.requested.store(true, Ordering::Release);
         self.0.notify.notify_waiters();
