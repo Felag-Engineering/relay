@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 
 	"github.com/Felag-Engineering/relay/relay/internal/accounts"
 )
@@ -44,6 +43,28 @@ type PasswordChange struct {
 
 	// Source is the peer address, for the verified lane and the throttle.
 	Source string
+}
+
+// validate refuses a request no proof could make acceptable. It compares the
+// submitted passwords only with each other.
+func (c PasswordChange) validate() error {
+	if c.Current.IsZero() {
+		return ErrCurrentPasswordRequired
+	}
+	if err := c.New.Validate(); err != nil {
+		return err
+	}
+	if !samePassword(c.New, c.Confirm) {
+		return ErrPasswordMismatch
+	}
+	if samePassword(c.New, c.Current) {
+		return ErrPasswordUnchanged
+	}
+	return nil
+}
+
+func samePassword(a, b accounts.Password) bool {
+	return subtle.ConstantTimeCompare([]byte(a.Reveal()), []byte(b.Reveal())) == 1
 }
 
 // PasswordChangeEvent is what a recorder writes for one change. It carries
@@ -90,53 +111,23 @@ func (s *Service) ChangePassword(ctx context.Context, id SessionID, c PasswordCh
 		return SessionID{}, err
 	}
 
-	if c.Current.IsZero() {
-		return SessionID{}, ErrCurrentPasswordRequired
-	}
-	if err := c.New.Validate(); err != nil {
+	if err := c.validate(); err != nil {
 		return SessionID{}, err
 	}
-	if subtle.ConstantTimeCompare([]byte(c.New.Reveal()), []byte(c.Confirm.Reveal())) != 1 {
-		return SessionID{}, ErrPasswordMismatch
-	}
-	if subtle.ConstantTimeCompare([]byte(c.New.Reveal()), []byte(c.Current.Reveal())) == 1 {
-		return SessionID{}, ErrPasswordUnchanged
-	}
 
-	name := accounts.NormalizeName(sess.Account)
-	event := func(kind, reason string) LoginEvent {
-		return LoginEvent{
-			Kind:      kind,
-			Account:   acct.Name,
-			AccountID: acct.ID,
-			Role:      string(acct.Role),
-			Method:    sess.Method,
-			Source:    c.Source,
-			Reason:    reason,
-		}
+	proof := passwordProof{
+		svc:     s,
+		acct:    acct,
+		name:    accounts.NormalizeName(sess.Account),
+		method:  sess.Method,
+		source:  c.Source,
+		reasons: passwordChangeReasons,
 	}
-
-	if wait := s.throttle.Check(c.Source, name); wait > 0 {
-		if err := s.recordLogin(ctx, event(auditKindStepUpThrottled, fmt.Sprintf(
-			"password change refused before any credential was checked; next attempt accepted in %s", ceilSecond(wait)))); err != nil {
-			return SessionID{}, err
-		}
-		return SessionID{}, &ThrottledError{RetryAfter: wait}
+	if err := proof.admit(ctx); err != nil {
+		return SessionID{}, err
 	}
-
 	_, stored, ok := s.credential(ctx, acct, true)
-	if !ok || !stored.Hash.Verify(c.Current) {
-		if !ok {
-			accounts.VerifyNothing(c.Current)
-		}
-		s.throttle.Fail(c.Source, name)
-		if err := s.recordLogin(ctx, event(auditKindStepUpFailed, "step-up re-authentication refused for a password change")); err != nil {
-			return SessionID{}, err
-		}
-		return SessionID{}, ErrBadCredentials
-	}
-	s.throttle.Succeed(c.Source, name)
-	if err := s.recordLogin(ctx, event(auditKindStepUp, "step-up re-authentication for a password change")); err != nil {
+	if err := proof.check(ctx, c.Current, stored, ok); err != nil {
 		return SessionID{}, err
 	}
 
