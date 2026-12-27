@@ -89,7 +89,7 @@ func accessStoreDeps(t *testing.T) (Deps, *auditsink.Sink, *store.Store, capabil
 
 // seedAccessTrail writes the 17 Access records plus the two Enrollment Token
 // records Activity keeps, through the REAL writers: sink.RecordLogin for the
-// seven login/step-up kinds, shaped exactly as consoleauth/service.go emits
+// seven login/step-up kinds, shaped exactly as package consoleauth emits
 // them, sink.RecordAccountAdmin for the six account/api-token kinds
 // (attributed to actor, naming accessFixtureSubject), the auditsink host-lever
 // builders for the two password kinds (attributed to local-host), and

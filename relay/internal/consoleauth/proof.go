@@ -85,8 +85,8 @@ func (p passwordProof) record(ctx context.Context, kind, reason string) error {
 	})
 }
 
-// verifies reports whether password matches stored, doing one key derivation
-// whatever the answer. Without a usable password (ok false) it burns an equal
+// verifies reports whether password matches stored, doing the same key-derivation
+// work whatever the answer. Without a usable password (ok false) it burns an equal
 // one; burning after a real comparison too would make a wrong password cost
 // twice what a wrong username does, the same oracle read backwards.
 func verifies(password accounts.Password, stored accounts.StoredPassword, ok bool) bool {

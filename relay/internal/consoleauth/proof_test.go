@@ -14,9 +14,11 @@ import (
 
 // proof_test.go holds StepUp and ChangePassword to one contract for proving the
 // session's current password: the same throttle, the same three records, and no
-// effect when a record cannot be written.
+// session or password effect when a record cannot be written.
 
-const proofSource = "198.51.100.7"
+// proofSource differs from the address attempt signs in from, so a record that
+// named the session's source would be caught.
+const proofSource = "203.0.113.9"
 
 // discardChanges accepts every password change without storing it, counting them.
 type discardChanges struct{ n int }
@@ -112,7 +114,7 @@ func TestPasswordProof_RecordsEachOutcomeInFull(t *testing.T) {
 	}
 }
 
-func TestPasswordProof_AnUnrecordedOutcomeHasNoEffect(t *testing.T) {
+func TestPasswordProof_AnUnrecordedOutcomeChangesNoSessionOrPassword(t *testing.T) {
 	t.Parallel()
 	for _, act := range proofActs {
 		for _, tc := range []struct {
@@ -149,6 +151,14 @@ func TestPasswordProof_AnUnrecordedOutcomeHasNoEffect(t *testing.T) {
 				}
 				if changes.n != 0 {
 					t.Errorf("the password was changed %d times", changes.n)
+				}
+				if tc.kind == audit.KindStepUpFailed {
+					// The guess still counts while the audit store is down.
+					f.audit.failWith = nil
+					_, err := act.prove(f, id, testPassword)
+					if _, throttled := consoleauth.Throttled(err); !throttled {
+						t.Errorf("a retry after an unrecorded failure = %v, want a ThrottledError", err)
+					}
 				}
 			})
 		}
