@@ -276,51 +276,15 @@ func (s *Service) Login(ctx context.Context, a Attempt) (SessionID, Session, err
 	submitted := recordableName(existing, found)
 
 	if wait := s.throttle.Check(a.Source, name); wait > 0 {
-		if err := s.recordLogin(ctx, LoginEvent{
-			Kind:          auditKindLoginThrottled,
-			SubmittedName: submitted,
-			Method:        MethodPassword,
-			Source:        a.Source,
-			Reason:        fmt.Sprintf("refused before any credential was checked; next attempt accepted in %s", ceilSecond(wait)),
-		}); err != nil {
-			return SessionID{}, Session{}, err
-		}
-		// A cancelled ctx ends the wait early; the refusal is still the answer.
-		if remaining := ThrottledFloor - s.now().Sub(start); remaining > 0 {
-			_ = s.sleep(ctx, remaining)
-		}
-		return SessionID{}, Session{}, &ThrottledError{RetryAfter: wait}
+		return SessionID{}, Session{}, s.refuseThrottledSignIn(ctx, a, submitted, wait, start)
 	}
 
 	// Read before the credential is: a password change completing after this
 	// point makes what is read below stale, and issuing refuses it.
 	epoch := s.sessions.CredentialEpoch(existing.ID)
-	// fail is the one refusal: the same throttle count, audit record and
-	// error whether the credential was wrong or went stale mid-sign-in.
-	fail := func() (SessionID, Session, error) {
-		s.throttle.Fail(a.Source, name)
-		if err := s.recordLogin(ctx, LoginEvent{
-			Kind:          auditKindLoginFailed,
-			SubmittedName: submitted,
-			Method:        MethodPassword,
-			Source:        a.Source,
-			Reason:        "invalid credentials",
-		}); err != nil {
-			return SessionID{}, Session{}, err
-		}
-		return SessionID{}, Session{}, ErrBadCredentials
-	}
-
 	acct, stored, ok := s.credential(ctx, existing, found)
-	if !ok || !stored.Hash.Verify(a.Password) {
-		// The equal-time burn for every non-verification failure. When the
-		// Account resolved, hash.Verify has already done a real derivation and
-		// this is skipped — otherwise a wrong password would cost twice what a
-		// wrong username does, which is the same oracle read backwards.
-		if !ok {
-			accounts.VerifyNothing(a.Password)
-		}
-		return fail()
+	if !verifies(a.Password, stored, ok) {
+		return SessionID{}, Session{}, s.refuseSignIn(ctx, a, name, submitted)
 	}
 
 	// Session fixation: whatever identifier the browser arrived holding is
@@ -342,7 +306,7 @@ func (s *Service) Login(ctx context.Context, a Attempt) (SessionID, Session, err
 	}
 	id, err := s.sessions.IssueAt(sess, epoch)
 	if errors.Is(err, ErrCredentialChanged) {
-		return fail()
+		return SessionID{}, Session{}, s.refuseSignIn(ctx, a, name, submitted)
 	}
 	if err != nil {
 		return SessionID{}, Session{}, err
@@ -355,15 +319,7 @@ func (s *Service) Login(ctx context.Context, a Attempt) (SessionID, Session, err
 		s.logger().WarnContext(ctx, "console sign-in: last-seen update failed",
 			"account_id", acct.ID, "err", err)
 	}
-	if err := s.recordLogin(ctx, LoginEvent{
-		Kind:          auditKindLoginSucceeded,
-		Account:       acct.Name,
-		AccountID:     acct.ID,
-		Role:          string(acct.Role),
-		SubmittedName: a.Name,
-		Method:        MethodPassword,
-		Source:        a.Source,
-	}); err != nil {
+	if err := s.recordSignIn(ctx, a, acct); err != nil {
 		// The session was issued but could not be recorded. End it: an
 		// unauditable Console session on a fleet-execution surface is worse
 		// than a failed sign-in, and ADR-0025's posture throughout this
@@ -377,6 +333,56 @@ func (s *Service) Login(ctx context.Context, a Attempt) (SessionID, Session, err
 		return SessionID{}, Session{}, err
 	}
 	return id, issued, nil
+}
+
+// refuseThrottledSignIn records a sign-in refused before any credential was
+// checked and pads it to ThrottledFloor from start. The error is never nil.
+func (s *Service) refuseThrottledSignIn(ctx context.Context, a Attempt, submitted string, wait time.Duration, start time.Time) error {
+	if err := s.recordLogin(ctx, LoginEvent{
+		Kind:          auditKindLoginThrottled,
+		SubmittedName: submitted,
+		Method:        MethodPassword,
+		Source:        a.Source,
+		Reason:        fmt.Sprintf("refused before any credential was checked; next attempt accepted in %s", ceilSecond(wait)),
+	}); err != nil {
+		return err
+	}
+	// A cancelled ctx ends the wait early; the refusal is still the answer.
+	if remaining := ThrottledFloor - s.now().Sub(start); remaining > 0 {
+		_ = s.sleep(ctx, remaining)
+	}
+	return &ThrottledError{RetryAfter: wait}
+}
+
+// refuseSignIn is the one refusal of a compared sign-in: the same throttle
+// count, audit record and error whether the credential was wrong or went stale
+// mid-sign-in. The error is never nil.
+func (s *Service) refuseSignIn(ctx context.Context, a Attempt, name, submitted string) error {
+	s.throttle.Fail(a.Source, name)
+	if err := s.recordLogin(ctx, LoginEvent{
+		Kind:          auditKindLoginFailed,
+		SubmittedName: submitted,
+		Method:        MethodPassword,
+		Source:        a.Source,
+		Reason:        "invalid credentials",
+	}); err != nil {
+		return err
+	}
+	return ErrBadCredentials
+}
+
+// recordSignIn records a successful sign-in, naming the Account it proved and
+// the name as typed.
+func (s *Service) recordSignIn(ctx context.Context, a Attempt, acct accounts.Account) error {
+	return s.recordLogin(ctx, LoginEvent{
+		Kind:          auditKindLoginSucceeded,
+		Account:       acct.Name,
+		AccountID:     acct.ID,
+		Role:          string(acct.Role),
+		SubmittedName: a.Name,
+		Method:        MethodPassword,
+		Source:        a.Source,
+	})
 }
 
 // Logout ends the session and records it. Signing out is audited for the same
@@ -449,53 +455,19 @@ func (s *Service) StepUp(ctx context.Context, id SessionID, password accounts.Pa
 	if sess.Restricted {
 		return SessionID{}, ErrPasswordChangeRequired
 	}
-	name := accounts.NormalizeName(sess.Account)
-
-	if wait := s.throttle.Check(source, name); wait > 0 {
-		if err := s.recordLogin(ctx, LoginEvent{
-			Kind:      auditKindStepUpThrottled,
-			Account:   acct.Name,
-			AccountID: acct.ID,
-			Role:      string(acct.Role),
-			Method:    MethodPassword,
-			Source:    source,
-			Reason: fmt.Sprintf("step-up re-authentication refused before any credential "+
-				"was checked; next attempt accepted in %s", ceilSecond(wait)),
-		}); err != nil {
-			return SessionID{}, err
-		}
-		return SessionID{}, &ThrottledError{RetryAfter: wait}
+	proof := passwordProof{
+		svc:     s,
+		acct:    acct,
+		name:    accounts.NormalizeName(sess.Account),
+		method:  MethodPassword,
+		source:  source,
+		reasons: stepUpReasons,
 	}
-
-	_, stored, ok := s.resolve(ctx, name)
-	if !ok || !stored.Hash.Verify(password) {
-		if !ok {
-			accounts.VerifyNothing(password)
-		}
-		s.throttle.Fail(source, name)
-		if err := s.recordLogin(ctx, LoginEvent{
-			Kind:      auditKindStepUpFailed,
-			Account:   acct.Name,
-			AccountID: acct.ID,
-			Role:      string(acct.Role),
-			Method:    MethodPassword,
-			Source:    source,
-			Reason:    "step-up re-authentication refused",
-		}); err != nil {
-			return SessionID{}, err
-		}
-		return SessionID{}, ErrBadCredentials
+	if err := proof.admit(ctx); err != nil {
+		return SessionID{}, err
 	}
-	s.throttle.Succeed(source, name)
-	if err := s.recordLogin(ctx, LoginEvent{
-		Kind:      auditKindStepUp,
-		Account:   acct.Name,
-		AccountID: acct.ID,
-		Role:      string(acct.Role),
-		Method:    MethodPassword,
-		Source:    source,
-		Reason:    "step-up re-authentication",
-	}); err != nil {
+	_, stored, ok := s.resolve(ctx, proof.name)
+	if err := proof.check(ctx, password, stored, ok); err != nil {
 		return SessionID{}, err
 	}
 	return s.sessions.StepUp(id)
