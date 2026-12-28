@@ -307,22 +307,61 @@ func acceptElicitedAnswer(ctx context.Context, answerer ApprovalAnswerer, open s
 	if answerer == nil {
 		return elicitedAnswerResult{Outcome: elicitedRefused, Err: capability.ErrApprovalUnavailable}
 	}
+	st, err := openAnsweredState(open, now, p, in)
+	if err != nil {
+		return elicitedAnswerResult{Outcome: elicitedRefused, Err: err}
+	}
+	// From here on, RequestID and PlanHash are always read from the SEAL, so
+	// every remaining refusal still tells the caller which request it was
+	// about.
+	answer, err := readElicitedAnswer(p, in.InputResponses[st.RequestID], in.CallMeta)
+	if err != nil {
+		return elicitedAnswerResult{Outcome: elicitedRefused, RequestID: st.RequestID, PlanHash: st.PlanHash, Err: err}
+	}
+
+	// Always set, so a stray X-Relay-On-Behalf-Of header (controlplane/auth.go's
+	// Middleware puts it in ctx for every authenticated route including /mcp)
+	// never reaches the asserted lane: capability.AnswerElicited reads only
+	// whether OnBehalfOf is set, and this is the caller that sets it only from a
+	// validated permission-gate responder. withAssertedApprover preserves the
+	// ctx's other assertions (a traceparent, session_ref).
+	ctx = withAssertedApprover(ctx, answer.username)
+	updated, err := answerer.AnswerElicited(ctx, p, st.RequestID, st.PlanHash, answer.approve)
+
+	out := classifyElicitedDecision(updated, err, answer.approve, now)
+	out.RequestID = st.RequestID
+	out.PlanHash = st.PlanHash
+	out.OnBehalfOf = answer.username
+	out.answererReached = true
+	if out.Err == nil {
+		if d, ok := lastDecisionBy(updated, p.AccountID); ok {
+			out.Channel = d.Channel.String()
+			out.IdentifiedBy = d.IdentifiedBy.String()
+		}
+	}
+	return out
+}
+
+// openAnsweredState opens the retry's sealed state, bound to this caller,
+// request, tool and arguments. The state is returned only when every check
+// passed; an error is always errAnswerStateRefused or errAnswerShape.
+func openAnsweredState(open stateOpener, now time.Time, p capability.Principal, in elicitedAnswer) (requeststate.State, error) {
 	if p.AccountID == "" {
 		// A Principal with no stored Account never has a state sealed for it
 		// (requeststate.Sealer.Seal refuses an empty AccountID).
-		return elicitedAnswerResult{Outcome: elicitedRefused, Err: errAnswerStateRefused}
+		return requeststate.State{}, errAnswerStateRefused
 	}
 	var zeroDigest requeststate.Digest
 	if in.ArgsDigest == zeroDigest {
 		// Seal never seals a zero digest either, so a zero here means the
 		// caller skipped digesting — explicit rather than relying on the
 		// binding mismatch it would otherwise produce.
-		return elicitedAnswerResult{Outcome: elicitedRefused, Err: errAnswerStateRefused}
+		return requeststate.State{}, errAnswerStateRefused
 	}
 
 	// Exactly one response, keyed by the request it answers.
 	if len(in.InputResponses) != 1 {
-		return elicitedAnswerResult{Outcome: elicitedRefused, Err: errAnswerShape}
+		return requeststate.State{}, errAnswerShape
 	}
 	var requestID string
 	for k := range in.InputResponses {
@@ -335,7 +374,7 @@ func acceptElicitedAnswer(ctx context.Context, answerer ApprovalAnswerer, open s
 	// request ID fails Bind with ErrBindingMismatch here rather than needing
 	// a separate comparison). No opener means no key: refuse, fail closed.
 	if open == nil {
-		return elicitedAnswerResult{Outcome: elicitedRefused, Err: fmt.Errorf("%w: %w", errAnswerStateRefused, requeststate.ErrInvalidKey)}
+		return requeststate.State{}, fmt.Errorf("%w: %w", errAnswerStateRefused, requeststate.ErrInvalidKey)
 	}
 	st, err := open(in.RequestState, now, requeststate.Call{
 		AccountID:  p.AccountID,
@@ -344,116 +383,93 @@ func acceptElicitedAnswer(ctx context.Context, answerer ApprovalAnswerer, open s
 		ArgsDigest: in.ArgsDigest,
 	})
 	if err != nil {
-		return elicitedAnswerResult{Outcome: elicitedRefused, Err: fmt.Errorf("%w: %w", errAnswerStateRefused, err)}
+		return requeststate.State{}, fmt.Errorf("%w: %w", errAnswerStateRefused, err)
 	}
+	return st, nil
+}
 
-	// From here on, RequestID and PlanHash are always read from the SEAL, so
-	// every remaining refusal still tells the caller which request it was
-	// about.
-	refused := func(err error) elicitedAnswerResult {
-		return elicitedAnswerResult{Outcome: elicitedRefused, RequestID: st.RequestID, PlanHash: st.PlanHash, Err: err}
-	}
+// elicitedChoice is what a readable elicitation response chose, and who it says
+// chose it. The name is asserted, never verified.
+type elicitedChoice struct {
+	approve bool
+	// username is the asserted responder, or "" where the session's rule
+	// ignores one or allows none.
+	username string
+}
 
-	result, ok := in.InputResponses[requestID].(*sdkmcp.ElicitResult)
+// readElicitedAnswer reads one elicitation response as an accept or a decline.
+// An answer the Relay cannot read collapses into the session's one refusal:
+// errNoNamedApprover where AP-87 requires a responder, errUnusableAnswer on an
+// API-token session. Two refusals keep their own error: errAnswerShape for a
+// response that is no elicitation result, and assertedApprover's bound error.
+// The rule is decided by the capability layer; this adapter only narrows.
+func readElicitedAnswer(p capability.Principal, response sdkmcp.InputResponse, callMeta sdkmcp.Meta) (elicitedChoice, error) {
+	result, ok := response.(*sdkmcp.ElicitResult)
 	if !ok || result == nil {
-		return refused(errAnswerShape)
+		return elicitedChoice{}, errAnswerShape
 	}
 
-	// An answer the Relay cannot read collapses into the session's one
-	// refusal: errNoNamedApprover where AP-87 requires a responder,
-	// errUnusableAnswer on an API-token session. The rule is decided by the
-	// capability layer; this adapter only narrows.
 	rule := capability.ElicitedResponderRule(p)
 	unusable := errNoNamedApprover
 	if rule == capability.ResponderRecorded {
 		unusable = errUnusableAnswer
 	}
 	if result.Action != "accept" && result.Action != "decline" {
-		return refused(unusable)
+		return elicitedChoice{}, unusable
 	}
-	if _, replayed := result.Meta[replayedFromMetaKey]; replayed {
-		return refused(unusable)
+	if isReplayed(result.Meta) || isReplayed(callMeta) {
+		return elicitedChoice{}, unusable
 	}
-	if _, replayed := in.CallMeta[replayedFromMetaKey]; replayed {
-		return refused(unusable)
+	username, err := responderUsername(rule, result.Meta, unusable)
+	if err != nil {
+		return elicitedChoice{}, err
 	}
-	var username string
+	return elicitedChoice{approve: result.Action == "accept", username: username}, nil
+}
+
+// isReplayed reports whether meta marks its message as a client-side replay.
+func isReplayed(meta sdkmcp.Meta) bool {
+	_, replayed := meta[replayedFromMetaKey]
+	return replayed
+}
+
+// responderUsername applies the session's responder rule to meta and returns
+// the asserted username to record, or "" when there is none to record.
+func responderUsername(rule capability.ResponderRule, meta sdkmcp.Meta, unusable error) (string, error) {
 	switch rule {
 	case capability.ResponderIgnored:
 		// AP-79: a responder assertion, if present (well-formed or not), is
 		// ignored: it is not parsed and not recorded.
+		return "", nil
 	case capability.ResponderRecorded:
 		// AP-87: optional, but a PRESENT responder must be a valid permission
 		// answer, so a responder of another gate is never dropped and then
 		// accepted.
-		if _, present := result.Meta[responderMetaKey]; present {
-			u, err := permissionUsername(result.Meta, errUnusableAnswer)
-			if err != nil {
-				return refused(err)
-			}
-			username = u
+		if _, present := meta[responderMetaKey]; !present {
+			return "", nil
 		}
+		return permissionUsername(meta, unusable)
 	default:
 		// ResponderRequired, and any value this switch does not know: a
 		// responder assertion with gate permission is required (AP-87).
-		u, err := permissionUsername(result.Meta, errNoNamedApprover)
-		if err != nil {
-			return refused(err)
-		}
-		username = u
+		return permissionUsername(meta, unusable)
 	}
-	// Always set, so a stray X-Relay-On-Behalf-Of header (controlplane/auth.go's
-	// Middleware puts it in ctx for every authenticated route including /mcp)
-	// never reaches the asserted lane: capability.AnswerElicited reads only
-	// whether OnBehalfOf is set, and this is the caller that sets it only from a
-	// validated permission-gate responder. withAssertedApprover preserves the
-	// ctx's other assertions (a traceparent, session_ref).
-	ctx = withAssertedApprover(ctx, username)
-
-	approve := result.Action == "accept"
-	updated, err := answerer.AnswerElicited(ctx, p, st.RequestID, st.PlanHash, approve)
-
-	out := classifyElicitedDecision(updated, err, approve, now)
-	out.RequestID = st.RequestID
-	out.PlanHash = st.PlanHash
-	out.OnBehalfOf = username
-	out.answererReached = true
-	if out.Err == nil {
-		out.Channel = recordedChannel(updated, p.AccountID)
-		out.IdentifiedBy = recordedIdentification(updated, p.AccountID)
-	}
-	return out
 }
 
-// recordedChannel returns the channel of the last Decision accountID recorded
-// on req, as the capability layer stored it, or "" when accountID is empty or
-// recorded none. Reading the record rather than assuming a channel keeps this
-// package from naming one.
-func recordedChannel(req approval.Request, accountID string) string {
+// lastDecisionBy returns the last Decision accountID recorded on req, as the
+// capability layer stored it, or ok=false when accountID is empty or recorded
+// none. Reading the record rather than assuming a channel keeps this package
+// from naming one.
+func lastDecisionBy(req approval.Request, accountID string) (d approval.Decision, ok bool) {
 	if accountID == "" {
-		return ""
+		return approval.Decision{}, false
 	}
 	for i := len(req.Decisions) - 1; i >= 0; i-- {
 		if req.Decisions[i].AccountID == accountID {
-			return req.Decisions[i].Channel.String()
+			return req.Decisions[i], true
 		}
 	}
-	return ""
-}
-
-// recordedIdentification returns how the capability layer identified the last
-// Decision accountID recorded on req (AP-88), or "" when accountID is empty or
-// recorded none. Same shape as recordedChannel.
-func recordedIdentification(req approval.Request, accountID string) string {
-	if accountID == "" {
-		return ""
-	}
-	for i := len(req.Decisions) - 1; i >= 0; i-- {
-		if req.Decisions[i].AccountID == accountID {
-			return req.Decisions[i].IdentifiedBy.String()
-		}
-	}
-	return ""
+	return approval.Decision{}, false
 }
 
 // classifyElicitedDecision turns what capability.Approvals.AnswerElicited
@@ -462,77 +478,11 @@ func recordedIdentification(req approval.Request, accountID string) string {
 // zero value on any other refusal or failure. approve is the answer that was
 // sent, passed in so the decline rule is decided in one place.
 func classifyElicitedDecision(req approval.Request, err error, approve bool, now time.Time) elicitedAnswerResult {
-	if err == nil {
-		out := elicitedAnswerResult{
-			State:         req.State,
-			JobID:         req.JobID,
-			ExpiresAt:     req.ExpiresAt,
-			stateReported: true,
-		}
-		switch {
-		case req.State == approval.StateApproved && !approve:
-			// A recorded decline that capability reports as an approval is
-			// not a state this function can explain — unreachable while a
-			// denial is terminal (approval.Request.Decide), and fail closed
-			// if that ever changes. Ordered ABOVE the JobID-bound case so a
-			// (currently impossible) recorded-decline-reporting-approved-
-			// with-Job can never read as elicitedApprovedJobBound with Err
-			// nil — that would present the decliner's answer as an approval.
-			out.Outcome = elicitedRefused
-			out.Err = errDeclineNotHonoured
-		case req.State == approval.StateApproved && req.JobID != "":
-			out.Outcome = elicitedApprovedJobBound
-		case req.State == approval.StateApproved:
-			out.Outcome = elicitedApproved
-		case req.State == approval.StateDenied:
-			out.Outcome = elicitedDenied
-		case req.State == approval.StateExpired:
-			out.Outcome = elicitedLapsed
-		default:
-			// Fail closed: a recorded decision always ends the request, so a
-			// pending state here, like any state this switch does not
-			// recognise, must never fall through to elicitedRefused's zero value with
-			// Err left nil — that would read as "nothing happened" rather
-			// than "refused", contradicting the doc on elicitedAnswerResult.
-			out.Outcome = elicitedRefused
-			out.Err = errUnknownRequestState
-		}
-		return out
-	}
-
-	if errors.Is(err, approval.ErrNotPending) {
-		if req.ID == "" {
-			// Eligibility is checked after Terminal/Expired inside the domain, so this
-			// sentinel can fire with no Request read at all (capability.requestOnRefusal).
-			return elicitedAnswerResult{Outcome: elicitedRefused, Err: err}
-		}
-		out := elicitedAnswerResult{State: req.State, JobID: req.JobID, ExpiresAt: req.ExpiresAt, Err: err, stateReported: true}
-		switch {
-		case req.State == approval.StateApproved && req.JobID != "":
-			// Re-attaching to an existing Job (AP-67) dispatches nothing new,
-			// for either answer.
-			out.Outcome = elicitedApprovedJobBound
-		case req.State == approval.StateApproved && !approve:
-			// The human said no. Another approver's out-of-band approval must
-			// never be turned into "call Run" on the decliner's answer.
-			out.Outcome = elicitedRefused
-		case req.State == approval.StateApproved && approve && req.PastDeadline(now):
-			// Approved, but its Job was never bound before its deadline: not
-			// dispatchable, so this is not a "call Run" outcome.
-			out.Outcome = elicitedLapsed
-		case req.State == approval.StateApproved && approve:
-			out.Outcome = elicitedApproved
-		case req.State == approval.StateDenied:
-			out.Outcome = elicitedDenied
-		case req.State == approval.StateExpired:
-			out.Outcome = elicitedLapsed
-		case req.State == approval.StatePending:
-			// capability refuses a Pending Request as not pending only because its own
-			// clock found the deadline passed, so a Pending Request here is clock skew
-			// and lapsed either way.
-			out.Outcome = elicitedLapsed
-		}
-		return out
+	switch {
+	case err == nil:
+		return classifyRecordedAnswer(req, approve)
+	case errors.Is(err, approval.ErrNotPending):
+		return classifyNotPending(req, err, approve, now)
 	}
 
 	// Every other domain sentinel (ErrMachineSelfDecision, ErrPlanChanged,
@@ -542,6 +492,83 @@ func classifyElicitedDecision(req approval.Request, err error, approve bool, now
 	// Request — see DecideApproval, which AnswerElicited delegates to) all
 	// land here: refused, no state copied.
 	return elicitedAnswerResult{Outcome: elicitedRefused, Err: err}
+}
+
+// classifyRecordedAnswer classifies the Request an answer was recorded on.
+func classifyRecordedAnswer(req approval.Request, approve bool) elicitedAnswerResult {
+	out := elicitedAnswerResult{
+		State:         req.State,
+		JobID:         req.JobID,
+		ExpiresAt:     req.ExpiresAt,
+		stateReported: true,
+	}
+	switch {
+	case req.State == approval.StateApproved && !approve:
+		// A recorded decline that capability reports as an approval is
+		// not a state this function can explain — unreachable while a
+		// denial is terminal (approval.Request.Decide), and fail closed
+		// if that ever changes. Ordered ABOVE the JobID-bound case so a
+		// (currently impossible) recorded-decline-reporting-approved-
+		// with-Job can never read as elicitedApprovedJobBound with Err
+		// nil — that would present the decliner's answer as an approval.
+		out.Outcome = elicitedRefused
+		out.Err = errDeclineNotHonoured
+	case req.State == approval.StateApproved && req.JobID != "":
+		out.Outcome = elicitedApprovedJobBound
+	case req.State == approval.StateApproved:
+		out.Outcome = elicitedApproved
+	case req.State == approval.StateDenied:
+		out.Outcome = elicitedDenied
+	case req.State == approval.StateExpired:
+		out.Outcome = elicitedLapsed
+	default:
+		// Fail closed: a recorded decision always ends the request, so a
+		// pending state here, like any state this switch does not
+		// recognise, must never fall through to elicitedRefused's zero value with
+		// Err left nil — that would read as "nothing happened" rather
+		// than "refused", contradicting the doc on elicitedAnswerResult.
+		out.Outcome = elicitedRefused
+		out.Err = errUnknownRequestState
+	}
+	return out
+}
+
+// classifyNotPending classifies an answer refused because req was already
+// resolved, or past its deadline, when it arrived. err wraps
+// approval.ErrNotPending and stays on the result: the answer was not recorded.
+func classifyNotPending(req approval.Request, err error, approve bool, now time.Time) elicitedAnswerResult {
+	if req.ID == "" {
+		// Eligibility is checked after Terminal/Expired inside the domain, so this
+		// sentinel can fire with no Request read at all (capability.requestOnRefusal).
+		return elicitedAnswerResult{Outcome: elicitedRefused, Err: err}
+	}
+	out := elicitedAnswerResult{State: req.State, JobID: req.JobID, ExpiresAt: req.ExpiresAt, Err: err, stateReported: true}
+	switch {
+	case req.State == approval.StateApproved && req.JobID != "":
+		// Re-attaching to an existing Job (AP-67) dispatches nothing new,
+		// for either answer.
+		out.Outcome = elicitedApprovedJobBound
+	case req.State == approval.StateApproved && !approve:
+		// The human said no. Another approver's out-of-band approval must
+		// never be turned into "call Run" on the decliner's answer.
+		out.Outcome = elicitedRefused
+	case req.State == approval.StateApproved && approve && req.PastDeadline(now):
+		// Approved, but its Job was never bound before its deadline: not
+		// dispatchable, so this is not a "call Run" outcome.
+		out.Outcome = elicitedLapsed
+	case req.State == approval.StateApproved && approve:
+		out.Outcome = elicitedApproved
+	case req.State == approval.StateDenied:
+		out.Outcome = elicitedDenied
+	case req.State == approval.StateExpired:
+		out.Outcome = elicitedLapsed
+	case req.State == approval.StatePending:
+		// capability refuses a Pending Request as not pending only because its own
+		// clock found the deadline passed, so a Pending Request here is clock skew
+		// and lapsed either way.
+		out.Outcome = elicitedLapsed
+	}
+	return out
 }
 
 var (
