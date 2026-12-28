@@ -2290,9 +2290,9 @@ func TestElicitedAnswer_DecisionOutputNamesHowTheDeciderWasIdentified(t *testing
 	}
 }
 
-func TestRecordedChannel_EmptyAccountIDRendersNothing(t *testing.T) {
+func TestLastDecisionBy_EmptyAccountIDMatchesNothing(t *testing.T) {
 	req := approval.Request{Decisions: []approval.Decision{{AccountID: "", Channel: approval.ChannelInBand}}}
-	if got := recordedChannel(req, ""); got != "" {
-		t.Errorf("recordedChannel with an empty account id = %q, want empty", got)
+	if got, ok := lastDecisionBy(req, ""); ok {
+		t.Errorf("lastDecisionBy with an empty account id = %+v, want none", got)
 	}
 }
