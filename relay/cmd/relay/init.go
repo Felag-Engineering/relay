@@ -211,28 +211,8 @@ func runInitCommand(args []string, envErr error, stdin, stdout, stderr *os.File)
 // reports state and emits nothing. A non-nil openForm builds the mint form for
 // the first Enrollment Token; nil means not interactive.
 func initFirstAdmin(ctx context.Context, st *store.Store, name string, ttl time.Duration, stdin, stdout, stderr *os.File, openForm func() (*initMintForm, error)) int {
-	if err := accounts.ValidateName(name); err != nil {
-		fmt.Fprintf(stderr, "relay init: %q is not a valid Account name: 1 to 64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit.\n", name)
-		return 2
-	}
-	// Checked before the prompt, so a re-run never asks for a password it
-	// would not use. CreateFirstAdminRecorded checks again inside its
-	// transaction.
-	all, err := st.Accounts().List(ctx)
-	if err != nil {
-		fmt.Fprintf(stderr, "relay init: list accounts: %v\n", err)
-		return 1
-	}
-	if reportExisting(all, stderr) {
-		return 0
-	}
-	// A machine Account may already hold the name; refused before the prompt
-	// rather than after the operator has typed a password twice.
-	for _, a := range all {
-		if accounts.NormalizeName(a.Name) == accounts.NormalizeName(name) {
-			fmt.Fprintf(stderr, "relay init: an Account named %q already exists (a %s Account); choose another name. Nothing was created.\n", a.Name, a.Kind)
-			return 1
-		}
+	if code, done := checkFirstAdmin(ctx, st, name, stderr); done {
+		return code
 	}
 
 	// Built before anything is made, so a CA or address that cannot serve the
@@ -240,6 +220,7 @@ func initFirstAdmin(ctx context.Context, st *store.Store, name string, ttl time.
 	// never opens the CA.
 	var form *initMintForm
 	if openForm != nil {
+		var err error
 		form, err = openForm()
 		if err != nil {
 			fmt.Fprintf(stderr, "relay init: %v\n", err)
@@ -248,25 +229,98 @@ func initFirstAdmin(ctx context.Context, st *store.Store, name string, ttl time.
 		}
 	}
 
+	hash, ok := askFirstAdminPassword(stdin, stderr, name)
+	if !ok {
+		return 1
+	}
+	created, tokenID, plaintext, err := createFirstAdmin(ctx, st, name, hash, ttl)
+	if err != nil {
+		explainFirstAdminFailure(err, name, stderr)
+		return 1
+	}
+	fmt.Fprintf(stderr, "Created %s (%s), a human admin, with its Console password and its first API Token %s.\n", created.Name, created.ID, tokenID)
+	fmt.Fprintf(stderr, "Recorded on the audit trail as %s, %s and %s, attributed to %s.\n",
+		audit.KindAccountCreate, audit.KindPasswordSet, audit.KindAPITokenMint, audit.PrincipalLocalHost)
+
+	// The mint comes before the founding credential is emitted (ADR-0030); stdout
+	// still carries the API Token first and the join string last.
+	code := 0
+	by := foundingAdminPrincipal(created)
+	var minted capability.MintedEnrollmentToken
+	var mintedOK bool
+	if form == nil {
+		fmt.Fprintln(stderr, initNoTerminalNoMint)
+	} else if minted, mintedOK = form.ask(ctx, by); !mintedOK {
+		fmt.Fprintln(stderr, initMintLater)
+		code = 1
+	}
+	fmt.Fprintln(stderr, "The API Token below is shown once and cannot be recovered; a lost one is replaced with relay init --recover.")
+	fmt.Fprintln(stderr, "Keep the Console password safe: no surface resets it, and relay init --recover does not.")
+	if c := emitCredential(stdout, stderr, plaintext.Reveal(), tokenID); c != 0 {
+		code = c
+	}
+	if mintedOK {
+		if c := form.reveal(minted, by.Attribution()); c != 0 && code == 0 {
+			code = c
+		}
+	}
+	return code
+}
+
+// checkFirstAdmin decides, before the prompt, whether this run may create the
+// first admin, so a run these checks refuse never asks for a password. done is
+// true when the command must stop with exitCode.
+// CreateFirstAdminRecorded checks again inside its transaction.
+func checkFirstAdmin(ctx context.Context, st *store.Store, name string, stderr io.Writer) (exitCode int, done bool) {
+	if err := accounts.ValidateName(name); err != nil {
+		fmt.Fprintf(stderr, "relay init: %q is not a valid Account name: 1 to 64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit.\n", name)
+		return 2, true
+	}
+	all, err := st.Accounts().List(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "relay init: list accounts: %v\n", err)
+		return 1, true
+	}
+	if reportExisting(all, stderr) {
+		return 0, true
+	}
+	// No human Account exists, but a machine Account may already hold the name.
+	for _, a := range all {
+		if accounts.NormalizeName(a.Name) == accounts.NormalizeName(name) {
+			fmt.Fprintf(stderr, "relay init: an Account named %q already exists (a %s Account); choose another name. Nothing was created.\n", a.Name, a.Kind)
+			return 1, true
+		}
+	}
+	return 0, false
+}
+
+// askFirstAdminPassword reads the first admin's Console password and returns its
+// hash, or says why there is none and returns false.
+func askFirstAdminPassword(stdin *os.File, stderr io.Writer, name string) (accounts.PasswordHash, bool) {
 	password, err := readNewPassword(stdin, stderr, name)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay init: %v\n", err)
 		fmt.Fprintln(stderr, "Nothing was created.")
-		return 1
+		return accounts.PasswordHash{}, false
 	}
 	if !validPassword(password, stderr) {
 		fmt.Fprintln(stderr, "Nothing was created.")
-		return 1
+		return accounts.PasswordHash{}, false
 	}
 	hash, err := accounts.HashPassword(password)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay init: hash: %v\n", err)
-		return 1
+		return accounts.PasswordHash{}, false
 	}
+	return hash, true
+}
 
-	var plaintext accounts.Plaintext
-	var tokenID string
-	created, err := st.CreateFirstAdminRecorded(ctx, accounts.Account{
+// createFirstAdmin creates the Account, its password and its first API Token in
+// one transaction with their audit records. On an error nothing was created. The
+// plaintext is a result of its own: in an unexported struct field, fmt would print
+// it unredacted.
+func createFirstAdmin(ctx context.Context, st *store.Store, name string, hash accounts.PasswordHash, ttl time.Duration) (created accounts.Account, tokenID string, plaintext accounts.Plaintext, err error) {
+	created, err = st.CreateFirstAdminRecorded(ctx, accounts.Account{
 		Name: name, Kind: accounts.KindHuman, Role: accounts.RoleAdmin, Enabled: true,
 	}, store.FirstAdminCredentials{
 		Password: hash,
@@ -280,49 +334,27 @@ func initFirstAdmin(ctx context.Context, st *store.Store, name string, ttl time.
 			if err != nil {
 				return accounts.APIToken{}, nil, err
 			}
-			plaintext, tokenID = pt, tok.ID
+			tokenID, plaintext = tok.ID, pt
 			return tok, recs, nil
 		},
 	})
+	if err != nil {
+		return accounts.Account{}, "", accounts.Plaintext{}, err
+	}
+	return created, tokenID, plaintext, nil
+}
+
+// explainFirstAdminFailure says why createFirstAdmin created nothing.
+func explainFirstAdminFailure(err error, name string, stderr io.Writer) {
 	switch {
 	case errors.Is(err, accounts.ErrHumanAccountExists):
 		fmt.Fprintln(stderr, "relay init: a human Account was created while this command asked for the password; nothing was created and no credential was emitted.")
-		return 1
 	case errors.Is(err, accounts.ErrNameTaken):
 		fmt.Fprintf(stderr, "relay init: an Account named %q already exists; choose another name. Nothing was created.\n", name)
-		return 1
-	case err != nil:
+	default:
 		fmt.Fprintf(stderr, "relay init: create the first admin: %v\n", err)
 		fmt.Fprintln(stderr, "Nothing was created: an Account, password or token that cannot be recorded on the audit trail is not made.")
-		return 1
 	}
-
-	fmt.Fprintf(stderr, "Created %s (%s), a human admin, with its Console password and its first API Token %s.\n", created.Name, created.ID, tokenID)
-	fmt.Fprintf(stderr, "Recorded on the audit trail as %s, %s and %s, attributed to %s.\n",
-		audit.KindAccountCreate, audit.KindPasswordSet, audit.KindAPITokenMint, audit.PrincipalLocalHost)
-
-	// The mint comes before the founding credential is emitted (ADR-0030); stdout
-	// still carries the API Token first and the join string last.
-	code := 0
-	var minted capability.MintedEnrollmentToken
-	var mintedOK bool
-	if form == nil {
-		fmt.Fprintln(stderr, initNoTerminalNoMint)
-	} else if minted, mintedOK = form.ask(ctx, foundingAdminPrincipal(created)); !mintedOK {
-		fmt.Fprintln(stderr, initMintLater)
-		code = 1
-	}
-	fmt.Fprintln(stderr, "The API Token below is shown once and cannot be recovered; a lost one is replaced with relay init --recover.")
-	fmt.Fprintln(stderr, "Keep the Console password safe: no surface resets it, and relay init --recover does not.")
-	if c := emitCredential(stdout, stderr, plaintext.Reveal(), tokenID); c != 0 {
-		code = c
-	}
-	if mintedOK {
-		if c := form.reveal(minted, foundingAdminPrincipal(created).Attribution()); c != 0 && code == 0 {
-			code = c
-		}
-	}
-	return code
 }
 
 // firstAdminRecords builds the three records of the first admin's creation, in
