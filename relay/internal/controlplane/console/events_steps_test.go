@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/Felag-Engineering/relay/relay/internal/accounts"
 	"github.com/Felag-Engineering/relay/relay/internal/capability"
@@ -263,4 +264,57 @@ func (c *cursorEvents) Subscribe(kinds []events.Kind, lastEventID string) *event
 	sub := c.fakeEvents.Subscribe(kinds, lastEventID)
 	sub.Close()
 	return sub
+}
+
+// deadlineRecorder is a ResponseWriter that takes write deadlines, logging each
+// one beside the writes it bounds.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	log []string
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(at time.Time) error {
+	if at.IsZero() {
+		d.log = append(d.log, "disarm")
+	} else {
+		d.log = append(d.log, "arm")
+	}
+	return nil
+}
+
+func (d *deadlineRecorder) Write(p []byte) (int, error) {
+	d.log = append(d.log, "write")
+	return d.ResponseRecorder.Write(p)
+}
+
+func (d *deadlineRecorder) WriteString(s string) (int, error) { return d.Write([]byte(s)) }
+
+func (d *deadlineRecorder) Flush() {
+	d.log = append(d.log, "flush")
+	d.ResponseRecorder.Flush()
+}
+
+// TestConsoleEvents_EveryFrameIsWrittenUnderADeadline pins that each frame arms
+// the write deadline before it is written and clears it after the flush: an
+// unarmed write lets a client that stops reading hold its stream slot forever.
+func TestConsoleEvents_EveryFrameIsWrittenUnderADeadline(t *testing.T) {
+	bus := newFakeEvents()
+	sub := bus.Subscribe([]events.Kind{events.KindJob}, "")
+	for _, id := range []string{"job-1", "job-2"} {
+		bus.publishJob(events.JobEvent{Transition: events.JobCreated, JobID: id})
+	}
+	sub.Close() // the two buffered events are still delivered, then the stream ends
+
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	serveEventStream(w, httptest.NewRequest(http.MethodGet, "/console/events", nil), w, sub)
+
+	want := []string{
+		"flush", // the response head
+		"arm", "write", "flush", "disarm",
+		"arm", "write", "flush", "disarm",
+		"disarm", // on return
+	}
+	if !slices.Equal(w.log, want) {
+		t.Errorf("stream did %q, want %q", w.log, want)
+	}
 }

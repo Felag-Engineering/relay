@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Felag-Engineering/relay/relay/internal/accounts"
+	"github.com/Felag-Engineering/relay/relay/internal/capability"
 	"github.com/Felag-Engineering/relay/relay/internal/events"
 )
 
@@ -56,6 +57,9 @@ const (
 	// (invariant 11). Tests shrink streamLimiter.perCap on one instance
 	// instead, so no package-wide value is shared across parallel tests.
 	maxStreamsPerPrincipal = 4
+
+	// streamRetryAfterSeconds is the Retry-After of a request a cap refused.
+	streamRetryAfterSeconds = "30"
 )
 
 // consoleEventKind is one admitted kind and the lowest role that may see its
@@ -173,99 +177,38 @@ func handleEvents(d Deps) http.HandlerFunc {
 // pass a limiter with a small perCap to reach its refusal.
 func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		wanted, ok := parseEventKinds(r.URL.Query().Get("kinds"))
+		wanted, flusher, ok := streamableRequest(w, r, d)
 		if !ok {
-			http.Error(w,
-				"this Console event stream serves the kinds \"enrollment\" and \"job\", and "+
-					"nothing else. Name them explicitly in ?kinds=.",
-				http.StatusBadRequest)
 			return
 		}
-		if d.Events == nil {
-			http.Error(w,
-				"the Console cannot open a live event stream: the event seam was not wired into "+
-					"this Relay. This is a configuration or build problem, not a quiet fleet.",
-				http.StatusServiceUnavailable)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			// Refuse loudly rather than serve a stream that would be
-			// buffered until it looked broken.
-			http.Error(w, "the Console cannot stream events through this server",
-				http.StatusInternalServerError)
-			return
-		}
-
-		// Bounded before anything is subscribed. The key is the acting
-		// principal, resolved by the authentication boundary — every route
-		// this package registers sits behind it (Register's contract), so a
-		// missing one is a defensive 500 and never a decision made here.
+		// The principal is resolved by the authentication boundary: every
+		// route this package registers sits behind it (Register's contract),
+		// so a missing one is a defensive 500 and never a decision made here.
 		p, ok := principal(w, r)
 		if !ok {
 			return
 		}
 		// The role check comes before a stream slot is taken, and before the
 		// read record: a refused caller disclosed nothing, and a 403 is not a
-		// read. accounts.Role.AtLeast ranks an unrecognised role at zero, so
-		// an empty, corrupted or future role is refused here.
-		if !accounts.Role(p.Role).AtLeast(wanted.Needed) {
-			http.Error(w,
-				"the event kind \""+wanted.NeededFor+"\" needs the role \""+string(wanted.Needed)+"\" on this "+
-					"Console. The whole request is refused rather than served without that kind: "+
-					"a live region missing one of the kinds it asked for is blind and looks healthy.",
-				http.StatusForbidden)
+		// read.
+		if refusedKindRole(w, p, wanted) {
 			return
 		}
-
-		key := p.AccountID
-		if key == "" {
-			key = p.Account
-		}
-		// The read record must come after this acquire: an audit-store write
-		// in front of the cheap 429 would let a viewer at their cap force a
-		// durable write per attempt. A 429 is not a probe for anything.
-		if allowed, why := limiter.acquire(key); !allowed {
-			// 429 with an explanation, and a Retry-After, because the
-			// client's own backoff is what will act on it.
-			w.Header().Set("Retry-After", "30")
-			http.Error(w, why+". Close a Console tab and try again.", http.StatusTooManyRequests)
+		// The read record must come after this slot is taken: an audit-store
+		// write in front of the cheap 429 would let a viewer at their cap force
+		// a durable write per attempt. A 429 is not a probe for anything.
+		release, ok := acquireStreamSlot(w, limiter, p)
+		if !ok {
 			return
 		}
-		defer limiter.release(key)
+		defer release()
 
-		// A manual re-open cannot set a header, and the client does its own
-		// jittered backoff (spec 11) rather than relying on EventSource's
-		// fixed retry — so the query parameter is not a convenience, it is
-		// the only way a reconnect can resume.
-		lastEventID := r.Header.Get("Last-Event-ID")
-		if lastEventID == "" {
-			lastEventID = r.URL.Query().Get("last_event_id")
-		}
-
-		if d.Queries == nil {
-			unavailable(w, queryLaneName)
-			return
-		}
 		// The read record must be written before Subscribe: a resume replays
 		// the retained backlog immediately, so a later record could not claim
-		// nothing was disclosed. Subscribe's kinds come only from recorded,
-		// the names RecordEventSubscription returns, never from wanted.Kinds:
-		// with no other kind list in scope, the stream cannot drift from the
-		// trail.
-		recorded, err := d.Queries.RecordEventSubscription(r.Context(), p, wanted.Names, lastEventID != "")
-		if err != nil {
-			readFailed(w, err, "this live event watch")
-			return
-		}
-		kinds, known := kindsFromNames(recorded, consoleEventKinds)
-		if !known {
-			// Unreachable for a request that passed parseEventKinds: the
-			// read lane only sorts and dedups validated names. If it ever
-			// happens the read is already recorded, and a guessed-at kind
-			// set would let the record and the stream disagree, so refuse.
-			http.Error(w, "the Console could not resolve its own recorded kind set to a live stream",
-				http.StatusInternalServerError)
+		// nothing was disclosed.
+		lastEventID := resumeCursor(r)
+		kinds, ok := recordedKinds(w, r, d.Queries, p, wanted.Names, lastEventID != "")
+		if !ok {
 			return
 		}
 
@@ -278,6 +221,106 @@ func newEventsHandler(d Deps, limiter *streamLimiter) http.HandlerFunc {
 
 		serveEventStream(w, r, flusher, sub)
 	}
+}
+
+// streamableRequest resolves the kinds the request names and the Flusher its
+// stream needs, before anything about the caller is considered. It reports
+// false after answering a refusal.
+func streamableRequest(w http.ResponseWriter, r *http.Request, d Deps) (eventSubscription, http.Flusher, bool) {
+	wanted, ok := parseEventKinds(r.URL.Query().Get("kinds"))
+	if !ok {
+		http.Error(w,
+			"this Console event stream serves the kinds \"enrollment\" and \"job\", and "+
+				"nothing else. Name them explicitly in ?kinds=.",
+			http.StatusBadRequest)
+		return eventSubscription{}, nil, false
+	}
+	if d.Events == nil {
+		http.Error(w,
+			"the Console cannot open a live event stream: the event seam was not wired into "+
+				"this Relay. This is a configuration or build problem, not a quiet fleet.",
+			http.StatusServiceUnavailable)
+		return eventSubscription{}, nil, false
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		// Refuse loudly rather than serve a stream that would be
+		// buffered until it looked broken.
+		http.Error(w, "the Console cannot stream events through this server",
+			http.StatusInternalServerError)
+		return eventSubscription{}, nil, false
+	}
+	return wanted, flusher, true
+}
+
+// refusedKindRole answers 403 and reports true when p's role may not see every
+// kind in wanted. accounts.Role.AtLeast ranks an unrecognised role at zero, so
+// an empty, corrupted or future role is refused here.
+func refusedKindRole(w http.ResponseWriter, p capability.Principal, wanted eventSubscription) bool {
+	if accounts.Role(p.Role).AtLeast(wanted.Needed) {
+		return false
+	}
+	http.Error(w,
+		"the event kind \""+wanted.NeededFor+"\" needs the role \""+string(wanted.Needed)+"\" on this "+
+			"Console. The whole request is refused rather than served without that kind: "+
+			"a live region missing one of the kinds it asked for is blind and looks healthy.",
+		http.StatusForbidden)
+	return true
+}
+
+// acquireStreamSlot takes one stream slot for p and returns the func that gives
+// it back, which the caller must defer. It reports false after answering 429.
+func acquireStreamSlot(w http.ResponseWriter, limiter *streamLimiter, p capability.Principal) (release func(), ok bool) {
+	key := p.AccountID
+	if key == "" {
+		key = p.Account
+	}
+	if allowed, why := limiter.acquire(key); !allowed {
+		// 429 with an explanation, and a Retry-After, because the
+		// client's own backoff is what will act on it.
+		w.Header().Set("Retry-After", streamRetryAfterSeconds)
+		http.Error(w, why+". Close a Console tab and try again.", http.StatusTooManyRequests)
+		return nil, false
+	}
+	return func() { limiter.release(key) }, true
+}
+
+// resumeCursor is the event ID the client asks to resume after, or "". A manual
+// re-open cannot set a header, and the client does its own jittered backoff
+// (spec 11) rather than relying on EventSource's fixed retry, so the query
+// parameter is the only way its reconnect can resume.
+func resumeCursor(r *http.Request) string {
+	if id := r.Header.Get("Last-Event-ID"); id != "" {
+		return id
+	}
+	return r.URL.Query().Get("last_event_id")
+}
+
+// recordedKinds writes the subscription's one read record and returns the kinds
+// to subscribe with, or reports false after answering a refusal. They come only
+// from the names RecordEventSubscription returns, so the stream cannot drift
+// from the trail.
+func recordedKinds(w http.ResponseWriter, r *http.Request, queries QueryReader, p capability.Principal, names []string, resumed bool) ([]events.Kind, bool) {
+	if queries == nil {
+		unavailable(w, queryLaneName)
+		return nil, false
+	}
+	recorded, err := queries.RecordEventSubscription(r.Context(), p, names, resumed)
+	if err != nil {
+		readFailed(w, err, "this live event watch")
+		return nil, false
+	}
+	kinds, known := kindsFromNames(recorded, consoleEventKinds)
+	if !known {
+		// Unreachable for a request that passed parseEventKinds: the
+		// read lane only sorts and dedups validated names. If it ever
+		// happens the read is already recorded, and a guessed-at kind
+		// set would let the record and the stream disagree, so refuse.
+		http.Error(w, "the Console could not resolve its own recorded kind set to a live stream",
+			http.StatusInternalServerError)
+		return nil, false
+	}
+	return kinds, true
 }
 
 // serveEventStream writes the SSE response head and then forwards sub's
@@ -294,35 +337,12 @@ func serveEventStream(w http.ResponseWriter, r *http.Request, flusher http.Flush
 	keepalive := time.NewTicker(sseKeepalive)
 	defer keepalive.Stop()
 
-	rc := http.NewResponseController(w)
+	fw := frameWriter{w: w, flusher: flusher, rc: http.NewResponseController(w)}
 	// Belt and braces. net/http clears the write deadline itself after
 	// each HTTP/1.x request, and each h2 stream owns its own timer, so
 	// nothing is known to leak — but the loop below has several exits
 	// and none of them should be able to leave a timer armed.
-	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
-
-	write := func(frame string) bool {
-		// Tolerating ErrNotSupported is for httptest.ResponseRecorder,
-		// which cannot take a deadline. It is a real hole if a
-		// ResponseWriter wrapper is ever added to this chain that
-		// implements Flush (so it passes newEventsHandler's Flusher check) without
-		// Unwrap: the deadline would silently stop being set on a real
-		// connection. TestConsoleEvents_WriteDeadlinesSurviveTheMiddleware
-		// asserts, over a real connection on both transports, that this
-		// branch is not taken in production.
-		if err := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil &&
-			!errors.Is(err, http.ErrNotSupported) {
-			return false
-		}
-		if _, err := io.WriteString(w, frame); err != nil {
-			return false
-		}
-		flusher.Flush()
-		// Disarm. See sseWriteTimeout: over HTTP/2 a deadline left set
-		// is a countdown to RST_STREAM, not a bound on a write.
-		_ = rc.SetWriteDeadline(time.Time{})
-		return true
-	}
+	defer fw.disarm()
 
 	for {
 		select {
@@ -338,16 +358,51 @@ func serveEventStream(w http.ResponseWriter, r *http.Request, flusher http.Flush
 			if !renderable {
 				continue
 			}
-			if !write(frame) {
+			if !fw.write(frame) {
 				return
 			}
 		case <-keepalive.C:
-			if !write(": keepalive\n\n") {
+			if !fw.write(": keepalive\n\n") {
 				return
 			}
 		}
 	}
 }
+
+// frameWriter writes SSE frames to one response, each under its own write
+// deadline.
+type frameWriter struct {
+	w       io.Writer
+	flusher http.Flusher
+	rc      *http.ResponseController
+}
+
+// write sends one frame and flushes it, or reports false when the client can no
+// longer be written to.
+func (fw frameWriter) write(frame string) bool {
+	// Tolerating ErrNotSupported is for httptest.ResponseRecorder,
+	// which cannot take a deadline. It is a real hole if a
+	// ResponseWriter wrapper is ever added to this chain that
+	// implements Flush (so it passes streamableRequest's Flusher check) without
+	// Unwrap: the deadline would silently stop being set on a real
+	// connection. TestConsoleEvents_WriteDeadlinesSurviveTheMiddleware
+	// asserts, over a real connection on both transports, that this
+	// branch is not taken in production.
+	if err := fw.rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil &&
+		!errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	if _, err := io.WriteString(fw.w, frame); err != nil {
+		return false
+	}
+	fw.flusher.Flush()
+	fw.disarm()
+	return true
+}
+
+// disarm clears the write deadline. See sseWriteTimeout: over HTTP/2 a deadline
+// left set is a countdown to RST_STREAM, not a bound on a write.
+func (fw frameWriter) disarm() { _ = fw.rc.SetWriteDeadline(time.Time{}) }
 
 // eventSubscription is one parsed ?kinds= request: the events.Kind values,
 // the allowlist names that produced them, and the role they need together.
