@@ -109,14 +109,11 @@ func (a *sqliteAudit) Query(ctx context.Context, q audit.Query, limit int, curso
 		return audit.Page{}, fmt.Errorf("iterate audit trail: %w", err)
 	}
 
-	page := audit.Page{Limit: limit}
-	hasMore := len(fetched) > limit
-	if hasMore {
-		fetched = fetched[:limit]
-	}
-	page.Rows = make([]audit.Row, len(fetched))
+	fetched, more := trimPage(fetched, limit)
+
+	page := audit.Page{Limit: limit, Rows: make([]audit.Row, len(fetched))}
 	copy(page.Rows, fetched)
-	if hasMore && len(fetched) > 0 {
+	if more {
 		// The cursor carries the stored rendering of ts, re-derived from Timestamp:
 		// the scanned string is the driver's trimmed RFC3339Nano, which compares
 		// unequal to the column and would return the same row forever.
