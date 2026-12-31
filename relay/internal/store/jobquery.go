@@ -50,19 +50,60 @@ func jobOutcomeSumColumns() []string {
 	return cols
 }
 
-// jobOrderBy renders the ORDER BY clause (no LIMIT) for order. It is used
-// twice by jobPageQuery, inside the page and on the outer SELECT, which works
-// verbatim because the outer query names the page `j`. Both directions order
-// on jobCreatedAtFixedWidth.
-func jobOrderBy(order jobs.JobOrder) (string, error) {
+// jobKeyset is one direction of the Job list: how it sorts, which rows lie past
+// a cursor, and the tag its cursors carry. The three must agree, or a page
+// boundary skips or repeats Jobs.
+type jobKeyset struct {
+	cursorTag string // jobCursorNewestTag or jobCursorOldestTag
+	direction string // the ORDER BY direction of both key columns
+	past      string // the comparison a row past the cursor satisfies
+}
+
+func jobKeysetFor(order jobs.JobOrder) (jobKeyset, error) {
 	switch order {
 	case jobs.JobOrderNewestFirst:
-		return ` ORDER BY ` + jobCreatedAtFixedWidth + ` DESC, j.job_id DESC`, nil
+		return jobKeyset{cursorTag: jobCursorNewestTag, direction: "DESC", past: "<"}, nil
 	case jobs.JobOrderOldestFirst:
-		return ` ORDER BY ` + jobCreatedAtFixedWidth + ` ASC, j.job_id ASC`, nil
+		return jobKeyset{cursorTag: jobCursorOldestTag, direction: "ASC", past: ">"}, nil
 	default:
-		return "", fmt.Errorf("query jobs: unknown order %d", order)
+		return jobKeyset{}, fmt.Errorf("query jobs: unknown order %d", order)
 	}
+}
+
+// orderBy renders the ORDER BY clause (no LIMIT). It is used twice by
+// jobPageQuery, inside the page and on the outer SELECT, which works verbatim
+// because the outer query names the page `j`.
+func (k jobKeyset) orderBy() string {
+	return ` ORDER BY ` + jobCreatedAtFixedWidth + ` ` + k.direction + `, j.job_id ` + k.direction
+}
+
+// pastCursor renders the condition selecting the Jobs past cursor, or refuses a
+// cursor that is malformed or was minted in the other direction. It is a
+// row-value comparison, not (a < ? OR (a = ? AND b < ?)): beside a Since or
+// Until range the OR form makes the planner union two index scans and sort
+// them. Pinned by TestJobQuery_BothOrdersWalkTheSortableIndex.
+func (k jobKeyset) pastCursor(cursor string) (cond string, args []any, err error) {
+	tag, lastCreatedAt, lastJobID, err := decodeCursor3(cursor, jobs.ErrInvalidCursor)
+	if err != nil {
+		return "", nil, err
+	}
+	if tag != k.cursorTag {
+		return "", nil, jobs.ErrInvalidCursor
+	}
+	lastKey, err := normalizeAuditTimeText(lastCreatedAt)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: %v", jobs.ErrInvalidCursor, err)
+	}
+	return `(` + jobCreatedAtFixedWidth + `, j.job_id) ` + k.past + ` (?, ?)`, []any{lastKey, lastJobID}, nil
+}
+
+// cursorAt is pastCursor's inverse: the cursor of a page that ends at last.
+func (k jobKeyset) cursorAt(last scannedJob) (string, error) {
+	key, err := normalizeAuditTimeText(last.createdAt)
+	if err != nil {
+		return "", fmt.Errorf("cursor for job %q: %w", last.summary.JobID, err)
+	}
+	return encodeCursor3(k.cursorTag, key, last.summary.JobID), nil
 }
 
 // jobPageQuery renders the QueryJobs page statement: limit+1 Jobs, LEFT JOINed
@@ -74,47 +115,19 @@ func jobOrderBy(order jobs.JobOrder) (string, error) {
 // over them is exact because one Job's are written from one base record
 // (jobs.JobSummary). No output column is ever projected (ADR-0025).
 func jobPageQuery(filter jobs.JobQuery, limit int, cursor string) (stmt string, args []any, err error) {
-	orderBy, err := jobOrderBy(filter.Order)
+	keyset, err := jobKeysetFor(filter.Order)
 	if err != nil {
 		return "", nil, err
 	}
 	conds, args := buildJobWhere(filter)
 
-	// The keyset condition is a row-value comparison, not (a < ? OR (a = ? AND
-	// b < ?)): beside a Since or Until range the OR form makes the planner
-	// union two index scans and sort them. Pinned by
-	// TestJobQuery_BothOrdersWalkTheSortableIndex.
 	if cursor != "" {
-		switch filter.Order {
-		case jobs.JobOrderNewestFirst:
-			tag, lastCreatedAt, lastJobID, err := decodeCursor3(cursor, jobs.ErrInvalidCursor)
-			if err != nil {
-				return "", nil, err
-			}
-			if tag != jobCursorNewestTag {
-				return "", nil, jobs.ErrInvalidCursor
-			}
-			lastKey, err := normalizeAuditTimeText(lastCreatedAt)
-			if err != nil {
-				return "", nil, fmt.Errorf("%w: %v", jobs.ErrInvalidCursor, err)
-			}
-			conds = append(conds, `(`+jobCreatedAtFixedWidth+`, j.job_id) < (?, ?)`)
-			args = append(args, lastKey, lastJobID)
-		case jobs.JobOrderOldestFirst:
-			tag, lastCreatedAt, lastJobID, err := decodeCursor3(cursor, jobs.ErrInvalidCursor)
-			if err != nil {
-				return "", nil, err
-			}
-			if tag != jobCursorOldestTag {
-				return "", nil, jobs.ErrInvalidCursor
-			}
-			lastKey, err := normalizeAuditTimeText(lastCreatedAt)
-			if err != nil {
-				return "", nil, fmt.Errorf("%w: %v", jobs.ErrInvalidCursor, err)
-			}
-			conds = append(conds, `(`+jobCreatedAtFixedWidth+`, j.job_id) > (?, ?)`)
-			args = append(args, lastKey, lastJobID)
+		cond, cursorArgs, err := keyset.pastCursor(cursor)
+		if err != nil {
+			return "", nil, err
 		}
+		conds = append(conds, cond)
+		args = append(args, cursorArgs...)
 	}
 	where := ""
 	if len(conds) > 0 {
@@ -122,6 +135,7 @@ func jobPageQuery(filter jobs.JobQuery, limit int, cursor string) (stmt string, 
 	}
 	args = append(args, limit+1)
 
+	orderBy := keyset.orderBy()
 	stmt = `WITH page AS MATERIALIZED (
 	SELECT j.job_id, j.created_at, j.requester_account_id, j.requester_account_name, j.requester_kind
 	FROM jobs j` + where + orderBy + ` LIMIT ?
@@ -216,6 +230,10 @@ const jobCreatedAtFixedWidth = `(substr(j.created_at, 1, 19) || '.' || ` +
 // snapshot.
 func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, limit int, cursor string) (jobs.JobPage, error) {
 	limit = clampPageSize(limit)
+	keyset, err := jobKeysetFor(filter.Order)
+	if err != nil {
+		return jobs.JobPage{}, err
+	}
 
 	// Both statements are built, and a bad order or cursor refused, before a
 	// transaction is opened.
@@ -244,50 +262,50 @@ func (q *sqliteJobQueries) QueryJobs(ctx context.Context, filter jobs.JobQuery, 
 		}
 	}
 
+	fetched, err := queryScannedJobs(ctx, db, stmt, args)
+	if err != nil {
+		return jobs.JobPage{}, err
+	}
+	fetched, more := trimPage(fetched, limit)
+
+	page := jobs.JobPage{Limit: limit, Matching: matching, Jobs: make([]jobs.JobSummary, len(fetched))}
+	for i, s := range fetched {
+		page.Jobs[i] = s.summary
+	}
+	if more {
+		if page.Next, err = keyset.cursorAt(fetched[len(fetched)-1]); err != nil {
+			return jobs.JobPage{}, err
+		}
+	}
+	return page, nil
+}
+
+// scannedJob is one jobPageQuery row.
+type scannedJob struct {
+	summary   jobs.JobSummary
+	createdAt string // raw stored text, for the cursor
+}
+
+// queryScannedJobs runs a jobPageQuery statement and reads every row.
+func queryScannedJobs(ctx context.Context, db queryer, stmt string, args []any) ([]scannedJob, error) {
 	rows, err := db.QueryContext(ctx, stmt, args...)
 	if err != nil {
-		return jobs.JobPage{}, fmt.Errorf("query jobs: %w", err)
+		return nil, fmt.Errorf("query jobs: %w", err)
 	}
 	defer rows.Close()
 
-	type scannedJob struct {
-		summary   jobs.JobSummary
-		createdAt string // raw stored text, for the cursor
-	}
 	var fetched []scannedJob
 	for rows.Next() {
 		summary, createdAt, err := scanJobSummary(rows)
 		if err != nil {
-			return jobs.JobPage{}, err
+			return nil, err
 		}
 		fetched = append(fetched, scannedJob{summary, createdAt})
 	}
 	if err := rows.Err(); err != nil {
-		return jobs.JobPage{}, fmt.Errorf("iterate jobs: %w", err)
+		return nil, fmt.Errorf("iterate jobs: %w", err)
 	}
-
-	page := jobs.JobPage{Limit: limit, Matching: matching}
-	hasMore := len(fetched) > limit
-	if hasMore {
-		fetched = fetched[:limit]
-	}
-	page.Jobs = make([]jobs.JobSummary, len(fetched))
-	for i, s := range fetched {
-		page.Jobs[i] = s.summary
-	}
-	if hasMore && len(fetched) > 0 {
-		last := fetched[len(fetched)-1]
-		key, err := normalizeAuditTimeText(last.createdAt)
-		if err != nil {
-			return jobs.JobPage{}, fmt.Errorf("cursor for job %q: %w", last.summary.JobID, err)
-		}
-		tag := jobCursorNewestTag
-		if filter.Order == jobs.JobOrderOldestFirst {
-			tag = jobCursorOldestTag
-		}
-		page.Next = encodeCursor3(tag, key, last.summary.JobID)
-	}
-	return page, nil
+	return fetched, nil
 }
 
 // buildJobWhere translates a jobs.JobQuery into parameterised SQL conditions
@@ -477,16 +495,13 @@ func (q *sqliteJobQueries) QueryTasks(ctx context.Context, filter jobs.TaskQuery
 		return jobs.TaskPage{}, err
 	}
 
-	page := jobs.TaskPage{Limit: limit}
-	hasMore := len(tasks) > limit
-	if hasMore {
-		tasks = tasks[:limit]
-	}
-	page.Tasks = make([]jobs.TaskSummary, len(tasks))
+	tasks, more := trimPage(tasks, limit)
+
+	page := jobs.TaskPage{Limit: limit, Tasks: make([]jobs.TaskSummary, len(tasks))}
 	for i, t := range tasks {
 		page.Tasks[i] = taskSummaryFromTask(t)
 	}
-	if hasMore && len(tasks) > 0 {
+	if more {
 		page.Next = encodeCursor1(tasks[len(tasks)-1].ID)
 	}
 	return page, nil

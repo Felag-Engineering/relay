@@ -73,3 +73,13 @@ func decodeCursor1(cursor string, invalid error) (a string, err error) {
 	}
 	return string(raw), nil
 }
+
+// trimPage cuts rows read with LIMIT limit+1 down to the page, and reports
+// whether a further row exists and so the page needs a cursor. limit is at
+// least 1 (clampPageSize), so a page with more after it is never empty.
+func trimPage[T any](fetched []T, limit int) (page []T, more bool) {
+	if len(fetched) > limit {
+		return fetched[:limit], true
+	}
+	return fetched, false
+}
