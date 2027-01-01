@@ -3,7 +3,7 @@
 # no-systemd row runs this same image with `sleep infinity` in place of init. Built and run
 # only by scripts/install-matrix-host.sh in CI. It is a test fixture and is never published
 # or shipped. The base is pinned by its multi-arch index digest.
-FROM debian:13@sha256:4c25275446ca371766b8b093c696782eabce06263fccacb8d5d813b3dc44b308
+FROM debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
 
 ENV container=docker DEBIAN_FRONTEND=noninteractive
 
