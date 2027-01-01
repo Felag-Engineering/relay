@@ -45,7 +45,7 @@ RUN cd relay && CGO_ENABLED=0 go build -trimpath -o /out/relay ./cmd/relay
 # Pinned by digest: this is the only base that reaches the published image (the
 # golang builder above never ships). Dependabot's docker ecosystem refreshes the
 # tag and digest together (.github/dependabot.yml).
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS os
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS os
 
 RUN apk add --no-cache openssl
 
