@@ -2,7 +2,7 @@
 # PID 1 (CMD /usr/sbin/init) so the packages are installed against a running service manager.
 # Built and run only by scripts/install-matrix-host.sh in CI. It is a test fixture and is
 # never published or shipped. The base is pinned by its multi-arch index digest.
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ENV container=docker DEBIAN_FRONTEND=noninteractive
 
