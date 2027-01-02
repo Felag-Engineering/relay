@@ -1304,8 +1304,8 @@ func TestCopyBudget_GoStringNotesAreShort(t *testing.T) {
 		name, text string
 		limit      int
 	}
-	for _, err := range append(append([]error(nil), tagBadRequests...), capability.ErrTooManyTags) {
-		rows = append(rows, row{"tagRefusalText(" + err.Error() + ")", tagRefusalText(err) + " " + tagNotChanged, maxHeadingWords})
+	for _, known := range tagRefusals {
+		rows = append(rows, row{"tagRefusals[" + known.err.Error() + "]", known.text + " " + tagNotChanged, maxHeadingWords})
 	}
 	_, filterRefusal := parseFleetFilter("foo")
 	rows = append(rows,
