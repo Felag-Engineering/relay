@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -66,10 +65,9 @@ const (
 	maxNamedMissingNodes = 5
 )
 
-// nodeTagsAction builds the form action for nodeID. The id is escaped: a Node ID
-// is whatever enrollment gave the registry.
+// nodeTagsAction builds the form action for nodeID.
 func nodeTagsAction(nodeID string) string {
-	return "/console/nodes/" + url.PathEscape(nodeID) + "/tags"
+	return nodePath(nodeID) + "/tags"
 }
 
 // tagsOffered reports whether role may reach the route named by pattern at all.
@@ -148,31 +146,6 @@ func tagMissingNodesHeading(ids []string) string {
 	return heading + ". " + tagNotChanged
 }
 
-// tagRefusal renders a refusal page. Like the success page it is not cached.
-func tagRefusal(w http.ResponseWriter, pg Page, status int, heading, href, label string) {
-	w.Header().Set("Cache-Control", "no-store")
-	renderWriteResult(w, pg, status, heading, href, label)
-}
-
-// readTagForm reads and parses the request body within limit. It reports false
-// after answering: a body over the limit is refused as a whole and nothing is
-// written. Secure has normally parsed the form already, within the same limit,
-// and this is then a no-op.
-func readTagForm(w http.ResponseWriter, r *http.Request, pg Page, limit int64, href, label string) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	err := r.ParseForm()
-	if err == nil {
-		return true
-	}
-	var tooBig *http.MaxBytesError
-	if errors.As(err, &tooBig) {
-		tagRefusal(w, pg, http.StatusRequestEntityTooLarge, bodyTooLargeHeading, href, label)
-		return false
-	}
-	refuseUnreadableForm(w)
-	return false
-}
-
 // handleWriteNodeTag implements POST /console/nodes/{node_id}/tags.
 func handleWriteNodeTag(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -189,8 +162,8 @@ func handleWriteNodeTag(d Deps) http.HandlerFunc {
 			return
 		}
 		nodeID := r.PathValue("node_id")
-		nodePage := "/console/nodes/" + url.PathEscape(nodeID)
-		if !readTagForm(w, r, pg, maxFormBodyBytes, nodePage, "Back to the Node") {
+		back := backToNode(nodeID)
+		if !readWriteForm(w, r, pg, maxFormBodyBytes, back) {
 			return
 		}
 
@@ -203,12 +176,12 @@ func handleWriteNodeTag(d Deps) http.HandlerFunc {
 			Label:   r.PostForm.Get("label"),
 		})
 		if err != nil {
-			tagWriteFailed(w, pg, err, "node tags", nodePage, "Back to the Node")
+			tagWriteFailed(w, pg, err, "node tags", back)
 			return
 		}
 		// Post-redirect-get, always to the Node's own page, never to a
 		// caller-supplied URL (no open redirect). The chip is the result.
-		http.Redirect(w, r, nodePage, http.StatusSeeOther)
+		http.Redirect(w, r, back.Href, http.StatusSeeOther)
 	}
 }
 
@@ -239,27 +212,9 @@ func handleConfirmTags(d Deps) http.HandlerFunc {
 
 		q := r.URL.Query()
 		filter, op, label := q.Get("filter"), q.Get("op"), q.Get("label")
-		back := url.Values{}
-		for _, k := range []string{"filter", "group", "pin"} {
-			if v := q.Get(k); v != "" {
-				back.Set(k, v)
-			}
-		}
-		backHref := fleetPath
-		if enc := back.Encode(); enc != "" {
-			backHref += "?" + enc
-		}
-		refuse := func(status int, heading string) {
-			tagRefusal(w, pg, status, heading, backHref, "Back to the fleet")
-		}
-
-		if strings.TrimSpace(filter) == "" {
-			refuse(http.StatusBadRequest, tagNeedsFilterHeading)
-			return
-		}
-		// A pre-check only: WriteTag parses the label again and audits it.
-		if _, _, err := capability.ParseTagLabel(capability.TagOp(op), label); err != nil {
-			refuse(http.StatusBadRequest, tagRefusalText(err)+" "+tagNotChanged)
+		back := backToFleet(q)
+		if heading := confirmTagsRefusal(filter, op, label); heading != "" {
+			refuseWrite(w, pg, http.StatusBadRequest, heading, back)
 			return
 		}
 
@@ -273,25 +228,12 @@ func handleConfirmTags(d Deps) http.HandlerFunc {
 			return
 		}
 		ev := capability.StateEval{Now: d.now(), CertExpiringWithin: listing.Eval.CertExpiringWithin}
-		matched, err := matchFleetFilter(listing.Nodes, filter, ev)
-		if err != nil {
-			refuse(http.StatusBadRequest, err.Error()+" "+tagNotChanged)
-			return
-		}
-		if len(matched) == 0 {
-			refuse(http.StatusNotFound, tagNoMatchHeading)
+		nodes, refused := matchTagNodes(listing.Nodes, filter, ev)
+		if refused != nil {
+			refuseWrite(w, pg, refused.Status, refused.Heading, back)
 			return
 		}
 
-		if len(matched) > maxBulkTagNodes {
-			refuse(http.StatusBadRequest, tagTooManyNodesText)
-			return
-		}
-
-		nodes := make([]tagNode, 0, len(matched))
-		for _, n := range matched {
-			nodes = append(nodes, tagNode{ID: n.NodeID, Hostname: primaryHostname(n.Facts.Hostname)})
-		}
 		w.Header().Set("Cache-Control", "no-store")
 		renderScreen(w, pg, tagsConfirmTmpl, tagsConfirmView{
 			Add:       capability.TagOp(op) == capability.TagAdd,
@@ -301,9 +243,48 @@ func handleConfirmTags(d Deps) http.HandlerFunc {
 			Nodes:     nodes,
 			Action:    bulkTagsAction,
 			CSRFToken: pg.CSRFToken,
-			Back:      backHref,
+			Back:      back.Href,
 		})
 	}
+}
+
+// confirmTagsRefusal is the heading that refuses a confirmation request before
+// any read, or empty. The label check is a pre-check only: WriteTag parses the
+// label again and audits it.
+func confirmTagsRefusal(filter, op, label string) string {
+	if strings.TrimSpace(filter) == "" {
+		return tagNeedsFilterHeading
+	}
+	if _, _, err := capability.ParseTagLabel(capability.TagOp(op), label); err != nil {
+		return tagRefusalText(err) + " " + tagNotChanged
+	}
+	return ""
+}
+
+// tagMatchRefusal is why a filter's matches cannot be offered for confirmation.
+type tagMatchRefusal struct {
+	Status  int
+	Heading string
+}
+
+// matchTagNodes resolves filter with the Fleet view's own matcher to the Nodes
+// the confirmation page lists, or refuses: a filter that does not parse, one that
+// matches nothing, or more Nodes than one tag write may name.
+func matchTagNodes(nodes []registry.Node, filter string, ev capability.StateEval) ([]tagNode, *tagMatchRefusal) {
+	matched, err := matchFleetFilter(nodes, filter, ev)
+	switch {
+	case err != nil:
+		return nil, &tagMatchRefusal{http.StatusBadRequest, err.Error() + " " + tagNotChanged}
+	case len(matched) == 0:
+		return nil, &tagMatchRefusal{http.StatusNotFound, tagNoMatchHeading}
+	case len(matched) > maxBulkTagNodes:
+		return nil, &tagMatchRefusal{http.StatusBadRequest, tagTooManyNodesText}
+	}
+	listed := make([]tagNode, 0, len(matched))
+	for _, n := range matched {
+		listed = append(listed, tagNode{ID: n.NodeID, Hostname: primaryHostname(n.Facts.Hostname)})
+	}
+	return listed, nil
 }
 
 // handleWriteTags implements POST /console/tags. It writes the Node IDs the
@@ -322,7 +303,8 @@ func handleWriteTags(d Deps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if !readTagForm(w, r, pg, maxBulkTagBodyBytes, fleetPath, "Back to the fleet") {
+		back := backToFleet(nil)
+		if !readWriteForm(w, r, pg, maxBulkTagBodyBytes, back) {
 			return
 		}
 		ids := r.PostForm["node_id"]
@@ -337,7 +319,7 @@ func handleWriteTags(d Deps) http.HandlerFunc {
 			Label:   r.PostForm.Get("label"),
 		})
 		if err != nil {
-			tagWriteFailed(w, pg, err, "bulk tags", fleetPath, "Back to the fleet")
+			tagWriteFailed(w, pg, err, "bulk tags", back)
 			return
 		}
 
@@ -346,7 +328,7 @@ func handleWriteTags(d Deps) http.HandlerFunc {
 			Label:     r.PostForm.Get("label"),
 			Add:       op == capability.TagAdd,
 			Unchanged: res.Unchanged,
-			Back:      fleetPath,
+			Back:      back.Href,
 		}
 		for _, c := range res.Changed {
 			view.Changed = append(view.Changed, tagChangeRow{
@@ -364,7 +346,9 @@ func handleWriteTags(d Deps) http.HandlerFunc {
 // Console's own: the capability layer's sentinel text names invariants and is
 // never printed. The one exception is a role or kind refusal's reason, which the
 // capability layer words for the operator and which is rendered, not restated.
-func tagWriteFailed(w http.ResponseWriter, pg Page, err error, route, back, backLabel string) {
+func tagWriteFailed(w http.ResponseWriter, pg Page, err error, route string, back wayBack) {
+	refuse := func(status int, heading string) { refuseWrite(w, pg, status, heading, back) }
+	known, isKnown := tagRefusalFor(err)
 	var missing *capability.TagNodesNotFoundError
 	switch {
 	case errors.Is(err, authz.ErrUnauthorized):
@@ -372,76 +356,67 @@ func tagWriteFailed(w http.ResponseWriter, pg Page, err error, route, back, back
 		// here joined with the error from recording it, so only the first
 		// error is shown: a failed refusal-audit must not put store detail on
 		// the page.
-		tagRefusal(w, pg, http.StatusForbidden,
-			"The Relay refused this tag change: "+capability.FirstRefusal(err).Error()+". "+tagNotChanged, back, backLabel)
+		refuse(http.StatusForbidden,
+			"The Relay refused this tag change: "+capability.FirstRefusal(err).Error()+". "+tagNotChanged)
 	case errors.As(err, &missing):
 		heading := tagNodeGoneHeading
 		if len(missing.NodeIDs) > 0 {
 			heading = tagMissingNodesHeading(missing.NodeIDs)
 		}
-		tagRefusal(w, pg, http.StatusNotFound, heading, back, backLabel)
+		refuse(http.StatusNotFound, heading)
 	case errors.Is(err, capability.ErrTagChanged):
-		tagRefusal(w, pg, http.StatusConflict, tagChangedHeading, back, backLabel)
-	case errors.Is(err, capability.ErrTooManyTags):
-		tagRefusal(w, pg, http.StatusConflict, tagRefusalText(err)+" "+tagNotChanged, back, backLabel)
-	case isTagBadRequest(err):
-		tagRefusal(w, pg, http.StatusBadRequest, tagRefusalText(err)+" "+tagNotChanged, back, backLabel)
+		refuse(http.StatusConflict, tagChangedHeading)
+	case isKnown:
+		refuse(known.status, known.text+" "+tagNotChanged)
 	case errors.Is(err, capability.ErrTagsUnavailable):
 		unavailable(w, tagWritesName)
 	default:
 		pg.logger().Error("console tag write returned an error", "route", route, "error", err)
-		tagRefusal(w, pg, http.StatusInternalServerError, tagUnconfirmedHeading, back, backLabel)
+		refuse(http.StatusInternalServerError, tagUnconfirmedHeading)
 	}
 }
 
-// tagBadRequests are the refusals of a malformed request, each with a sentence
-// of its own in tagRefusalText.
-var tagBadRequests = []error{
-	capability.ErrTagNamespaceRequired,
-	capability.ErrTagMalformed,
-	capability.ErrTagTooLong,
-	capability.ErrTagAddNeedsAValue,
-	capability.ErrTagRemoveNamesAKey,
-	capability.ErrTagOpUnknown,
-	capability.ErrTagNoNodes,
-	capability.ErrTagNodeIDInvalid,
-	capability.ErrTagTooManyNodes,
+// tagRefusal is one capability tag refusal as the Console answers it. text is
+// presentation only and never decides whether WriteTag is called.
+type tagRefusal struct {
+	err    error
+	status int
+	text   string
 }
 
-func isTagBadRequest(err error) bool {
-	for _, sentinel := range tagBadRequests {
-		if errors.Is(err, sentinel) {
-			return true
+// tagRefusals are the refusals with a sentence of their own: every malformed
+// request, and the per-Node tag cap.
+var tagRefusals = []tagRefusal{
+	{capability.ErrTagNamespaceRequired, http.StatusBadRequest,
+		"Only a tag: label is written here. node:, relay: and state: labels never are."},
+	{capability.ErrTagMalformed, http.StatusBadRequest,
+		"A tag's key must not be empty, and its key and value may hold only ASCII letters, digits, '.', '_' and '-'."},
+	{capability.ErrTagTooLong, http.StatusBadRequest,
+		fmt.Sprintf("A tag's key is at most %d characters and its value at most %d.", registry.MaxTagKeyLen, registry.MaxTagValueLen)},
+	{capability.ErrTagAddNeedsAValue, http.StatusBadRequest, "Adding a tag names tag:key=value."},
+	{capability.ErrTagRemoveNamesAKey, http.StatusBadRequest, "Removing a tag names tag:key, with no value."},
+	{capability.ErrTagOpUnknown, http.StatusBadRequest, "A tag change is either add or remove."},
+	{capability.ErrTagNoNodes, http.StatusBadRequest, "A tag change names at least one Node."},
+	{capability.ErrTagNodeIDInvalid, http.StatusBadRequest, "Every Node ID in a tag change must be present and not over-long."},
+	{capability.ErrTagTooManyNodes, http.StatusBadRequest, tagTooManyNodesText},
+	{capability.ErrTooManyTags, http.StatusConflict,
+		"A Node carries at most " + strconv.Itoa(registry.MaxTagsPerNode) + " tags."},
+}
+
+func tagRefusalFor(err error) (tagRefusal, bool) {
+	for _, known := range tagRefusals {
+		if errors.Is(err, known.err) {
+			return known, true
 		}
 	}
-	return false
+	return tagRefusal{}, false
 }
 
-// tagRefusalText is the operator-voice sentence for one capability tag
-// refusal. It is presentation only and never decides whether WriteTag is called.
+// tagRefusalText is the operator-voice sentence for a refused tag label. A
+// refusal with no sentence of its own is shown in the capability layer's words.
 func tagRefusalText(err error) string {
-	switch {
-	case errors.Is(err, capability.ErrTagNamespaceRequired):
-		return "Only a tag: label is written here. node:, relay: and state: labels never are."
-	case errors.Is(err, capability.ErrTagMalformed):
-		return "A tag's key must not be empty, and its key and value may hold only ASCII letters, digits, '.', '_' and '-'."
-	case errors.Is(err, capability.ErrTagTooLong):
-		return fmt.Sprintf("A tag's key is at most %d characters and its value at most %d.",
-			registry.MaxTagKeyLen, registry.MaxTagValueLen)
-	case errors.Is(err, capability.ErrTagAddNeedsAValue):
-		return "Adding a tag names tag:key=value."
-	case errors.Is(err, capability.ErrTagRemoveNamesAKey):
-		return "Removing a tag names tag:key, with no value."
-	case errors.Is(err, capability.ErrTagOpUnknown):
-		return "A tag change is either add or remove."
-	case errors.Is(err, capability.ErrTagNoNodes):
-		return "A tag change names at least one Node."
-	case errors.Is(err, capability.ErrTagNodeIDInvalid):
-		return "Every Node ID in a tag change must be present and not over-long."
-	case errors.Is(err, capability.ErrTagTooManyNodes):
-		return tagTooManyNodesText
-	case errors.Is(err, capability.ErrTooManyTags):
-		return "A Node carries at most " + strconv.Itoa(registry.MaxTagsPerNode) + " tags."
+	if known, ok := tagRefusalFor(err); ok {
+		return known.text
 	}
 	return sentenceCase(strings.TrimPrefix(err.Error(), "capability: "))
 }

@@ -183,7 +183,7 @@ func handleWritePolicyAlias(d Deps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if !readTagForm(w, r, pg, maxFormBodyBytes, fleetPath, "Back to the fleet") {
+		if !readWriteForm(w, r, pg, maxFormBodyBytes, backToFleet(nil)) {
 			return
 		}
 
@@ -191,7 +191,7 @@ func handleWritePolicyAlias(d Deps) http.HandlerFunc {
 		// supplies a field. The path back is built here from the fields below
 		// and never taken from the request, so there is no open redirect.
 		form := r.PostForm
-		back, backLabel := policyAliasBack(form)
+		back := policyAliasBack(form)
 
 		fingerprint := form.Get("fingerprint")
 		var err error
@@ -201,58 +201,43 @@ func handleWritePolicyAlias(d Deps) http.HandlerFunc {
 		case "clear":
 			err = d.AliasWriter.ClearPolicyAlias(r.Context(), caller, fingerprint)
 		default:
-			policyAliasRefusal(w, pg, http.StatusBadRequest,
-				"An alias change is Save or Clear. "+policyAliasNotChanged, back, backLabel)
+			refuseWrite(w, pg, http.StatusBadRequest,
+				"An alias change is Save or Clear. "+policyAliasNotChanged, back)
 			return
 		}
 		if err != nil {
-			policyAliasWriteFailed(w, pg, err, back, backLabel)
+			policyAliasWriteFailed(w, pg, err, back)
 			return
 		}
-		http.Redirect(w, r, back, http.StatusSeeOther) //nolint:gosec // G710: back is a same-origin path built by policyAliasBack (the Fleet path, or a Node path with its ID escaped); the form supplies only values, never a destination
+		http.Redirect(w, r, back.Href, http.StatusSeeOther) //nolint:gosec // G710: back is a same-origin path built by policyAliasBack (the Fleet path, or a Node path with its ID escaped); the form supplies only values, never a destination
 	}
 }
 
 // policyAliasBack is where a write returns to: the Node it was made on, or the
 // Fleet view it was made on, with the view's filter, grouping and pin.
-func policyAliasBack(form url.Values) (href, label string) {
-	if nodeID := form.Get("node_id"); nodeID != "" {
-		href = "/console/nodes/" + url.PathEscape(nodeID)
-		if pin := form.Get("pin"); pin != "" {
-			href += "?" + url.Values{"pin": {pin}}.Encode()
-		}
-		return href, "Back to the Node"
+func policyAliasBack(form url.Values) wayBack {
+	nodeID := form.Get("node_id")
+	if nodeID == "" {
+		return backToFleet(form)
 	}
-	q := url.Values{}
-	for _, k := range []string{"filter", "group", "pin"} {
-		if v := form.Get(k); v != "" {
-			q.Set(k, v)
-		}
+	back := backToNode(nodeID)
+	if pin := form.Get("pin"); pin != "" {
+		back.Href += "?" + url.Values{"pin": {pin}}.Encode()
 	}
-	href = fleetPath
-	if enc := q.Encode(); enc != "" {
-		href += "?" + enc
-	}
-	return href, "Back to the fleet"
-}
-
-// policyAliasRefusal renders a refusal page, which is never cached.
-func policyAliasRefusal(w http.ResponseWriter, pg Page, status int, heading, href, label string) {
-	w.Header().Set("Cache-Control", "no-store")
-	renderWriteResult(w, pg, status, heading, href, label)
+	return back
 }
 
 // policyAliasWriteFailed renders a refusal or failure of an alias write, mapped
 // with errors.Is only. A refusal is shown in the capability layer's own words,
 // sentence-cased: they name the rule and never echo what the caller typed.
-func policyAliasWriteFailed(w http.ResponseWriter, pg Page, err error, back, backLabel string) {
+func policyAliasWriteFailed(w http.ResponseWriter, pg Page, err error, back wayBack) {
 	refuse := func(status int) {
 		reason := strings.TrimPrefix(capability.FirstRefusal(err).Error(), "capability: ")
 		heading := sentenceCase(reason)
 		if !strings.HasSuffix(heading, ".") {
 			heading += "."
 		}
-		policyAliasRefusal(w, pg, status, heading+" "+policyAliasNotChanged, back, backLabel)
+		refuseWrite(w, pg, status, heading+" "+policyAliasNotChanged, back)
 	}
 	switch {
 	case errors.Is(err, authz.ErrUnauthorized):
@@ -260,7 +245,7 @@ func policyAliasWriteFailed(w http.ResponseWriter, pg Page, err error, back, bac
 		// the error from recording it, so only the first is shown: a failed
 		// refusal-audit must not put store detail on the page.
 		heading := "The Relay refused this alias change: " + capability.FirstRefusal(err).Error() + ". " + policyAliasNotChanged
-		policyAliasRefusal(w, pg, http.StatusForbidden, heading, back, backLabel)
+		refuseWrite(w, pg, http.StatusForbidden, heading, back)
 	case errors.Is(err, capability.ErrPolicyFingerprintMalformed),
 		errors.Is(err, capability.ErrPolicyAliasEmpty),
 		errors.Is(err, capability.ErrPolicyAliasTooLong),
@@ -275,6 +260,6 @@ func policyAliasWriteFailed(w http.ResponseWriter, pg Page, err error, back, bac
 		unavailable(w, policyAliasWritesName)
 	default:
 		pg.logger().Error("console policy alias write returned an error", "error", err)
-		policyAliasRefusal(w, pg, http.StatusInternalServerError, policyAliasUnconfirmedHeading, back, backLabel)
+		refuseWrite(w, pg, http.StatusInternalServerError, policyAliasUnconfirmedHeading, back)
 	}
 }
