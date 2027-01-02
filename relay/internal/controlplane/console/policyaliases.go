@@ -209,7 +209,9 @@ func handleWritePolicyAlias(d Deps) http.HandlerFunc {
 			policyAliasWriteFailed(w, pg, err, back)
 			return
 		}
-		http.Redirect(w, r, back.Href, http.StatusSeeOther) //nolint:gosec // G710: back is a same-origin path built by policyAliasBack (the Fleet path, or a Node path with its ID escaped); the form supplies only values, never a destination
+		// back is a same-origin path built by policyAliasBack: the form supplies
+		// only values, never a destination.
+		http.Redirect(w, r, back.Href, http.StatusSeeOther)
 	}
 }
 
