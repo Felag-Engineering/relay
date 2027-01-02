@@ -10,8 +10,8 @@ import (
 	"net/url"
 )
 
-// wayBack is the link a write's result page returns by. Href is always a
-// same-origin path built here, never one a request supplied (no open redirect).
+// wayBack is where a write returns to. Href is always a same-origin path the
+// Console builds, never one a request supplied (no open redirect).
 type wayBack struct {
 	Href  string
 	Label string

@@ -1,8 +1,8 @@
 package console
 
-// writeback_test.go pins the whole result page of every refused tag and Policy
-// alias write (status, sentence, way back, caching), and the order the tag
-// confirmation page's checks answer in.
+// writeback_test.go pins the whole page of every refused tag write (status,
+// sentence, way back, caching), the way back of a refused Policy alias write,
+// and the order the tag confirmation page's checks answer in.
 
 import (
 	"errors"
